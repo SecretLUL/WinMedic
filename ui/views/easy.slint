@@ -64,6 +64,7 @@ export component EasyView inherits Rectangle {
     callback turn-off-dry-run();
     callback switch-to-advanced();
     callback copy-for-ai();
+    callback open-undo-changes();
     callback open-crash-report();
     callback dismiss-crash-offer();
 
@@ -257,13 +258,25 @@ export component EasyView inherits Rectangle {
                             }
                         }
 
+                        if root.state.show-protection-pills : HorizontalLayout {
+                            padding-top: 2px; spacing: 6px; alignment: start;
+                            StatusPill {
+                                text: root.state.vss-enabled ? "Restore point" : "Restore point off";
+                                tone: root.state.vss-enabled ? 1 : 2;
+                                bordered: !root.state.vss-enabled;
+                            }
+                            if root.state.reg-backup-enabled : StatusPill { text: "Registry backup"; tone: 0; }
+                            if root.state.deletes-files : StatusPill { text: "Deletes files"; tone: 2; }
+                            if root.state.needs-restart : StatusPill { text: "Restart required"; tone: 2; }
+                        }
+
                         if root.state.stage == 0 : VerticalLayout {
                             padding-top: 4px; spacing: 10px;
                             FluentDivider {}
                             HorizontalLayout {
                                 spacing: 12px;
-                                InfoTile { title: "What WinMedic checks"; body: "System files, Windows Update, network, drivers, disk health, and startup basics."; }
-                                InfoTile { title: "Read-only scan guarantee"; body: "Scanning never alters files or settings. Repairs only run if you confirm them."; }
+                                InfoTile { title: "What it checks"; body: "System files, updates, network, drivers, disk health, and startup."; }
+                                InfoTile { title: "Read-only scan"; body: "Changes nothing until you review and confirm repairs."; }
                             }
                         }
 
@@ -273,16 +286,21 @@ export component EasyView inherits Rectangle {
                             Text { text: root.state.safety-note; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; horizontal-stretch: 1; accessible-role: text; accessible-label: self.text; }
                         }
 
-                        if root.state.dry-run || root.review-link : HorizontalLayout {
+                        if root.state.dry-run || root.review-link || root.state.show-undo-link : HorizontalLayout {
                             spacing: 16px; alignment: start;
                             if root.state.dry-run : FluentButton {
                                 text: "Turn off simulation"; variant: "link";
                                 accessible-label-override: "Turn off simulation mode";
                                 clicked => { root.turn-off-dry-run(); }
                             }
+                            if root.state.show-undo-link : FluentButton {
+                                text: "Undo changes →"; variant: "link";
+                                accessible-label-override: "Open Undo changes in Settings";
+                                clicked => { root.open-undo-changes(); }
+                            }
                             if root.review-link : FluentButton {
-                                text: "Review details in Advanced mode (F7)"; variant: "link";
-                                accessible-label-override: "Review details in Advanced mode, shortcut F7";
+                                text: "Review in Advanced mode (F7)"; variant: "link";
+                                accessible-label-override: "Review in Advanced mode, shortcut F7";
                                 clicked => { root.switch-to-advanced(); }
                             }
                         }

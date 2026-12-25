@@ -222,9 +222,14 @@ export component ModalOverlay inherits Rectangle {
                 }
 
                 if root.state.active-modal == 4 : ModalDialog {
-                    host-width: root.width; dialog-max-width: 560px; dialog-padding: 18px; show-logo: true;
+                    host-width: root.width; dialog-max-width: 520px; dialog-padding: 18px; content-spacing: 10px; show-logo: true;
                     title: root.state.first-start ? "Before you start" : "Help improve WinMedic";
                     accessible-title: root.state.first-start ? "WinMedic first-start preferences" : "Anonymous usage data consent";
+
+                    if root.state.first-start-show-usage : Text {
+                        text: "Share anonymous counts after scans and repairs to help improve WinMedic.";
+                        font-size: Theme.font-body; color: Theme.text; wrap: word-wrap;
+                    }
 
                     if root.state.first-start : CalloutBox {
                         tone: 0; pad-x: 12px; pad-y: 8px; content-spacing: 3px;
@@ -236,7 +241,7 @@ export component ModalOverlay inherits Rectangle {
                         HorizontalLayout {
                             padding-left: 28px;
                             Text {
-                                text: "Checks GitHub on startup and only installs an update when you click Update now.";
+                                text: "Checks GitHub on startup and lets you open the release page when an update is available.";
                                 font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; horizontal-stretch: 1;
                             }
                         }
@@ -245,32 +250,21 @@ export component ModalOverlay inherits Rectangle {
                     if root.state.first-start-show-usage : VerticalLayout {
                         spacing: 8px;
                         CalloutBox {
-                            tone: 4; accent-bar: true; inset-bar: true; box-padding: 10px;
-                            Text {
-                                text: "I build and maintain WinMedic in my spare time. I am truly grateful if you share anonymous usage data — seeing which Windows checks and repairs help most directly guides how I improve WinMedic.";
-                                font-size: Theme.font-body; color: Theme.text; wrap: word-wrap;
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 4px;
-                            Text { text: "What is sent: Anonymous scan and repair counts, check durations, health score, and Windows build number."; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
-                            Text { text: "Never sent: No file names, user names, computer names, IP addresses, finding text, or personal data."; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
-                            if root.state.usage-where-it-goes != "" : Text {
-                                text: "Where it goes: " + root.state.usage-where-it-goes;
-                                font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
-                            }
-                        }
-                        HorizontalLayout {
-                            alignment: start;
-                            FluentButton { in-modal: true; text: "Show exactly what is sent"; variant: "link"; clicked => { root.usage-preview-open(); } }
-                        }
-                        CalloutBox {
                             tone: 0; pad-x: 12px; pad-y: 8px;
                             FluentCheckbox {
                                 in-modal: true; checked: root.state.usage-consent-checked;
-                                label: "Share anonymous usage data after scans and repairs";
+                                label: "Share anonymous usage data";
                                 toggled(checked) => { root.usage-consent-toggled(checked); }
                             }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px; alignment: space-between;
+                            Text {
+                                text: "Sent: anonymous counts, durations, build · Never sent: names, paths, IPs";
+                                font-size: Theme.font-caption; color: Theme.muted;
+                                wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center;
+                            }
+                            FluentButton { in-modal: true; text: "Preview data"; variant: "link"; clicked => { root.usage-preview-open(); } }
                         }
                     }
 
@@ -278,9 +272,7 @@ export component ModalOverlay inherits Rectangle {
                     HorizontalLayout {
                         spacing: 12px; alignment: space-between;
                         Text {
-                            text: root.state.first-start
-                                ? "Settings > General changes these anytime. Esc closes with both off."
-                                : "Settings > General changes this anytime. Esc closes without sharing.";
+                            text: "Change anytime in Settings → General.";
                             font-size: Theme.font-caption; color: Theme.muted;
                             vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1;
                         }
@@ -294,7 +286,6 @@ export component ModalOverlay inherits Rectangle {
                     badge-tone: root.state.help-advanced ? 4 : 0;
                     accessible-title: "Keyboard shortcuts and help";
 
-                    Text { text: "Everything here also works with the mouse."; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
                     Rectangle {
                         height: Math.min(help-list.preferred-height + 12px, 280px);
                         border-radius: Theme.radius-md; background: Theme.log-bg;
@@ -320,7 +311,7 @@ export component ModalOverlay inherits Rectangle {
                         }
                     }
                     if !root.state.help-advanced : Text {
-                        text: "Press F7 to switch to Advanced mode to choose single findings, filter them, and simulate repairs.";
+                        text: "Press F7 for Advanced mode (individual findings, filters, simulation).";
                         font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
                     }
                     FluentDivider {}

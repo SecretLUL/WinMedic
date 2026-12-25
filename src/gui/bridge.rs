@@ -556,6 +556,10 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         (on_show_archived_again, |rt, id| rt.app.show_archived_again(id.as_str())),
         (on_request_remove, |rt| rt.app.request_remove()),
         (on_open_log_folder, |rt| views::settings::open_log_folder(&mut rt.app)),
+        (on_open_undo_changes, |rt| {
+            rt.app.goto_tab(TAB_SETTINGS);
+            rt.app.open_settings_page(crate::app::SettingsPage::Undo);
+        }),
     ]);
     bind_cb!(window, &runtime, modal: [
         (on_open_usage_preview, |rt| if matches!(rt.app.active_modal_kind(), None | Some(ActiveModalKind::UsageConsent)) { rt.app.open_usage_preview(); }),

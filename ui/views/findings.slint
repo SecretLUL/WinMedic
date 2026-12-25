@@ -21,6 +21,7 @@ import {
 // Advanced mode Findings Master-Detail workspace.
 export component FindingsView inherits Rectangle {
     in property <FindingsState> state;
+    in-out property <bool> details-expanded: false;
     callback search-changed(string);
     callback search-focus-changed(bool);
     callback blur-search();
@@ -345,12 +346,12 @@ export component FindingsView inherits Rectangle {
                         // Watch both index and stable ID so archiving k still resets scroll for k+1.
                         private property <int> shown-issue-index: root.state.detail.issue-index;
                         private property <string> shown-issue-id: root.state.detail.issue-id;
-                        changed shown-issue-index => { self.content-y = 0px; }
-                        changed shown-issue-id => { self.content-y = 0px; }
+                        changed shown-issue-index => { self.content-y = 0px; root.details-expanded = false; }
+                        changed shown-issue-id => { self.content-y = 0px; root.details-expanded = false; }
                         vertical-stretch: 1; bar-inset: 12px;
 
                         VerticalLayout {
-                            padding: 16px; spacing: 12px; alignment: start;
+                            padding: 14px; spacing: 8px; alignment: start;
 
                             HorizontalLayout {
                                 spacing: 6px; alignment: start;
@@ -376,20 +377,14 @@ export component FindingsView inherits Rectangle {
                             if root.state.detail.description != "" : Text {
                                 text: root.state.detail.description; font-size: Theme.font-body; color: Theme.text; wrap: word-wrap;
                             }
-                            if root.state.detail.recommended-fix != "" || root.state.detail.fix-steps.length > 0 : VerticalLayout {
-                                spacing: 6px;
+                            if root.state.detail.recommended-fix != "" : VerticalLayout {
+                                spacing: 4px;
                                 Text {
                                     text: root.state.detail.fix-heading != "" ? root.state.detail.fix-heading : "What Repair does";
                                     font-size: Theme.font-body; font-weight: 600; color: Theme.text;
                                 }
-                                if root.state.detail.recommended-fix != "" : Text {
+                                Text {
                                     text: root.state.detail.recommended-fix; font-size: Theme.font-body; color: Theme.muted; wrap: word-wrap;
-                                }
-                                if root.state.detail.fix-steps.length > 0 : VerticalLayout {
-                                    spacing: 4px;
-                                    for step in root.state.detail.fix-steps : Text {
-                                        text: step; font-size: Theme.font-caption; color: Theme.text; wrap: word-wrap;
-                                    }
                                 }
                             }
                             if root.state.detail.fix-warnings.length > 0 : CalloutBox {
@@ -404,12 +399,33 @@ export component FindingsView inherits Rectangle {
                                     text: note; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
                                 }
                             }
-                            if root.state.detail.technical-details != "" : VerticalLayout {
-                                spacing: 6px;
-                                Text { text: "Technical details"; font-size: Theme.font-caption; font-weight: 600; color: Theme.muted; }
-                                MonoBox {
-                                    text: root.state.detail.technical-details;
-                                    accessible-name: "Technical details: " + root.state.detail.technical-details;
+                            if root.state.detail.fix-steps.length > 0 || root.state.detail.technical-details != "" : VerticalLayout {
+                                spacing: 8px;
+                                FluentDivider {}
+                                HorizontalLayout {
+                                    alignment: start;
+                                    FluentButton {
+                                        text: (root.details-expanded ? "▾ " : "▸ ") + "Technical details & steps";
+                                        variant: "subtle"; compact: true;
+                                        expandable: true; expanded: root.details-expanded;
+                                        accessible-label-override: (root.details-expanded ? "Hide" : "Show") + " technical details and exact steps";
+                                        clicked => { root.details-expanded = !root.details-expanded; }
+                                    }
+                                }
+                                if root.details-expanded && root.state.detail.fix-steps.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: "Steps"; font-size: Theme.font-caption; font-weight: 600; color: Theme.muted; }
+                                    for step in root.state.detail.fix-steps : Text {
+                                        text: step; font-size: Theme.font-caption; color: Theme.text; wrap: word-wrap;
+                                    }
+                                }
+                                if root.details-expanded && root.state.detail.technical-details != "" : VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: "Technical details"; font-size: Theme.font-caption; font-weight: 600; color: Theme.muted; }
+                                    MonoBox {
+                                        text: root.state.detail.technical-details;
+                                        accessible-name: "Technical details: " + root.state.detail.technical-details;
+                                    }
                                 }
                             }
                         }

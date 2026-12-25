@@ -131,7 +131,7 @@ fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
 fn apply_scanning_stage(state: &mut EasyState, app: &App) {
     state.stage = 1;
     state.headline = "Checking your PC...".into();
-    state.subtitle = "This takes a minute or two. Scanning only reads and changes nothing.".into();
+    state.subtitle = "Read-only scan · 1–2 min".into();
     state.safety_note = SharedString::new();
     state.progress_fraction = f32::from(app.scan.overall_progress) / 100.0;
     state.progress_indeterminate = app.scan.overall_progress == 0;
@@ -142,7 +142,7 @@ fn apply_scanning_stage(state: &mut EasyState, app: &App) {
         if elapsed >= PATIENCE {
             state.show_reassurance = true;
             state.reassurance_title =
-                "All good, WinMedic is still checking. Windows tools like DISM and SFC take the longest.".into();
+                "Still checking — Windows tools like DISM and SFC take a few minutes.".into();
             if let Some(detail) = still_checking(app) {
                 state.reassurance_detail = detail.into();
             }
@@ -160,9 +160,9 @@ fn apply_repairing_stage(state: &mut EasyState, app: &App) {
     }
     .into();
     state.subtitle = if app.dry_run {
-        "Simulation mode — checking what would run without changing your PC.".into()
+        "Simulation — checking what would run.".into()
     } else {
-        "Please keep WinMedic open until repairs finish.".into()
+        "Keep WinMedic open until repairs finish.".into()
     };
     let done = app.repair.fixed_count + app.repair.failed_count;
     state.progress_fraction = app.repair_fraction();
@@ -176,20 +176,22 @@ fn apply_repairing_stage(state: &mut EasyState, app: &App) {
         if elapsed >= PATIENCE {
             state.show_reassurance = true;
             state.reassurance_title =
-                "Don't worry, everything is fine. Windows repair tools like DISM and SFC can take several minutes.".into();
+                "Still working — Windows repair tools can take a few minutes.".into();
             if let Some(detail) = patience_time(app, elapsed) {
                 state.reassurance_detail = detail.into();
             }
         }
     }
     state.progress_status = status.into();
-    state.safety_note = if app.dry_run {
-        "Simulation mode: no files, settings, or restore points are modified.".into()
-    } else if app.config.create_vss_before_repair {
-        "Protected: a Windows restore point and automatic registry backups let you undo system changes.".into()
+    if app.dry_run {
+        state.safety_note =
+            "Simulation — no files, settings, or restore points are changed.".into();
     } else {
-        "Automatic registry backups are saved before changes. Restore points are turned off in Settings.".into()
-    };
+        state.safety_note = SharedString::new();
+        state.show_protection_pills = true;
+        state.vss_enabled = app.config.create_vss_before_repair;
+        state.reg_backup_enabled = app.config.auto_backup_registry;
+    }
 }
 
 fn apply_restart_stage(state: &mut EasyState, app: &App) {
@@ -201,9 +203,7 @@ fn apply_restart_stage(state: &mut EasyState, app: &App) {
         " and apply changes cleanly.",
     )
     .into();
-    state.safety_note =
-        "Save any open work first. WinMedic asks for confirmation before restarting Windows."
-            .into();
+    state.safety_note = "Save open work before restarting.".into();
     state.scan_is_primary = false;
 }
 
@@ -250,35 +250,25 @@ fn apply_result_stage(
                 "The problems found are fixed"
             }
             .into();
-            let repaired = format!(
-                "{} repaired successfully.",
-                plural(repaired_issues, "problem")
-            );
+            let repaired = format!("{} repaired", plural(repaired_issues, "problem"));
             state.subtitle = if failed_checks.is_empty() {
-                format!("{repaired} Your PC is in good shape.").into()
+                format!("{repaired}.").into()
             } else {
-                format!("{repaired} {incomplete}").into()
+                format!("{repaired} · {incomplete}").into()
             };
-            state.safety_note = if !app.dry_run && app.config.create_vss_before_repair {
-                "Need to undo a change later? Open Settings → Undo changes to restore backups or restore points.".into()
-            } else {
-                "Registry backups are available in Settings → Undo changes if you ever need to roll back.".into()
-            };
+            state.safety_note = SharedString::new();
+            state.show_undo_link = true;
         } else if !failed_checks.is_empty() {
             state.headline = "No problems found so far".into();
             state.subtitle = incomplete.into();
-            state.safety_note = "Scan again to repeat the checks that did not run.".into();
+            state.safety_note = "Scan again to retry the skipped checks.".into();
         } else {
             state.headline = "Your PC is in good shape".into();
             state.subtitle = match app.scan.duration {
-                Some(dur) => format!(
-                    "No problems were found in the latest scan ({}).",
-                    format_duration(dur)
-                )
-                .into(),
-                None => "No problems were found across your Windows checks.".into(),
+                Some(dur) => format!("No problems found ({}).", format_duration(dur)).into(),
+                None => "No problems found.".into(),
             };
-            state.safety_note = "You can run a fresh scan anytime.".into();
+            state.safety_note = SharedString::new();
         }
         return false;
     }
@@ -293,23 +283,19 @@ fn apply_result_stage(
     );
     state.subtitle = if repaired_issues > 0 {
         format!(
-            "{} repaired earlier · {} still open.",
+            "{} repaired · {} remaining.",
             plural(repaired_issues, "problem"),
             plural(problems, "problem")
         )
         .into()
     } else if to_repair > 0 {
         if app.dry_run {
-            "Simulation mode is on. Review what would run below.".into()
+            "Simulation mode — review what would run.".into()
         } else {
-            "WinMedic can fix the recommended problems for you.".into()
+            "Recommended repairs are ready.".into()
         }
     } else {
-        format!(
-            "WinMedic does not repair {} by itself.",
-            if problems == 1 { "it" } else { "them" }
-        )
-        .into()
+        "Review in Advanced mode to decide.".into()
     };
     state.can_repair = to_repair > 0;
     state.scan_is_primary = to_repair == 0;
@@ -332,23 +318,16 @@ fn apply_result_stage(
         if !app.dry_run {
             state.pace_text = preview.pace.text().into();
         }
-        let mut note = Vec::new();
         if app.dry_run {
-            note.push("A simulation changes nothing and creates no restore point.");
+            state.safety_note = "Simulation — changes nothing and creates no restore point.".into();
         } else {
-            if app.config.create_vss_before_repair {
-                note.push("A restore point is created first. It can undo changes to system files, settings and programs.");
-                if deletes_ticked_files(app) {
-                    note.push("Deleted files do not come back.");
-                }
-            } else {
-                note.push("Restore points are switched off in Settings.");
-            }
-            if preview.needs_restart {
-                note.push("Windows needs a restart afterwards.");
-            }
+            state.safety_note = SharedString::new();
+            state.show_protection_pills = true;
+            state.vss_enabled = app.config.create_vss_before_repair;
+            state.reg_backup_enabled = app.config.auto_backup_registry;
+            state.deletes_files = deletes_ticked_files(app);
+            state.needs_restart = preview.needs_restart;
         }
-        state.safety_note = note.join(" ").into();
     }
 
     let failed = app
@@ -382,9 +361,7 @@ pub fn build_state(app: &App, models: &UiModels) -> EasyState {
     let mut state = EasyState {
         stage: 0,
         headline: "This PC has not been checked yet".into(),
-        subtitle:
-            "Run a quick check to find common Windows, update, network, and storage problems."
-                .into(),
+        subtitle: "Check system files, updates, network, drivers, and storage.".into(),
         health_score: i32::from(health_score),
         health_tone,
         health_rating: health_word.into(),
@@ -398,8 +375,7 @@ pub fn build_state(app: &App, models: &UiModels) -> EasyState {
         is_busy: !app.can_start_operation(),
         can_restart: app.can_start_operation(),
         dry_run: app.dry_run,
-        safety_note: "Read-only scan — nothing is changed or deleted until you choose to repair."
-            .into(),
+        safety_note: SharedString::new(),
         ai_copied: app.is_ai_copied(),
         ..EasyState::default()
     };

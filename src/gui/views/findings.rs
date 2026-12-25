@@ -69,10 +69,7 @@ fn row_tag(issue: &Issue) -> (&'static str, i32) {
     }
 }
 
-fn build_fix_lists(
-    app: &App,
-    issue: &Issue,
-) -> (Vec<SharedString>, Vec<SharedString>, Vec<SharedString>) {
+fn build_fix_lists(issue: &Issue) -> (Vec<SharedString>, Vec<SharedString>, Vec<SharedString>) {
     let steps = issue
         .fix_steps
         .iter()
@@ -83,22 +80,14 @@ fn build_fix_lists(
         })
         .collect();
     let (mut warnings, mut notes) = (Vec::new(), Vec::new());
-    if !issue.advice_only {
-        if super::home::deletes_files(issue) {
-            warnings.push(
-                "Deletes files. A System Restore point cannot bring deleted files back.".into(),
-            );
-        } else if app.config.create_vss_before_repair {
-            notes.push("A System Restore point is created before this repair runs.".into());
-        } else {
-            warnings.push("System Restore points are switched off in Settings.".into());
-        }
+    if !issue.advice_only && super::home::deletes_files(issue) {
+        warnings.push("Deletes files permanently — cannot be undone by System Restore.".into());
     }
     if issue.requires_reboot || issue.is_reboot_pending {
-        warnings.push("Needs a Windows restart to finish.".into());
+        warnings.push("Restart required to finish this repair.".into());
     }
     if let Some(bytes) = issue.reclaimable_bytes {
-        notes.push(format!("Frees about {} on the disk.", format_bytes(bytes)).into());
+        notes.push(format!("Frees about {}.", format_bytes(bytes)).into());
     }
     if let Some(pace) = issue.pace {
         notes.push(pace.text().into());
@@ -188,7 +177,7 @@ pub fn build_state(app: &App, models: &UiModels) -> FindingsState {
     let detail = if let Some(&issue_index) = indices.get(selected_idx) {
         let issue = &app.issues[issue_index];
         let (severity, severity_label) = severity_meta(issue.severity);
-        let (steps, warnings, notes) = build_fix_lists(app, issue);
+        let (steps, warnings, notes) = build_fix_lists(issue);
         let (risk_label, risk_tone) = risk_detail(issue);
         FindingDetail {
             has_selection: true,

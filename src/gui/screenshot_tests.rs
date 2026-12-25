@@ -98,10 +98,20 @@ fn rich_adv(t: ThemePreference) -> App {
         let mut fixed = issue("net_dns_flush", "Stale DNS resolver cache", Severity::Info);
         (fixed.is_fixed, fixed.is_selected) = (true, false);
         a.issues = vec![
-            issue(
+            Issue::new(
                 "wu_service_stopped",
+                "network",
                 "Windows Update service is disabled",
+                "Windows Update",
                 Severity::Critical,
+                RiskScore::Medium,
+                "The Windows Update service (wuauserv) is disabled and cannot install patches.",
+                "HKLM\\SYSTEM\\CurrentControlSet\\Services\\wuauserv\\Start = 4",
+                "Re-enable the Windows Update service and start it.",
+                vec![
+                    "Set wuauserv Start value to 3 (Manual)".into(),
+                    "Start the wuauserv service".into(),
+                ],
             )
             .with_requires_reboot(true),
             issue(
@@ -244,10 +254,22 @@ fn capture_all_visual_screenshots() {
         help.open_help();
         shot("modal_help", help, noop);
         shot("advanced_findings", rich_adv(t), noop);
+        shot("advanced_findings_expanded", rich_adv(t), |h| {
+            h.render();
+            h.window.set_findings_details_expanded(true);
+        });
         shot("advanced_logs", rich_adv(t), |h| {
             ui_mut(h).log_open = true;
             h.sync();
         });
+        shot(
+            "settings_repairs",
+            app_with(false, t, |a| {
+                a.active_tab = TAB_SETTINGS;
+                a.open_settings_page(SettingsPage::Repairs);
+            }),
+            noop,
+        );
         shot(
             "settings_general",
             app_with(false, t, |a| {

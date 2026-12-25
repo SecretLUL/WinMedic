@@ -22,6 +22,7 @@ export component HomeView inherits Rectangle {
     in property <FindingsState> findings;
     in-out property <length> scan-log-scroll-y: 0px;
     in-out property <length> repair-log-scroll-y: 0px;
+    in-out property <bool> details-expanded: false;
 
     callback start-scan();
     callback start-repairs();
@@ -128,6 +129,12 @@ export component HomeView inherits Rectangle {
                         label: "Simulate only"; accessible-name: "Simulate only, change nothing";
                         toggled(_) => { root.toggle-dry-run(); }
                     }
+                    if root.state.show-restore-pill : StatusPill {
+                        y: (parent.height - self.height) / 2;
+                        text: root.state.restore-pill-on ? "Restore point" : "Restore point off";
+                        tone: root.state.restore-pill-on ? 1 : 2;
+                        bordered: !root.state.restore-pill-on;
+                    }
                 }
                 HorizontalLayout {
                     spacing: 8px; alignment: end;
@@ -220,6 +227,7 @@ export component HomeView inherits Rectangle {
 
         if !root.state.show-checks : FindingsView {
             vertical-stretch: 1; state: root.findings;
+            details-expanded <=> root.details-expanded;
             search-changed(v) => { root.search-changed(v); }
             search-focus-changed(f) => { root.search-focus-changed(f); }
             blur-search => { root.blur-search(); }

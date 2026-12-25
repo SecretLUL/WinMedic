@@ -57,7 +57,7 @@ component SettingCard inherits FluentCard {
                         y: (parent.height - self.height) / 2;
                     }
                 }
-                Text { text: root.item.description; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
+                if root.item.description != "" : Text { text: root.item.description; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
                 if root.item.is-usage-setting : HorizontalLayout {
                     padding-top: 2px; alignment: start;
                     FluentButton { text: "Show exactly what is sent"; variant: "link"; clicked => { root.open-usage-preview(); } }
@@ -231,7 +231,7 @@ export component SettingsView inherits Rectangle {
                         VerticalLayout {
                             spacing: 3px; horizontal-stretch: 1; alignment: center;
                             Text { text: "Appearance"; font-size: Theme.font-body; font-weight: 600; color: Theme.text; }
-                            Text { text: "Follow Windows light or dark mode, or choose a theme directly."; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
+                            Text { text: "Follow Windows or pick a theme"; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
                         }
                         FluentSegmentedControl {
                             options: ["System", "Light", "Dark"]; icons: ["monitor", "sun", "moon"];
@@ -256,7 +256,7 @@ export component SettingsView inherits Rectangle {
                     tone: 4; accent-bar: true; inset-bar: true; box-padding: 12px; content-spacing: 2px; radius: Theme.radius-lg;
                     Text { text: "Safety net & simulation"; font-size: Theme.font-caption; font-weight: 600; color: Theme.text; }
                     Text {
-                        text: "Scans are always read-only. In Advanced mode (F7), press D to simulate repairs and preview changes without modifying Windows.";
+                        text: "Scans are read-only. Press F7 → D to simulate repairs without changes.";
                         font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
                     }
                 }
@@ -269,8 +269,6 @@ export component SettingsView inherits Rectangle {
                         SectionHeaderRow {
                             title: "Registry backups";
                             count: root.state.backups.length > 0 ? root.state.backups.length : -1;
-                            hint: (root.state.backups-focused || root.backups-have-focus) && root.state.backups.length > 0
-                                ? "Choose with the arrow keys" : "";
                             FluentButton {
                                 text: "Restore selected"; shortcut: "U";
                                 variant: root.state.backups.length > 0 ? "primary" : "secondary";
@@ -446,14 +444,14 @@ export component SettingsView inherits Rectangle {
                         spacing: 16px; alignment: space-between;
                         VerticalLayout {
                             spacing: 4px; horizontal-stretch: 1;
-                            Text { text: "Remove WinMedic from this PC"; font-size: Theme.font-body; font-weight: 600; color: Theme.red; }
+                            Text { text: "Remove WinMedic"; font-size: Theme.font-body; font-weight: 600; color: Theme.red; }
                             Text {
-                                text: "Deletes WinMedic and everything it keeps on this PC: the program, settings, logs, reports, and registry backups. Windows restore points stay.";
+                                text: "Removes WinMedic's data folder, registry backups, and legacy tasks. Delete the .exe yourself (or via WinGet/Chocolatey); Windows restore points stay.";
                                 font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
                             }
                         }
                         FluentButton {
-                            text: "Remove WinMedic from this PC"; variant: "danger"; height: 32px;
+                            text: "Remove WinMedic"; variant: "danger"; height: 32px;
                             y: (parent.height - self.height) / 2; enabled: !root.state.is-busy;
                             clicked => { root.request-remove(); }
                         }

@@ -52,7 +52,7 @@ pub fn build_state(app: &App, models: &UiModels) -> SettingsState {
             SettingRow {
                 id_index: id.index() as i32,
                 label: label.into(),
-                description: explanation.split(" [").next().unwrap_or(explanation).into(),
+                description: explanation.into(),
                 value_text: value.clone().into(),
                 checked: value == "ON",
                 enabled: true,

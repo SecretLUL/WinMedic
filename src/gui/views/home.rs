@@ -228,17 +228,17 @@ fn apply_scanned_stage(
                 .filter(|i| !i.is_fixed)
                 .map(|i| i.severity),
         );
-        state.body_text = if app.dry_run {
-            "Simulation mode is active — no system changes or restore points will be made.".into()
-        } else if app.config.create_vss_before_repair {
-            if deletes_ticked_files(app) {
-                "A System Restore point is created before repairs run. Deleted files cannot be recovered.".into()
-            } else {
-                "A System Restore point is created automatically before repairs run.".into()
-            }
+        if app.dry_run {
+            state.body_text = "Simulation mode — no changes or restore points.".into();
         } else {
-            "System Restore points are switched off in Settings.".into()
-        };
+            state.show_restore_pill = true;
+            state.restore_pill_on = app.config.create_vss_before_repair;
+            state.body_text = if deletes_ticked_files(app) {
+                "Selected repairs include file deletion, which System Restore cannot undo.".into()
+            } else {
+                SharedString::new()
+            };
+        }
         let hidden = app.selected_but_hidden();
         if hidden > 0 {
             state.body_text = format!(

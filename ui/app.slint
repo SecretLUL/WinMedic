@@ -35,6 +35,7 @@ export component MainWindow inherits Window {
     out property <bool> settings-rail-focused: false;
     in-out property <length> scan-log-scroll-y: 0px;
     in-out property <length> repair-log-scroll-y: 0px;
+    in-out property <bool> findings-details-expanded: false;
     // Easy mode renders restart/crash/not-checked notices inline instead of floating toasts.
     private property <bool> notices-inline: root.active-tab == 0 && !root.advanced-mode;
 
@@ -88,6 +89,7 @@ export component MainWindow inherits Window {
     callback show-archived-again(string);
     callback request-remove();
     callback open-log-folder();
+    callback open-undo-changes();
     callback confirm-accept();
     callback confirm-dismiss();
     callback crash-send();
@@ -146,11 +148,13 @@ export component MainWindow inherits Window {
                     open-crash-report => { root.open-crash-report(); }
                     dismiss-crash-offer => { root.dismiss-crash-offer(); }
                     copy-for-ai => { root.copy-for-ai(); }
+                    open-undo-changes => { root.open-undo-changes(); }
                 }
                 if root.active-tab == 0 && root.advanced-mode : HomeView {
                     width: 100%; height: 100%; state: root.home; findings: root.findings;
                     scan-log-scroll-y <=> root.scan-log-scroll-y;
                     repair-log-scroll-y <=> root.repair-log-scroll-y;
+                    details-expanded <=> root.findings-details-expanded;
                     start-scan => { root.start-scan(); }
                     start-repairs => { root.start-repairs(); }
                     cancel-operation => { root.cancel-operation(); }
