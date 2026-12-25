@@ -1766,6 +1766,49 @@ impl InMemoryRegistryStore {
         self.insert_value(key, name, RegData::MultiSz(values), RegView::Default);
     }
 
+    /// Populate this store from captured or synthetic `reg query` stdout.
+    #[cfg(test)]
+    pub fn load_reg_query(&self, output: &str, view: RegView) {
+        for k in parse_reg_query(output) {
+            self.create_key(&k.key, view);
+            for v in k.values {
+                let is_default =
+                    v.name.is_empty() || v.name == "(Default)" || v.name == "(Standard)";
+                if is_default
+                    && matches!(v.data.trim(), "(value not set)" | "(Wert nicht gesetzt)")
+                {
+                    continue;
+                }
+                let data = match v.kind.as_str() {
+                    "REG_DWORD" => RegData::Dword(v.number().unwrap_or(0) as u32),
+                    "REG_QWORD" => RegData::Qword(v.number().unwrap_or(0)),
+                    "REG_SZ" => RegData::Sz(v.data.clone()),
+                    "REG_EXPAND_SZ" => RegData::ExpandSz(v.data.clone()),
+                    "REG_MULTI_SZ" => RegData::MultiSz(if v.data.is_empty() {
+                        vec![]
+                    } else {
+                        v.data.split(r"\0").map(str::to_string).collect()
+                    }),
+                    "REG_BINARY" => {
+                        let hex = v.data.trim();
+                        let bytes = (0..hex.len())
+                            .step_by(2)
+                            .filter_map(|i| hex.get(i..i + 2))
+                            .filter_map(|pair| u8::from_str_radix(pair, 16).ok())
+                            .collect();
+                        RegData::Binary(bytes)
+                    }
+                    _ => RegData::Sz(v.data.clone()),
+                };
+                if is_default {
+                    self.insert_default(&k.key, data, view);
+                } else {
+                    self.insert_value(&k.key, &v.name, data, view);
+                }
+            }
+        }
+    }
+
     /// Synchronously inspect the current stored value in tests.
     pub fn get_value_sync(&self, key: &str, name: &str, view: RegView) -> Option<RegData> {
         let st = self.state.lock().unwrap();

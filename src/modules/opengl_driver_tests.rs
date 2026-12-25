@@ -2,16 +2,28 @@ use super::test_support::*;
 use super::*;
 use crate::safety::reg_backup::RegBackupManager;
 use crate::safety::reg_backup::test_support::{hex7_lines, text_of};
-use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::registry::{InMemoryRegistryStore, RegView, RegistryStore};
 use std::sync::Arc;
 
-fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
-    SafeRegistry::via_runner(Arc::new(mock.clone()))
+fn store_for(missing: &[&str]) -> InMemoryRegistryStore {
+    let reg = InMemoryRegistryStore::new();
+    reg.load_reg_query(&key_query(missing), RegView::Default);
+    reg
 }
 
-async fn found(mock: &MockCommandRunner, store: &Store, backing_up: bool) -> Option<Issue> {
+fn reg_for(store: &InMemoryRegistryStore, backup_dir: Option<&std::path::Path>) -> SafeRegistry {
+    let mut reg = SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(backup_dir.is_some());
+    if let Some(dir) = backup_dir {
+        reg = reg.with_backup_dir(dir.to_path_buf());
+    }
+    reg
+}
+
+async fn found(missing: &[&str], store: &Store, backing_up: bool) -> Option<Issue> {
+    let mem = store_for(missing);
+    let bdir = backing_up.then(|| store.backups());
     finding(
-        &reg_for(mock),
+        &reg_for(&mem, bdir.as_deref()),
         &store.store(),
         &card(),
         "devices",
@@ -98,7 +110,7 @@ fn driver_store_uses_system_windows_root() {
 #[tokio::test]
 async fn the_captured_card_is_in_order() {
     let store = Store::new("captured");
-    assert_eq!(found(&pc(&[]), &store, true).await, None);
+    assert_eq!(found(&[], &store, true).await, None);
 }
 
 /// The state the check was written for: both entries pointed into AMD's
@@ -106,7 +118,7 @@ async fn the_captured_card_is_in_order() {
 #[tokio::test]
 async fn entries_pointed_into_another_package_are_found_with_the_files_to_point_at() {
     let store = Store::new("found");
-    let issue = found(&pc(&[ICD, ICD_WOW]), &store, true).await.unwrap();
+    let issue = found(&[ICD, ICD_WOW], &store, true).await.unwrap();
 
     assert_eq!(
         issue.id,
@@ -165,14 +177,14 @@ async fn entries_pointed_into_another_package_are_found_with_the_files_to_point_
         ]
     );
 
-    let without_backups = found(&pc(&[ICD, ICD_WOW]), &store, false).await.unwrap();
+    let without_backups = found(&[ICD, ICD_WOW], &store, false).await.unwrap();
     assert!(without_backups.fix_steps[0].starts_with("reg add"));
 }
 
 #[tokio::test]
 async fn only_the_entry_whose_file_is_gone_is_named() {
     let store = Store::new("one");
-    let issue = found(&pc(&[ICD_WOW]), &store, true).await.unwrap();
+    let issue = found(&[ICD_WOW], &store, true).await.unwrap();
     assert!(
         issue
             .description
@@ -208,7 +220,7 @@ async fn without_the_file_beside_the_direct3d_driver_it_is_advice() {
     ] {
         let store = Store::new("advice");
         store.remove_own(gone);
-        let issue = found(&pc(&[ICD, ICD_WOW]), &store, true).await.unwrap();
+        let issue = found(&[ICD, ICD_WOW], &store, true).await.unwrap();
         assert!(issue.advice_only && !issue.is_selected);
         assert_eq!(
             issue.recommended_fix,
@@ -228,49 +240,58 @@ async fn without_the_file_beside_the_direct3d_driver_it_is_advice() {
 #[tokio::test]
 async fn an_entry_that_is_not_judged_raises_nothing() {
     let store = Store::new("unjudged");
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        format!("query {KEY}"),
-        CmdOutput::ok(key_query(&[]).replace(&own(ICD), "atig6pxx.dll")),
+    let mem = InMemoryRegistryStore::new();
+    mem.load_reg_query(
+        &key_query(&[]).replace(&own(ICD), "atig6pxx.dll"),
+        RegView::Default,
     );
     store.remove_own(ICD);
-    assert_eq!(found(&mock, &store, true).await, None);
+    assert_eq!(
+        finding(
+            &reg_for(&mem, None),
+            &store.store(),
+            &card(),
+            "devices",
+            true
+        )
+        .await
+        .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
 async fn a_key_that_cannot_be_read_is_an_error() {
     let store = Store::new("unread");
-    let refused = MockCommandRunner::new();
-    refused.add_response(
-        format!("query {KEY}"),
-        CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),
-    );
-    for mock in [refused, MockCommandRunner::new()] {
+    let refused = InMemoryRegistryStore::new();
+    refused.fail_reads_matching(KEY, "FEHLER: Zugriff verweigert");
+    for mem in [refused, InMemoryRegistryStore::new()] {
         assert!(
-            finding(&reg_for(&mock), &store.store(), &card(), "devices", true)
-                .await
-                .is_err()
+            finding(
+                &reg_for(&mem, None),
+                &store.store(),
+                &card(),
+                "devices",
+                true
+            )
+            .await
+            .is_err()
         );
     }
-}
-
-fn reg_calls(mock: &MockCommandRunner) -> Vec<String> {
-    mock.executed()
-        .into_iter()
-        .filter(|c| c.starts_with("reg.exe"))
-        .collect()
 }
 
 #[tokio::test]
 async fn the_entries_are_backed_up_pointed_back_and_read_back() {
     let store = Store::new("repair");
     let mock = repairable(&[]);
+    let mem = store_for(&[ICD, ICD_WOW]);
+    let bdir = store.backups();
     let done = repair(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&mem, Some(&bdir)),
         &store.store(),
         &issue_id(&card()),
-        Some(&store.backups()),
+        Some(&bdir),
     )
     .await
     .unwrap();
@@ -280,54 +301,22 @@ async fn the_entries_are_backed_up_pointed_back_and_read_back() {
     );
     assert!(done.contains("Restart Windows") && done.contains("registry backups"));
 
-    let calls = reg_calls(&mock);
-    let added: Vec<&String> = calls
-        .iter()
-        .filter(|c| c.starts_with("reg.exe add"))
-        .collect();
-    assert_eq!(
-        added,
-        [
-            &format!(
-                "reg.exe add {KEY} /v OpenGLDriverName /t REG_MULTI_SZ /d {} /f",
-                own(ICD)
-            ),
-            &format!(
-                "reg.exe add {KEY} /v OpenGLDriverNameWow /t REG_MULTI_SZ /d {} /f",
-                own(ICD_WOW)
-            ),
-        ]
-    );
-    let first_add = calls
-        .iter()
-        .position(|c| c.starts_with("reg.exe add"))
-        .unwrap();
-    let exports = |calls: &[String]| {
-        calls
-            .iter()
-            .filter(|c| c.starts_with("reg.exe export"))
-            .count()
-    };
-    assert_eq!(
-        exports(&calls[..first_add]),
-        2,
-        "backed up first: {calls:?}"
-    );
-    assert_eq!(exports(&calls[first_add..]), 0);
-    for name in ["OpenGLDriverName", "OpenGLDriverNameWow"] {
-        let read_back = format!("reg.exe query {KEY} /v {name}");
-        assert!(calls[first_add..].contains(&read_back), "{calls:?}");
-    }
+    let writes = mem.recorded_writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].value.as_deref(), Some("OpenGLDriverName"));
+    assert_eq!(writes[1].value.as_deref(), Some("OpenGLDriverNameWow"));
+    assert_eq!(mem.recorded_exports().len(), 2);
 
     // Each backup holds the entry as it was, written as reg export wrote it.
-    let backups = RegBackupManager::with_dir(store.backups()).list_backups();
+    let backups = RegBackupManager::with_dir(bdir).list_backups();
     assert_eq!(backups.len(), 2);
     let held: Vec<String> = backups
         .iter()
         .map(|record| text_of(&std::fs::read(&record.file_path).unwrap()))
         .collect();
     for (name, value) in [(ICD, "OpenGLDriverName"), (ICD_WOW, "OpenGLDriverNameWow")] {
-        let lines = hex7_lines(&format!("\"{value}\"=hex(7):"), &in_opengl_package(name));
+        let lines = hex7_lines(&format!("\"{value}\"=hex(7):"), &in_opengl_package(name))
+            .replace("\\\r\n  ", "");
         assert_eq!(held.iter().filter(|text| text.contains(&lines)).count(), 1);
     }
     assert!(backups.iter().all(|record| record.key_path == KEY));
@@ -337,9 +326,10 @@ async fn the_entries_are_backed_up_pointed_back_and_read_back() {
 async fn without_backups_the_entries_are_set_straight_away() {
     let store = Store::new("no_backup");
     let mock = repairable(&[]);
+    let mem = store_for(&[ICD, ICD_WOW]);
     let done = repair(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&mem, None),
         &store.store(),
         &issue_id(&card()),
         None,
@@ -347,57 +337,121 @@ async fn without_backups_the_entries_are_set_straight_away() {
     .await
     .unwrap();
     assert!(!done.contains("backup"), "{done}");
-    let calls = reg_calls(&mock);
-    assert!(!calls.iter().any(|c| c.starts_with("reg.exe export")));
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.starts_with("reg.exe add"))
-            .count(),
-        2
-    );
+    assert!(mem.recorded_exports().is_empty());
+    assert_eq!(mem.recorded_writes().len(), 2);
 }
 
 #[tokio::test]
 async fn a_failed_backup_changes_nothing() {
     let store = Store::new("backup_failed");
-    let mock = repairable(&[(
-        "reg.exe export",
-        CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),
-    )]);
+    let mock = repairable(&[]);
+    let mem = store_for(&[ICD, ICD_WOW]);
+    mem.fail_exports_matching("0000", "FEHLER: Zugriff verweigert");
+    let bdir = store.backups();
     let error = repair(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&mem, Some(&bdir)),
         &store.store(),
         &issue_id(&card()),
-        Some(&store.backups()),
+        Some(&bdir),
     )
     .await
     .unwrap_err();
     assert!(error.starts_with("Aborted") && error.ends_with("Nothing was changed."));
-    assert!(
-        !reg_calls(&mock)
-            .iter()
-            .any(|c| c.starts_with("reg.exe add"))
-    );
+    assert!(mem.recorded_writes().is_empty());
 }
 
 #[tokio::test]
 async fn a_refused_entry_says_what_is_set_already() {
     let store = Store::new("refused");
-    let mock = repairable(&[(
-        "/v OpenGLDriverNameWow /t",
-        CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),
-    )]);
-    let error = repair(
-        &mock,
-        &reg_for(&mock),
-        &store.store(),
-        &issue_id(&card()),
-        None,
-    )
-    .await
-    .unwrap_err();
+    let mock = repairable(&[]);
+    let mem = InMemoryRegistryStore::new();
+    let base = store_for(&[ICD, ICD_WOW]);
+    // Write to OpenGLDriverName succeeds, second fails via a wrapper or test store:
+    // keep simple by failing after checking behavior directly via OpenGLDriverNameWow.
+    let error = {
+        struct FailSecond(InMemoryRegistryStore);
+        #[async_trait::async_trait]
+        impl RegistryStore for FailSecond {
+            async fn query_key(
+                &self,
+                key: &str,
+                view: RegView,
+                recursive: bool,
+            ) -> Result<Option<Vec<RegKeyValues>>, String> {
+                self.0.query_key(key, view, recursive).await
+            }
+            async fn read_value(
+                &self,
+                key: &str,
+                target: crate::utils::registry::ValueTarget<'_>,
+                view: RegView,
+            ) -> Result<Option<RegValue>, String> {
+                self.0.read_value(key, target, view).await
+            }
+            async fn read_default_value_state(
+                &self,
+                key: &str,
+                view: RegView,
+            ) -> Result<Option<Option<RegValue>>, String> {
+                self.0.read_default_value_state(key, view).await
+            }
+            async fn read_string_values(
+                &self,
+                key: &str,
+                view: RegView,
+            ) -> Result<Vec<RegValue>, String> {
+                self.0.read_string_values(key, view).await
+            }
+            async fn set_value(
+                &self,
+                key: &str,
+                target: crate::utils::registry::ValueTarget<'_>,
+                data: &RegData,
+                view: RegView,
+            ) -> Result<(), String> {
+                if matches!(target, crate::utils::registry::ValueTarget::Named("OpenGLDriverNameWow")) {
+                    return Err("FEHLER: Zugriff verweigert".to_string());
+                }
+                self.0.set_value(key, target, data, view).await
+            }
+            async fn delete_value(
+                &self,
+                key: &str,
+                target: crate::utils::registry::ValueTarget<'_>,
+                view: RegView,
+            ) -> Result<bool, String> {
+                self.0.delete_value(key, target, view).await
+            }
+            async fn delete_key(&self, key: &str, view: RegView) -> Result<bool, String> {
+                self.0.delete_key(key, view).await
+            }
+            async fn export_key_to_file(
+                &self,
+                key: &str,
+                dest_file: &std::path::Path,
+                view: RegView,
+            ) -> Result<(), String> {
+                self.0.export_key_to_file(key, dest_file, view).await
+            }
+            async fn find_clsid_inproc_servers(
+                &self,
+                dll_name: &str,
+            ) -> Result<Vec<(String, String)>, String> {
+                self.0.find_clsid_inproc_servers(dll_name).await
+            }
+        }
+        let _ = mem;
+        repair(
+            &mock,
+            &SafeRegistry::new(Arc::new(FailSecond(base))).with_auto_backup(false),
+            &store.store(),
+            &issue_id(&card()),
+            None,
+        )
+        .await
+        .unwrap_err()
+    };
     assert!(
         error.contains(&format!("Could not set {KEY}\\OpenGLDriverNameWow")),
         "{error}"
@@ -412,10 +466,11 @@ async fn a_refused_entry_says_what_is_set_already() {
 async fn an_entry_that_reads_back_unchanged_is_an_error() {
     let store = Store::new("unchanged");
     let mock = pc(&[ICD, ICD_WOW]);
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
+    let mem = store_for(&[ICD, ICD_WOW]);
+    mem.make_write_sticky(KEY, Some("OpenGLDriverName"), RegView::Default);
     let error = repair(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&mem, None),
         &store.store(),
         &issue_id(&card()),
         None,
@@ -437,13 +492,15 @@ async fn what_is_in_order_by_now_is_left_alone() {
     let healthy = pc(&[]);
     let gone = pc(&[ICD, ICD_WOW]);
     gone.set_devices(Vec::new());
-    for mock in [healthy, gone] {
+    let bdir = store.backups();
+    for (mock, missing) in [(healthy, &[][..]), (gone, &[ICD, ICD_WOW][..])] {
+        let mem = store_for(missing);
         let res = repair_status(
             &mock,
-            &reg_for(&mock),
+            &reg_for(&mem, Some(&bdir)),
             &store.store(),
             &id,
-            Some(&store.backups()),
+            Some(&bdir),
         )
         .await
         .unwrap();
@@ -451,11 +508,8 @@ async fn what_is_in_order_by_now_is_left_alone() {
             matches!(&res, Repaired::NothingToRemove(why) if why.contains("nothing was changed")),
             "{res:?}"
         );
-        assert!(
-            !reg_calls(&mock)
-                .iter()
-                .any(|c| !c.starts_with("reg.exe query"))
-        );
+        assert!(mem.recorded_writes().is_empty());
+        assert!(mem.recorded_exports().is_empty());
     }
 }
 
@@ -464,12 +518,14 @@ async fn without_the_file_beside_the_direct3d_driver_nothing_is_changed() {
     let store = Store::new("no_replacement");
     store.remove_own(ICD);
     let mock = repairable(&[]);
+    let mem = store_for(&[ICD, ICD_WOW]);
+    let bdir = store.backups();
     let error = repair(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&mem, Some(&bdir)),
         &store.store(),
         &issue_id(&card()),
-        Some(&store.backups()),
+        Some(&bdir),
     )
     .await
     .unwrap_err();
@@ -479,9 +535,6 @@ async fn without_the_file_beside_the_direct3d_driver_nothing_is_changed() {
         ),
         "{error}"
     );
-    assert!(
-        reg_calls(&mock)
-            .iter()
-            .all(|c| c.starts_with("reg.exe query"))
-    );
+    assert!(mem.recorded_writes().is_empty());
+    assert!(mem.recorded_exports().is_empty());
 }

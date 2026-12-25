@@ -426,6 +426,7 @@ pub fn get_all_modules_with_runner_and_paths(
     all_modules(
         cfg,
         runner,
+        Arc::new(crate::utils::registry::InMemoryRegistryStore::new()),
         cleaner_paths,
         crate::safety::audit::AuditLogger::inert(),
         false,
@@ -436,20 +437,12 @@ pub fn get_all_modules_with_runner_and_paths(
 fn all_modules(
     cfg: &ModuleConfig,
     runner: Arc<dyn crate::utils::cmd::CommandRunner>,
+    mut registry: Arc<dyn crate::utils::registry::RegistryStore>,
     mut cleaner_paths: system_cleaner::CleanerPaths,
     history: crate::safety::audit::AuditLogger,
     live: bool,
     other_account: bool,
 ) -> Vec<Arc<dyn DiagnosticModule>> {
-    let mut registry: Arc<dyn crate::utils::registry::RegistryStore> = if live {
-        Arc::new(crate::utils::registry::WindowsRegistryStore::live(
-            runner.clone(),
-        ))
-    } else {
-        Arc::new(crate::utils::registry::WindowsRegistryStore::via_runner(
-            runner.clone(),
-        ))
-    };
     let mut storage_module = storage::StorageModule::with_runner(cfg.clone(), runner.clone());
     if other_account {
         registry = Arc::new(other_account::WithoutHkcu(registry));
@@ -544,9 +537,15 @@ fn all_modules(
 /// tasks read the real audit log, for the tasks WinMedic itself switched off:
 /// a read, never a write.
 pub fn get_all_modules(cfg: &ModuleConfig) -> Vec<Arc<dyn DiagnosticModule>> {
+    let runner: Arc<dyn crate::utils::cmd::CommandRunner> =
+        Arc::new(crate::utils::cmd::SystemCommandRunner::new());
+    let registry: Arc<dyn crate::utils::registry::RegistryStore> = Arc::new(
+        crate::utils::registry::WindowsRegistryStore::live(runner.clone()),
+    );
     all_modules(
         cfg,
-        Arc::new(crate::utils::cmd::SystemCommandRunner::new()),
+        runner,
+        registry,
         system_cleaner::CleanerPaths::from_env_remembering(),
         crate::safety::audit::AuditLogger::real(),
         true,
@@ -588,14 +587,34 @@ mod tests {
 
     #[tokio::test]
     async fn get_all_modules_with_runner_passes_auto_backup_registry_to_network() {
+        use crate::utils::registry::{InMemoryRegistryStore, RegData, RegView};
+
         let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
-        runner.add_response("reg.exe", crate::utils::cmd::CmdOutput::ok(""));
+        let store = InMemoryRegistryStore::new();
+        store.insert_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "ProxyEnable",
+            1,
+        );
+        store.insert_sz(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "ProxyServer",
+            "127.0.0.1:8080",
+        );
 
         let cfg = ModuleConfig {
             auto_backup_registry: false,
             ..ModuleConfig::default()
         };
-        let modules = get_all_modules_with_runner(&cfg, runner.clone());
+        let modules = all_modules(
+            &cfg,
+            runner,
+            Arc::new(store.clone()),
+            system_cleaner::CleanerPaths::inert(),
+            crate::safety::audit::AuditLogger::inert(),
+            false,
+            false,
+        );
         let network = modules
             .into_iter()
             .find(|m| m.id() == "network")
@@ -603,9 +622,17 @@ mod tests {
 
         let _ = network.fix("net_proxy_active", None).await;
         assert!(
-            !runner.executed().iter().any(|cmd| cmd.contains("export")),
+            store.recorded_exports().is_empty(),
             "auto_backup_registry = false must skip reg export in NetworkModule: {:?}",
-            runner.executed()
+            store.recorded_exports()
+        );
+        assert_eq!(
+            store.get_value_sync(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                "ProxyEnable",
+                RegView::Default
+            ),
+            Some(RegData::Dword(0))
         );
     }
 
@@ -629,30 +656,38 @@ mod tests {
 
     #[tokio::test]
     async fn as_another_account_no_check_asks_for_hkcu() {
+        use crate::utils::registry::InMemoryRegistryStore;
+
         let build = |other_account: bool| {
             let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+            let store = InMemoryRegistryStore::new();
+            store.insert_sz(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "Gone",
+                r"C:\WinMedic-no-such-dir\gone.exe",
+            );
             let modules = all_modules(
                 &ModuleConfig::default(),
-                runner.clone(),
+                runner,
+                Arc::new(store),
                 system_cleaner::CleanerPaths::inert(),
                 crate::safety::audit::AuditLogger::inert(),
                 false,
                 other_account,
             );
-            (runner, modules)
+            modules
         };
         for other_account in [false, true] {
-            let (runner, modules) = build(other_account);
+            let modules = build(other_account);
             let noted = modules.iter().filter(|m| !m.not_checked().is_empty());
             assert_eq!(noted.count(), if other_account { 6 } else { 0 });
-            for module in modules
+            let startup = modules
                 .iter()
-                .filter(|m| matches!(m.id(), "registry_startup" | "shell_folders" | "tweaks"))
-            {
-                let _ = module.scan(None).await;
-            }
-            let asked = runner.executed().iter().any(|cmd| cmd.contains("HKCU"));
-            assert_eq!(asked, !other_account, "{:?}", runner.executed());
+                .find(|m| m.id() == "registry_startup")
+                .expect("registry_startup registered");
+            let issues = startup.scan(None).await.unwrap();
+            let saw_hkcu = issues.iter().any(|i| i.id.starts_with("reg_orphaned_hkcu_"));
+            assert_eq!(saw_hkcu, !other_account, "{issues:?}");
         }
     }
 

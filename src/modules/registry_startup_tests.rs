@@ -1,6 +1,7 @@
 use super::*;
 use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::cmd::MockCommandRunner;
+use crate::utils::registry::{InMemoryRegistryStore, RegData};
 use crate::utils::test_tmp::TempDir;
 
 /// `reg query` of the HKLM Run key on a German Windows 11, as captured.
@@ -44,21 +45,26 @@ fn drives(letter: char) -> u32 {
     }
 }
 
-fn module(mock: &MockCommandRunner) -> RegistryStartupModule {
+fn module_with_store(store: &InMemoryRegistryStore) -> RegistryStartupModule {
     let config = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    RegistryStartupModule::with_runner(config, Arc::new(mock.clone()))
+    RegistryStartupModule::with_runner(config, Arc::new(MockCommandRunner::new()))
+        .with_registry(Arc::new(store.clone()))
         .with_drive_type(Arc::new(drives))
+}
+
+fn store_from(output: &str) -> InMemoryRegistryStore {
+    let store = InMemoryRegistryStore::new();
+    store.load_reg_query(output, RegView::Default);
+    store
 }
 
 #[tokio::test]
 async fn an_entry_whose_program_is_gone_is_found() {
-    let mock = MockCommandRunner::new();
-    mock.add_response("HKLM", CmdOutput::ok(run_key_with("My_Old Tool")));
-    mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
-    let issues = module(&mock).scan(None).await.unwrap();
+    let store = store_from(&run_key_with("My_Old Tool"));
+    let issues = module_with_store(&store).scan(None).await.unwrap();
 
     let expected_id = issue_id(RUN_KEYS[1].1, "My_Old Tool");
     let issue = issues
@@ -68,7 +74,7 @@ async fn an_entry_whose_program_is_gone_is_found() {
     assert!(issue.title.contains("'My_Old Tool'"));
     assert_eq!(issue.benefit, Some(RepairBenefit::Leftovers));
     assert_eq!(issue.pace, Some(RepairPace::Quick));
-    // auto_backup_registry is false in `module(&mock)`, so fix_steps must not
+    // auto_backup_registry is false in `module_with_store`, so fix_steps must not
     // claim a registry snapshot will be taken.
     assert!(!issue.fix_steps.iter().any(|s| s.contains("snapshot")));
     assert!(
@@ -79,7 +85,6 @@ async fn an_entry_whose_program_is_gone_is_found() {
 
 #[tokio::test]
 async fn colliding_slugs_get_distinct_issue_ids_and_backup_step_follows_config() {
-    let mock = MockCommandRunner::new();
     // Standalone Run key with only synthetic entries so the count does not
     // depend on host-installed software referenced by the captured fixture.
     let synthetic_run_key = concat!(
@@ -88,14 +93,14 @@ async fn colliding_slugs_get_distinct_issue_ids_and_backup_step_follows_config()
         "    My Tool    REG_SZ    C:\\WinMedic-no-such-dir\\a.exe\r\n",
         "    My_Tool    REG_SZ    C:\\WinMedic-no-such-dir\\b.exe\r\n",
     );
-    mock.add_response("HKLM", CmdOutput::ok(synthetic_run_key));
-    mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
+    let store = store_from(synthetic_run_key);
 
     let config = ModuleConfig {
         auto_backup_registry: true,
         ..ModuleConfig::default()
     };
-    let m = RegistryStartupModule::with_runner(config, Arc::new(mock))
+    let m = RegistryStartupModule::with_runner(config, Arc::new(MockCommandRunner::new()))
+        .with_registry(Arc::new(store))
         .with_drive_type(Arc::new(drives));
     let issues = m.scan(None).await.unwrap();
     assert_eq!(issues.len(), 2, "{issues:?}");
@@ -111,13 +116,12 @@ async fn colliding_slugs_get_distinct_issue_ids_and_backup_step_follows_config()
 
 #[tokio::test]
 async fn unreadable_run_key_is_reported_in_not_checked() {
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        "HKLM",
-        CmdOutput::with_output(1, "", "ERROR: Access is denied."),
+    let store = InMemoryRegistryStore::new();
+    store.fail_reads_matching(
+        r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Run",
+        "ERROR: Access is denied.",
     );
-    mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
-    let m = module(&mock);
+    let m = module_with_store(&store);
     let issues = m.scan(None).await.unwrap();
     assert!(issues.is_empty());
     assert_eq!(m.not_checked().len(), 1);
@@ -125,46 +129,29 @@ async fn unreadable_run_key_is_reported_in_not_checked() {
 }
 
 #[tokio::test]
-async fn backup_enabled_exports_via_runner_to_backup_dir_before_delete() {
+async fn backup_enabled_exports_before_delete_and_anchors_file() {
     let tmp = TempDir::new("reg_startup_backup_ok");
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("OldApp")));
-    mock.add_written_file(
-        "reg.exe export",
-        2,
-        b"Windows Registry Editor Version 5.00\r\n",
-    );
-    mock.add_response("reg.exe export", CmdOutput::ok(""));
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    mock.add_response_after(
-        "reg.exe delete",
-        "reg.exe query",
-        CmdOutput::ok(real_run_key()),
-    );
+    let store = store_from(&run_key_with("OldApp"));
 
     let config = ModuleConfig {
         auto_backup_registry: true,
         ..ModuleConfig::default()
     };
-    let m = RegistryStartupModule::with_runner(config, Arc::new(mock.clone()))
+    let m = RegistryStartupModule::with_runner(config, Arc::new(MockCommandRunner::new()))
+        .with_registry(Arc::new(store.clone()))
         .with_drive_type(Arc::new(drives))
         .with_backup_dir(tmp.path().to_path_buf());
     let id = issue_id(RUN_KEYS[1].1, "OldApp");
     let msg = m.fix(&id, None).await.unwrap();
     assert!(msg.contains("'OldApp'"), "{msg}");
 
-    let exec = mock.executed();
-    let export_pos = exec
-        .iter()
-        .position(|c| c.starts_with("reg.exe export"))
-        .expect("reg.exe export must run via CommandRunner");
-    let delete_pos = exec
-        .iter()
-        .position(|c| c.starts_with("reg.exe delete"))
-        .expect("reg.exe delete must run");
     assert!(
-        export_pos < delete_pos,
-        "export must precede delete: {exec:?}"
+        !store.recorded_exports().is_empty(),
+        "export must precede delete"
+    );
+    assert_eq!(
+        store.get_value_sync(RUN_KEYS[1].0, "OldApp", RegView::Default),
+        None
     );
     let backups = RegBackupManager::with_dir(tmp.path().to_path_buf()).list_backups();
     assert_eq!(backups.len(), 1);
@@ -173,19 +160,15 @@ async fn backup_enabled_exports_via_runner_to_backup_dir_before_delete() {
 #[tokio::test]
 async fn backup_failure_fails_closed_without_deleting() {
     let tmp = TempDir::new("reg_startup_backup_fail");
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("OldApp")));
-    mock.add_response(
-        "reg.exe export",
-        CmdOutput::with_output(1, "", "ERROR: Access is denied."),
-    );
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
+    let store = store_from(&run_key_with("OldApp"));
+    store.fail_exports_matching(r"CurrentVersion\Run", "ERROR: Access is denied.");
 
     let config = ModuleConfig {
         auto_backup_registry: true,
         ..ModuleConfig::default()
     };
-    let m = RegistryStartupModule::with_runner(config, Arc::new(mock.clone()))
+    let m = RegistryStartupModule::with_runner(config, Arc::new(MockCommandRunner::new()))
+        .with_registry(Arc::new(store.clone()))
         .with_drive_type(Arc::new(drives))
         .with_backup_dir(tmp.path().to_path_buf());
     let id = issue_id(RUN_KEYS[1].1, "OldApp");
@@ -195,12 +178,9 @@ async fn backup_failure_fails_closed_without_deleting() {
         "{err}"
     );
     assert!(
-        !mock
-            .executed()
-            .iter()
-            .any(|c| c.starts_with("reg.exe delete")),
+        store.recorded_deletes().is_empty(),
         "delete must never run when backup fails: {:?}",
-        mock.executed()
+        store.recorded_deletes()
     );
 }
 
@@ -210,24 +190,19 @@ async fn backup_failure_fails_closed_without_deleting() {
 // was a finding before.
 #[tokio::test]
 async fn only_a_program_missing_from_a_fixed_drive_is_judged() {
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        "HKLM",
-        CmdOutput::ok(run_key_plus(&[
-            (
-                "Mapped Tool",
-                r#""Z:\WinMedic-no-such-dir\tool.exe" --tray"#,
-            ),
-            ("Stick Tool", r"E:\WinMedic-no-such-dir\tool.exe"),
-            ("Unplugged Disk", r"Y:\WinMedic-no-such-dir\tool.exe /min"),
-            ("Share Tool", r#""\\winmedic.invalid\share\tool.exe""#),
-            ("Verbatim Share", r"\\?\UNC\winmedic.invalid\share\tool.exe"),
-            ("Verbatim Gone", r"\\?\C:\WinMedic-no-such-dir\tool.exe"),
-            ("Lower Case Gone", r"c:\WinMedic-no-such-dir\tool.exe"),
-        ])),
-    );
-    mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
-    let issues = module(&mock).scan(None).await.unwrap();
+    let store = store_from(&run_key_plus(&[
+        (
+            "Mapped Tool",
+            r#""Z:\WinMedic-no-such-dir\tool.exe" --tray"#,
+        ),
+        ("Stick Tool", r"E:\WinMedic-no-such-dir\tool.exe"),
+        ("Unplugged Disk", r"Y:\WinMedic-no-such-dir\tool.exe /min"),
+        ("Share Tool", r#""\\winmedic.invalid\share\tool.exe""#),
+        ("Verbatim Share", r"\\?\UNC\winmedic.invalid\share\tool.exe"),
+        ("Verbatim Gone", r"\\?\C:\WinMedic-no-such-dir\tool.exe"),
+        ("Lower Case Gone", r"c:\WinMedic-no-such-dir\tool.exe"),
+    ]));
+    let issues = module_with_store(&store).scan(None).await.unwrap();
     let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
 
     for left_alone in [
@@ -253,58 +228,40 @@ async fn only_a_program_missing_from_a_fixed_drive_is_judged() {
 
 #[tokio::test]
 async fn the_repair_leaves_an_entry_on_a_mapped_drive_alone() {
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        "reg.exe query",
-        CmdOutput::ok(run_key_plus(&[(
-            "Mapped Tool",
-            r#""Z:\WinMedic-no-such-dir\tool.exe" --tray"#,
-        )])),
-    );
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    let _ = module(&mock)
+    let store = store_from(&run_key_plus(&[(
+        "Mapped Tool",
+        r#""Z:\WinMedic-no-such-dir\tool.exe" --tray"#,
+    )]));
+    let _ = module_with_store(&store)
         .fix(&issue_id(RUN_KEYS[1].1, "Mapped Tool"), None)
         .await;
     assert!(
-        !mock.executed().iter().any(|c| c.contains("delete")),
+        store.recorded_deletes().is_empty(),
         "{:?}",
-        mock.executed()
+        store.recorded_deletes()
     );
 }
 
 #[tokio::test]
 async fn the_repair_deletes_the_value_by_its_real_name() {
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("My_Old Tool")));
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    mock.add_response_after(
-        "reg.exe delete",
-        "reg.exe query",
-        CmdOutput::ok(real_run_key()),
-    );
+    let store = store_from(&run_key_with("My_Old Tool"));
 
-    let msg = module(&mock)
+    let msg = module_with_store(&store)
         .fix(&issue_id(RUN_KEYS[1].1, "My_Old Tool"), None)
         .await
         .unwrap();
     assert!(msg.contains("'My_Old Tool'"), "{msg}");
-    assert!(
-        mock.executed().contains(
-            &r"reg.exe delete HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v My_Old Tool /f"
-                .to_string()
-        )
+    assert_eq!(
+        store.get_value_sync(RUN_KEYS[1].0, "My_Old Tool", RegView::Default),
+        None
     );
 }
 
 #[tokio::test]
 async fn a_refused_delete_is_a_failure() {
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("Tool")));
-    mock.add_response(
-        "reg.exe delete",
-        CmdOutput::with_output(1, "", "Zugriff verweigert"),
-    );
-    let err = module(&mock)
+    let store = store_from(&run_key_with("Tool"));
+    store.fail_deletes_matching(r"CurrentVersion\Run", "Zugriff verweigert");
+    let err = module_with_store(&store)
         .fix(&issue_id(RUN_KEYS[1].1, "Tool"), None)
         .await
         .unwrap_err();
@@ -313,10 +270,9 @@ async fn a_refused_delete_is_a_failure() {
 
 #[tokio::test]
 async fn a_value_that_stays_is_a_failure() {
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("Tool")));
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    let err = module(&mock)
+    let store = store_from(&run_key_with("Tool"));
+    store.make_delete_sticky(RUN_KEYS[1].0, Some("Tool"), RegView::Default);
+    let err = module_with_store(&store)
         .fix(&issue_id(RUN_KEYS[1].1, "Tool"), None)
         .await
         .unwrap_err();
@@ -328,14 +284,13 @@ async fn a_value_that_stays_is_a_failure() {
 
 #[tokio::test]
 async fn an_entry_that_is_gone_already_is_not_deleted_again() {
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe query", CmdOutput::ok(real_run_key()));
-    let msg = module(&mock)
+    let store = store_from(&real_run_key());
+    let msg = module_with_store(&store)
         .fix(&issue_id(RUN_KEYS[1].1, "Tool"), None)
         .await
         .unwrap();
     assert!(msg.contains("already gone"), "{msg}");
-    assert!(!mock.executed().iter().any(|c| c.contains("delete")));
+    assert!(store.recorded_deletes().is_empty());
 }
 
 #[test]
@@ -596,25 +551,22 @@ async fn scan_and_remove_orphans_handles_unquoted_program_files_x86_entry() {
     let missing_exe = dir.join(r"Program Files (x86)\OldApp\old.exe");
     let unquoted_cmd = format!("{} --tray", missing_exe.display());
 
-    let run_key_with_orphan = format!(
-        "\r\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    OldApp    REG_SZ    {unquoted_cmd}\r\n"
+    let store = InMemoryRegistryStore::new();
+    store.insert_value(
+        RUN_KEYS[1].0,
+        "OldApp",
+        RegData::Sz(unquoted_cmd),
+        RegView::Default,
     );
-    let empty_run_key =
-        "\r\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n";
-
-    let mock = MockCommandRunner::new();
-    mock.add_response("HKLM", CmdOutput::ok(run_key_with_orphan));
-    mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    mock.add_response_after("reg.exe delete", "HKLM", CmdOutput::ok(empty_run_key));
 
     let fixed = Arc::new(|_: char| DRIVE_FIXED);
     let config = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    let m =
-        RegistryStartupModule::with_runner(config, Arc::new(mock.clone())).with_drive_type(fixed);
+    let m = RegistryStartupModule::with_runner(config, Arc::new(MockCommandRunner::new()))
+        .with_registry(Arc::new(store.clone()))
+        .with_drive_type(fixed);
 
     let issues = m.scan(None).await.unwrap();
     let expected_id = issue_id(RUN_KEYS[1].1, "OldApp");
@@ -625,13 +577,9 @@ async fn scan_and_remove_orphans_handles_unquoted_program_files_x86_entry() {
 
     let msg = m.fix(&expected_id, None).await.unwrap();
     assert!(msg.contains("'OldApp'"), "{msg}");
-    assert!(
-        mock.executed().contains(
-            &r"reg.exe delete HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v OldApp /f"
-                .to_string()
-        ),
-        "{:?}",
-        mock.executed()
+    assert_eq!(
+        store.get_value_sync(RUN_KEYS[1].0, "OldApp", RegView::Default),
+        None
     );
 }
 

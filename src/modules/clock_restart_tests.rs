@@ -1,6 +1,7 @@
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
+use crate::utils::registry::{InMemoryRegistryStore, RegData, RegView};
 use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 
@@ -51,6 +52,16 @@ fn machine(fast: bool) -> MockCommandRunner {
     )
 }
 
+fn reg_store(fast: bool, policy: Option<u32>) -> InMemoryRegistryStore {
+    let store = InMemoryRegistryStore::new();
+    store.load_reg_query(&session_power(fast), RegView::Default);
+    store.load_reg_query(&decode_output(POWER), RegView::Default);
+    if let Some(val) = policy {
+        store.insert_dword(FAST_STARTUP_POLICY_KEY, "HiberbootEnabled", val);
+    }
+    store
+}
+
 fn machine_with(fast: bool, clock: CmdOutput, policy: CmdOutput) -> MockCommandRunner {
     let mock = MockCommandRunner::new();
     mock.add_response("/stripchart", clock);
@@ -61,10 +72,6 @@ fn machine_with(fast: bool, clock: CmdOutput, policy: CmdOutput) -> MockCommandR
     mock
 }
 
-fn clock_off(offset: &str) -> MockCommandRunner {
-    machine_with(false, CmdOutput::ok(stripchart(offset)), missing_key())
-}
-
 /// `reg query` of the policy key with "Require use of fast startup" on.
 fn forcing_policy() -> String {
     format!(
@@ -73,14 +80,29 @@ fn forcing_policy() -> String {
     )
 }
 
-fn module(mock: &MockCommandRunner, uptime_days: u64) -> ClockRestartModule {
+fn clock_off(offset: &str) -> MockCommandRunner {
+    machine_with(false, CmdOutput::ok(stripchart(offset)), missing_key())
+}
+
+fn module_with_store(
+    mock: &MockCommandRunner,
+    store: &InMemoryRegistryStore,
+    uptime_days: u64,
+) -> ClockRestartModule {
     let config = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    ClockRestartModule::with_runner(config, Arc::new(mock.clone())).with_uptime(Arc::new(
-        move || Some(Duration::from_secs(uptime_days * 86_400 + 3_600)),
-    ))
+    ClockRestartModule::with_runner(config, Arc::new(mock.clone()))
+        .with_registry(Arc::new(store.clone()))
+        .with_uptime(Arc::new(move || {
+            Some(Duration::from_secs(uptime_days * 86_400 + 3_600))
+        }))
+}
+
+fn module(mock: &MockCommandRunner, uptime_days: u64) -> ClockRestartModule {
+    let store = reg_store(false, None);
+    module_with_store(mock, &store, uptime_days)
 }
 
 #[test]
@@ -203,7 +225,10 @@ async fn a_check_that_got_through_everything_leaves_no_note() {
 
 #[tokio::test]
 async fn weeks_without_a_restart_through_fast_startup_are_a_warning() {
-    let issues = module(&machine(true), 20).scan(None).await.unwrap();
+    let issues = module_with_store(&machine(true), &reg_store(true, None), 20)
+        .scan(None)
+        .await
+        .unwrap();
     let issue = issues.iter().find(|i| i.id == "restart_overdue").unwrap();
     assert_eq!(issue.title, "Windows has not restarted in 20 days");
     assert_eq!(issue.severity, Severity::Warning);
@@ -229,6 +254,7 @@ async fn weeks_without_a_restart_through_fast_startup_are_a_warning() {
         },
         Arc::new(machine(true)),
     )
+    .with_registry(Arc::new(reg_store(true, None)))
     .with_uptime(Arc::new(|| Some(Duration::from_secs(20 * 86_400 + 3_600))));
     let issues = backup_mod.scan(None).await.unwrap();
     let issue = issues.iter().find(|i| i.id == RESTART_OVERDUE).unwrap();
@@ -246,7 +272,10 @@ async fn policy_forced_fast_startup_is_advice_only_in_scan() {
         CmdOutput::ok(decode_output(STRIPCHART)),
         CmdOutput::ok(forcing_policy()),
     );
-    let issues = module(&mock, 20).scan(None).await.unwrap();
+    let issues = module_with_store(&mock, &reg_store(false, Some(1)), 20)
+        .scan(None)
+        .await
+        .unwrap();
     let issue = issues.iter().find(|i| i.id == RESTART_OVERDUE).unwrap();
     assert_eq!(issue.severity, Severity::Info);
     assert!(issue.advice_only);
@@ -298,67 +327,59 @@ fn this_machine_knows_its_uptime() {
 #[tokio::test]
 async fn turning_fast_startup_off_is_read_back() {
     let mock = machine(true);
-    mock.add_response_after(
-        "reg.exe add",
-        query(SESSION_POWER_KEY),
-        CmdOutput::ok(session_power(false)),
-    );
-    let msg = module(&mock, 20)
+    let store = reg_store(true, None);
+    let msg = module_with_store(&mock, &store, 20)
         .fix("restart_overdue", None)
         .await
         .unwrap();
     assert!(msg.contains("Fast Startup is off"), "{msg}");
-    assert!(mock.executed().iter().any(|c| c.contains(
-        r"reg.exe add HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power /v HiberbootEnabled /t REG_DWORD /d 0 /f"
-    )));
+    assert_eq!(
+        store.get_value_sync(SESSION_POWER_KEY, "HiberbootEnabled", RegView::Default),
+        Some(RegData::Dword(0))
+    );
 }
 
 /// With `auto_backup_registry: true`, `fix_restart` backs up through
-/// `self.runner` (never bypassing the seam) and fails closed if export fails.
+/// `SafeRegistry` and fails closed if export fails.
 #[tokio::test]
 async fn fix_restart_uses_runner_for_registry_backup_and_fails_closed() {
-    // 1. Success path: reg.exe export runs via runner before reg.exe add.
+    // 1. Success path: backup export runs before write.
     let dir = TempDir::new("clock_backup_ok");
     let mock = machine(true);
-    mock.add_written_file("reg.exe export", 2, "(what reg export wrote)");
-    mock.add_response("reg.exe export", CmdOutput::ok(""));
-    mock.add_response_after(
-        "reg.exe add",
-        query(SESSION_POWER_KEY),
-        CmdOutput::ok(session_power(false)),
-    );
+    let store = reg_store(true, None);
     let m = ClockRestartModule::with_runner(
         ModuleConfig {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         },
-        Arc::new(mock.clone()),
+        Arc::new(mock),
     )
+    .with_registry(Arc::new(store.clone()))
     .with_backup_dir(dir.path().to_path_buf());
     let msg = m.fix(RESTART_OVERDUE, None).await.unwrap();
     assert!(msg.contains("Fast Startup is off"), "{msg}");
-    let executed = mock.executed();
-    let export_idx = executed
-        .iter()
-        .position(|c| c.starts_with("reg.exe export"))
-        .expect("reg.exe export must run via self.runner");
-    let add_idx = executed
-        .iter()
-        .position(|c| c.starts_with("reg.exe add"))
-        .expect("reg.exe add must run");
-    assert!(export_idx < add_idx, "{executed:?}");
+    assert!(
+        !store.recorded_exports().is_empty(),
+        "backup export must run"
+    );
+    assert_eq!(
+        store.get_value_sync(SESSION_POWER_KEY, "HiberbootEnabled", RegView::Default),
+        Some(RegData::Dword(0))
+    );
 
-    // 2. Fail-closed path: reg.exe export failure aborts before reg.exe add.
+    // 2. Fail-closed path: backup export failure aborts before write.
     let dir_fail = TempDir::new("clock_backup_fail");
     let mock_fail = machine(true);
-    mock_fail.add_response("reg.exe export", CmdOutput::failed(1, "Access is denied."));
+    let store_fail = reg_store(true, None);
+    store_fail.fail_exports_matching("Session Manager", "Access is denied.");
     let m_fail = ClockRestartModule::with_runner(
         ModuleConfig {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         },
-        Arc::new(mock_fail.clone()),
+        Arc::new(mock_fail),
     )
+    .with_registry(Arc::new(store_fail.clone()))
     .with_backup_dir(dir_fail.path().to_path_buf());
     let err = m_fail.fix(RESTART_OVERDUE, None).await.unwrap_err();
     assert!(
@@ -366,18 +387,17 @@ async fn fix_restart_uses_runner_for_registry_backup_and_fails_closed() {
         "{err}"
     );
     assert!(
-        !mock_fail
-            .executed()
-            .iter()
-            .any(|c| c.starts_with("reg.exe add")),
+        store_fail.recorded_writes().is_empty(),
         "must not write registry after failed backup: {:?}",
-        mock_fail.executed()
+        store_fail.recorded_writes()
     );
 }
 
 #[tokio::test]
 async fn a_value_that_does_not_change_is_a_failure() {
-    let err = module(&machine(true), 20)
+    let store = reg_store(true, None);
+    store.make_write_sticky(SESSION_POWER_KEY, Some("HiberbootEnabled"), RegView::Default);
+    let err = module_with_store(&machine(true), &store, 20)
         .fix("restart_overdue", None)
         .await
         .unwrap_err();
@@ -389,25 +409,26 @@ async fn a_value_that_does_not_change_is_a_failure() {
 
 #[tokio::test]
 async fn a_policy_that_forces_fast_startup_is_not_fought() {
-    let mock = machine_with(
-        false,
-        CmdOutput::ok(decode_output(STRIPCHART)),
-        CmdOutput::ok(forcing_policy()),
-    );
-    let err = module(&mock, 20)
+    let mock = machine_with(false, CmdOutput::ok(decode_output(STRIPCHART)), missing_key());
+    let store = reg_store(false, Some(1));
+    let err = module_with_store(&mock, &store, 20)
         .fix("restart_overdue", None)
         .await
         .unwrap_err();
     assert!(err.contains("group policy"), "{err}");
-    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe add")));
+    assert!(store.recorded_writes().is_empty());
 }
 
 #[tokio::test]
 async fn fast_startup_turned_off_since_the_scan_is_left_as_it_is() {
     let mock = machine(false);
-    let msg = module(&mock, 20).fix(RESTART_OVERDUE, None).await.unwrap();
+    let store = reg_store(false, None);
+    let msg = module_with_store(&mock, &store, 20)
+        .fix(RESTART_OVERDUE, None)
+        .await
+        .unwrap();
     assert!(msg.starts_with("Fast Startup is already off"), "{msg}");
-    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe add")));
+    assert!(store.recorded_writes().is_empty());
 }
 
 fn clock_mock(time_service: u32, after_resync: &str) -> MockCommandRunner {

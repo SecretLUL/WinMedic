@@ -1,6 +1,7 @@
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
+use crate::utils::registry::InMemoryRegistryStore;
 
 // Captured on a German Windows 11; see tests/fixtures/README.md.
 const MEMORY_MANAGEMENT: &[u8] =
@@ -20,28 +21,34 @@ fn memory_management(data: &str) -> String {
     )
 }
 
-/// Wire up the four probes a scan makes. The registry key and each CIM
-/// class have a distinct name, which is what the mock matches on.
+fn reg_store(paging_files: &str) -> InMemoryRegistryStore {
+    let store = InMemoryRegistryStore::new();
+    store.load_reg_query(&memory_management(paging_files), RegView::Default);
+    store
+}
+
+/// Wire up the four probes a scan makes.
 fn mock_system(
     paging_files: &str,
     usage: &str,
     setting: &str,
     logical_disk: &str,
-) -> MockCommandRunner {
+) -> (MockCommandRunner, InMemoryRegistryStore) {
     let mock = MockCommandRunner::new();
-    mock.add_response(
-        "Memory Management",
-        CmdOutput::ok(memory_management(paging_files)),
-    );
     mock.add_response("Win32_PageFileUsage", CmdOutput::ok(usage));
     mock.add_response("Win32_PageFileSetting", CmdOutput::ok(setting));
     mock.add_response("Win32_LogicalDisk", CmdOutput::ok(logical_disk));
-    mock
+    (mock, reg_store(paging_files))
 }
 
 /// The module on a machine with `ram_gib` of RAM.
-fn module(mock: MockCommandRunner, ram_gib: u64) -> PageFileModule {
-    PageFileModule::with_runner(Arc::new(mock)).with_ram(Arc::new(move || ram_gib * GIB))
+fn module(
+    (mock, store): (MockCommandRunner, InMemoryRegistryStore),
+    ram_gib: u64,
+) -> PageFileModule {
+    PageFileModule::with_runner(Arc::new(mock))
+        .with_registry(Arc::new(store))
+        .with_ram(Arc::new(move || ram_gib * GIB))
 }
 
 /// A 500 GB volume with 250 GB free.
@@ -172,10 +179,6 @@ async fn an_absent_page_file_under_automatic_management_is_not_reported() {
 #[tokio::test]
 async fn probes_that_failed_are_told_to_the_window() {
     let mock = MockCommandRunner::new();
-    mock.add_response(
-        "Memory Management",
-        CmdOutput::ok(decode_output(MEMORY_MANAGEMENT)),
-    );
     for class in [
         "Win32_PageFileUsage",
         "Win32_PageFileSetting",
@@ -183,7 +186,7 @@ async fn probes_that_failed_are_told_to_the_window() {
     ] {
         mock.add_response(class, CmdOutput::failed(1, "Access denied"));
     }
-    let module = module(mock, 16);
+    let module = module((mock, reg_store(AUTOMATIC)), 16);
     module.scan(None).await.unwrap();
     assert_eq!(
         module.not_checked(),
@@ -195,17 +198,13 @@ async fn probes_that_failed_are_told_to_the_window() {
 async fn failed_probe_with_non_empty_stdout_still_marks_not_checked() {
     let mock = MockCommandRunner::new();
     mock.add_response(
-        "Memory Management",
-        CmdOutput::ok(decode_output(MEMORY_MANAGEMENT)),
-    );
-    mock.add_response(
         "Win32_PageFileUsage",
         CmdOutput::with_output(1, "partial output", "WMI crashed"),
     );
     mock.add_response("Win32_PageFileSetting", CmdOutput::ok(""));
     mock.add_response("Win32_LogicalDisk", CmdOutput::ok(ROOMY_DISK));
 
-    let module = module(mock, 16);
+    let module = module((mock, reg_store(AUTOMATIC)), 16);
     module.scan(None).await.unwrap();
     assert_eq!(module.not_checked(), [USAGE_NOT_CHECKED]);
 }
@@ -219,13 +218,14 @@ async fn a_missing_value_is_not_read_as_an_empty_one() {
         .filter(|line| !line.contains("PagingFiles"))
         .map(|line| format!("{line}\r\n"))
         .collect();
+    let store = InMemoryRegistryStore::new();
+    store.load_reg_query(&without_value, RegView::Default);
     let mock = MockCommandRunner::new();
-    mock.add_response("Memory Management", CmdOutput::ok(without_value));
     mock.add_response("Win32_PageFileUsage", CmdOutput::ok(""));
     mock.add_response("Win32_PageFileSetting", CmdOutput::ok(""));
     mock.add_response("Win32_LogicalDisk", CmdOutput::ok(ROOMY_DISK));
 
-    let module = module(mock, 4);
+    let module = module((mock, store), 4);
     let issues = module.scan(None).await.unwrap();
     assert!(!issues.iter().any(|i| i.id == "pagefile_disabled"));
     assert_eq!(module.not_checked(), [PAGE_FILE_NOT_CHECKED]);
@@ -540,25 +540,17 @@ async fn a_failing_repair_is_reported_as_a_failure() {
 
 #[tokio::test]
 async fn a_configuration_query_that_fails_fails_the_module() {
-    // `reg` could not be run at all: nothing is known about the page files.
+    let store = InMemoryRegistryStore::new();
+    store.fail_reads_matching("Memory Management", "Access denied");
     let mock = MockCommandRunner::new();
     mock.add_response("Win32_PageFileUsage", CmdOutput::ok(""));
-    let err = module(mock, 16).scan(None).await.unwrap_err();
+    let err = module((mock, store), 16).scan(None).await.unwrap_err();
     assert!(err.contains("could not be read"), "{err}");
 }
 
 #[tokio::test]
 async fn a_missing_key_judges_nothing_and_fails_nothing() {
-    // Distinct from the case above: `reg` ran and said the key does not
-    // exist (exit code 1, translated text). The other checks still run.
     let mock = MockCommandRunner::new();
-    mock.add_response(
-        "Memory Management",
-        CmdOutput::failed(
-            1,
-            "FEHLER: Der angegebene Registrierungsschlüssel bzw. Wert wurde nicht gefunden.",
-        ),
-    );
     mock.add_response(
         "Win32_PageFileUsage",
         CmdOutput::ok(r"C:\pagefile.sys|2048|1800|2040"),
@@ -569,7 +561,10 @@ async fn a_missing_key_judges_nothing_and_fails_nothing() {
         CmdOutput::ok("C:|536870912000|314572800"),
     );
 
-    let issues = module(mock, 16).scan(None).await.unwrap();
+    let issues = module((mock, InMemoryRegistryStore::new()), 16)
+        .scan(None)
+        .await
+        .unwrap();
     assert!(!issues.iter().any(|i| i.id == "pagefile_disabled"));
     assert!(issues.iter().any(|i| i.id == "pagefile_low_space_c"));
 }
@@ -579,7 +574,6 @@ async fn the_page_file_check_asks_wmi_nothing_it_cannot_do_without() {
     // Every CIM query failing costs the checks that need it, never the
     // disabled-page-file finding and never the module.
     let mock = MockCommandRunner::new();
-    mock.add_response("Memory Management", CmdOutput::ok(memory_management("")));
     for class in [
         "Win32_PageFileUsage",
         "Win32_PageFileSetting",
@@ -588,7 +582,10 @@ async fn the_page_file_check_asks_wmi_nothing_it_cannot_do_without() {
         mock.add_response(class, CmdOutput::failed(1, "Timeout"));
     }
 
-    let issues = module(mock.clone(), 4).scan(None).await.unwrap();
+    let issues = module((mock.clone(), reg_store("")), 4)
+        .scan(None)
+        .await
+        .unwrap();
     assert!(issues.iter().any(|i| i.id == "pagefile_disabled"));
     assert!(
         !mock

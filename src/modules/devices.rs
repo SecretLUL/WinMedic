@@ -20,8 +20,8 @@ pub(crate) use crate::utils::pnp::slug;
 use crate::utils::pnp::{NO_DRIVER, PnpDevice};
 pub use crate::utils::pnp::{Remedy, meaning, remedy};
 use crate::utils::registry::{
-    RegView, RegistryStore, SafeRegistry, WU_POLICY_KEY, WindowsRegistryStore,
-    drivers_excluded_from_updates,
+    InMemoryRegistryStore, RegView, RegistryStore, SafeRegistry, WU_POLICY_KEY,
+    WindowsRegistryStore, drivers_excluded_from_updates,
 };
 use crate::utils::service::{
     self, RestartOutcome, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, ScopedStopError,
@@ -199,8 +199,7 @@ impl DevicesModule {
 
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
         let root = crate::utils::cmd::windows_root();
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             runner,
             registry,

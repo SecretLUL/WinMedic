@@ -19,7 +19,9 @@ use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
 use crate::utils::fs_stats::format_bytes;
-use crate::utils::registry::{self, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore};
+use crate::utils::registry::{
+    self, InMemoryRegistryStore, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -152,8 +154,7 @@ impl PageFileModule {
     }
 
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             runner,
             registry,
