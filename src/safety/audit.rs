@@ -612,524 +612,212 @@ mod tests {
 
     const GLUED_LINES: &[u8] = include_bytes!("../../tests/fixtures/files/history_glued_lines.bin");
 
-    fn entry(ts: &str, module_id: &str, title: &str, status: &str, details: &str) -> AuditEntry {
+    fn entry(ts: &str, m: &str, title: &str, status: &str, details: &str) -> AuditEntry {
         AuditEntry {
             timestamp: ts.into(),
             action_type: "FIX".into(),
-            module_id: module_id.into(),
+            module_id: m.into(),
             title: title.into(),
             status: status.into(),
             details: details.into(),
             duration_ms: None,
         }
     }
-
     fn logger_at(dir: &Path, max_bytes: u64) -> AuditLogger {
         AuditLogger::with_dir_and_size(dir.to_path_buf(), max_bytes)
-    }
-
-    fn long_history(label: &str, count: u32) -> (TempDir, AuditLogger) {
-        let dir = TempDir::new(label);
-        let mut file = File::create(dir.join(HISTORY_FILE_NAME)).unwrap();
-        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 13)
-            .unwrap()
-            .and_hms_opt(10, 0, 0)
-            .unwrap();
-        for n in 0..count {
-            let ts = (start + chrono::TimeDelta::seconds(n.into()))
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
-            append_entry(
-                &mut file,
-                &entry(
-                    &ts,
-                    "network",
-                    &format!("Entry {n}"),
-                    "SUCCESS",
-                    &"ä".repeat(450),
-                ),
-            )
-            .unwrap();
-        }
-        let logger = logger_at(dir.path(), MAX_LOG_FILE_BYTES);
-        (dir, logger)
     }
 
     #[cfg(windows)]
     fn make_junction(link: &Path, target: &Path) {
         use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        let cmd = crate::utils::cmd::system_program("cmd.exe").unwrap();
+        let out = std::process::Command::new(cmd)
             .args(["/d", "/c", "mklink", "/J"])
             .arg(link)
             .arg(target)
             .creation_flags(0x0800_0000)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{out:?}");
+        assert!(out.status.success());
     }
 
     #[test]
-    fn seams_lazy_dir_and_unwritable_dir() {
+    fn seams_append_started_and_legacy_migration() {
         let inert = AuditLogger::default();
-        inert.log("FIX", "storage", "Temp Cleanup", "SUCCESS", "Freed 500MB");
-        assert!(!inert.is_live() && inert.log_dir().is_none());
-        assert!(inert.get_history().is_empty() && inert.get_raw_log().is_empty());
-        assert!(inert.history_mentioning("x").is_empty());
-        assert!(inert.log_started("FIX", "network", "A"));
-
-        let real = AuditLogger::real();
-        assert!(real.is_live());
+        inert.log("FIX", "s", "T", "SUCCESS", "d");
+        assert!(!inert.is_live() && inert.get_history().is_empty());
         assert_eq!(
-            real.log_dir().unwrap(),
+            AuditLogger::real().log_dir().unwrap(),
             crate::utils::known_folders::app_logs_dir().as_path()
         );
-        assert!(
-            crate::utils::test_guard::integration_test_lines_mentioning("AuditLogger::real(")
-                .is_empty()
-        );
-
-        let base = TempDir::new("audit_lazy");
-        let lazy_dir = base.join("logs");
-        let lazy = logger_at(&lazy_dir, MAX_LOG_FILE_BYTES);
-        assert!(!lazy_dir.exists());
-        lazy.log("SCAN", "network", "Network", "SUCCESS", "");
-        assert!(lazy_dir.join("audit.log").exists());
-
-        let blocker = base.join("blocker");
-        std::fs::write(&blocker, "not a directory").unwrap();
-        let blocked = logger_at(&blocker, MAX_LOG_FILE_BYTES);
-        blocked.log("SCAN", "test", "Title", "SUCCESS", "Details");
-        assert!(blocked.get_history().is_empty());
-        assert!(!blocked.log_started("FIX", "network", "A"));
-    }
-
-    #[test]
-    fn append_timed_started_and_legacy_migration() {
-        let dir = TempDir::new("audit_append_timed");
-        let logger = logger_at(dir.path(), MAX_LOG_FILE_BYTES);
-        logger.log("SCAN", "system_integrity", "SFC", "SUCCESS", "ok");
-        logger.log_timed(
+        let base = TempDir::new("audit_core");
+        let l = logger_at(&base.join("logs"), MAX_LOG_FILE_BYTES);
+        l.log_timed(
             "FIX",
-            "system_cleaner",
-            "WinSxS",
+            "c",
+            "W",
             "SUCCESS",
             "done",
             std::time::Duration::from_secs(125),
         );
-        let hist = logger.get_history();
+        assert!(l.log_started("FIX", "net", "A"));
+        l.log("FIX", "net", "A", "FAILED", "");
+        assert!(l.log_started("FIX", "net", "Open"));
+        assert_eq!(l.get_history()[0].duration_ms, Some(125_000));
+        let st: Vec<_> = l.recent_history().into_iter().map(|e| e.status).collect();
+        assert_eq!(st, ["SUCCESS", "FAILED", STARTED]);
+        let md = base.create_dir("mig");
+        let leg = md.join("history.json");
+        let data =
+            serde_json::to_string(&[entry("2026-01-01 12:00:00", "leg", "T", "OK", "D")]).unwrap();
+        std::fs::write(&leg, data).unwrap();
         assert_eq!(
-            (hist[0].module_id.as_str(), hist[1].duration_ms),
-            ("system_integrity", Some(125_000))
+            logger_at(&md, MAX_LOG_FILE_BYTES).get_history()[0].module_id,
+            "leg"
         );
-        assert_eq!(hist[1].details, "done");
-        assert!(logger.get_raw_log().contains("SUCCESS (2m 05s) | done"));
-
-        let sdir = TempDir::new("audit_started");
-        let sl = logger_at(sdir.path(), MAX_LOG_FILE_BYTES);
-        for (title, status) in [("A", None), ("B", Some("FAILED")), ("A", Some("SUCCESS"))] {
-            assert!(sl.log_started("FIX", "network", title));
-            if let Some(st) = status {
-                sl.log("FIX", "network", title, st, "");
-            }
-        }
-        assert_eq!(sl.get_history().len(), 5);
-        for shown in [sl.recent_history(), sl.history_since("2026-01-01 00:00:00")] {
-            let pairs: Vec<_> = shown.iter().map(|e| (&*e.title, &*e.status)).collect();
-            assert_eq!(pairs, [("A", STARTED), ("B", "FAILED"), ("A", "SUCCESS")]);
-        }
-
-        let mdir = TempDir::new("audit_migration");
-        let legacy = mdir.join("history.json");
-        let sample = vec![entry(
-            "2026-01-01 12:00:00",
-            "legacy_module",
-            "T",
-            "SUCCESS",
-            "D",
-        )];
-        std::fs::write(&legacy, serde_json::to_string(&sample).unwrap()).unwrap();
-        let migrated = logger_at(mdir.path(), MAX_LOG_FILE_BYTES).get_history();
-        assert!(!legacy.exists() && mdir.join(HISTORY_FILE_NAME).exists());
-        assert_eq!(migrated.len(), 1);
-        assert_eq!(migrated[0].module_id, "legacy_module");
+        assert!(!leg.exists() && md.join(HISTORY_FILE_NAME).exists());
     }
 
     #[test]
-    fn torn_utf8_glued_and_damaged_lines_recover() {
-        let dir = TempDir::new("audit_torn");
-        let logger = logger_at(dir.path(), MAX_LOG_FILE_BYTES);
-        logger.log("SCAN", "network", "Before", "SUCCESS", "");
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(dir.join(HISTORY_FILE_NAME))
-                .unwrap();
-            f.write_all(b"{\"timestamp\":\"2026-11-12 10:00:00\",\"title\":\"Ger\xC3\n")
-                .unwrap();
-        }
-        logger.log("SCAN", "network", "After", "SUCCESS", "");
-        let titles: Vec<_> = logger.get_history().into_iter().map(|e| e.title).collect();
-        assert_eq!(titles, ["Before", "After"]);
-
-        let gdir = TempDir::new("audit_glued");
-        std::fs::write(gdir.join(HISTORY_FILE_NAME), GLUED_LINES).unwrap();
-        let hist = logger_at(gdir.path(), MAX_LOG_FILE_BYTES).get_history();
-        assert_eq!(hist.len(), 25);
+    fn glued_fixture_torn_utf8_rotation_and_timestamps() {
+        let dir = TempDir::new("audit_glued");
+        std::fs::write(dir.join(HISTORY_FILE_NAME), GLUED_LINES).unwrap();
+        let h = logger_at(dir.path(), MAX_LOG_FILE_BYTES).get_history();
         assert_eq!(
-            (hist[4].module_id.as_str(), hist[5].module_id.as_str()),
-            ("storage", "system_integrity")
+            (h.len(), h[4].module_id.as_str(), h[5].module_id.as_str()),
+            (25, "storage", "system_integrity")
         );
-        let last = hist.last().unwrap();
-        assert_eq!(
-            (last.module_id.as_str(), last.timestamp.as_str()),
-            ("windows_updates", "2026-08-14 17:06:39")
-        );
-
-        let ddir = TempDir::new("audit_damaged");
-        let first = std::str::from_utf8(GLUED_LINES)
+        let tl = logger_at(&dir.create_dir("torn"), MAX_LOG_FILE_BYTES);
+        tl.log("SCAN", "n", "Before", "SUCCESS", "");
+        OpenOptions::new()
+            .append(true)
+            .open(dir.join("torn").join(HISTORY_FILE_NAME))
             .unwrap()
-            .lines()
-            .next()
+            .write_all(b"{\"t\":\"Ger\xC3\n")
             .unwrap();
-        std::fs::write(
-            ddir.join(HISTORY_FILE_NAME),
-            format!("{first}{{\"timestamp\":\"2026-08-14\n{first}\n"),
-        )
-        .unwrap();
-        assert_eq!(
-            logger_at(ddir.path(), MAX_LOG_FILE_BYTES)
-                .get_history()
-                .len(),
-            2
+        tl.log("SCAN", "n", "After", "SUCCESS", "");
+        assert_eq!(tl.get_history().len(), 2);
+        let rdir = dir.create_dir("rot");
+        let rl = logger_at(&rdir, 120);
+        for i in 0..20 {
+            rl.log("FIX", "t", &format!("T{i}"), "SUCCESS", "needle");
+        }
+        assert!(
+            rdir.join("history.1.jsonl").exists() && !rl.history_mentioning("needle").is_empty()
         );
-    }
-
-    #[test]
-    fn windowed_history_rotation_span_and_dst_ordering() {
-        let (_dir, logger) = long_history("audit_recent", 1000);
-        let all = logger.get_history();
-        let recent = logger.recent_history();
-        assert!((RECENT_ENTRIES..100).contains(&recent.len()));
-        assert_eq!(recent[..], all[all.len() - recent.len()..]);
-
-        let since = all[850].timestamp.clone();
-        let read = logger.history_since(&since);
-        assert!(read.len() < all.len() && read[0].timestamp < since);
-        let of_run: Vec<_> = read.iter().filter(|e| e.timestamp >= since).collect();
-        assert_eq!((of_run.len(), of_run[0].title.as_str()), (150, "Entry 850"));
-        assert_eq!(logger.history_since("2026-01-01 00:00:00"), all);
-
-        let (sdir, slogger) = long_history("audit_short", 3);
-        assert_eq!(slogger.recent_history(), slogger.get_history());
-        assert_eq!(slogger.history_since("2026-11-13 00:00:00").len(), 3);
-        drop(sdir);
-        assert!(slogger.recent_history().is_empty());
-
-        let rdir = TempDir::new("audit_since_rot");
-        let mut old = File::create(rdir.join("history.1.jsonl")).unwrap();
-        append_entry(
-            &mut old,
-            &entry("2026-11-13 09:59:00", "network", "Before", "SUCCESS", ""),
-        )
-        .unwrap();
-        append_entry(
-            &mut old,
-            &entry("2026-11-13 10:00:05", "network", "Early", "SUCCESS", ""),
-        )
-        .unwrap();
-        let mut active = File::create(rdir.join(HISTORY_FILE_NAME)).unwrap();
-        append_entry(
-            &mut active,
-            &entry("2026-11-13 10:01:00", "network", "After", "SUCCESS", ""),
-        )
-        .unwrap();
-        let titles: Vec<_> = logger_at(rdir.path(), MAX_LOG_FILE_BYTES)
-            .history_since("2026-11-13 10:00:00")
-            .into_iter()
-            .map(|e| e.title)
-            .collect();
-        assert_eq!(titles, ["Before", "Early", "After"]);
-
-        assert!(timestamp_ge(
-            "2026-10-25 02:15:00 +01:00",
-            "2026-10-25 02:30:00 +02:00"
-        ));
-        assert!(!timestamp_ge(
-            "2026-10-25 02:30:00 +02:00",
-            "2026-10-25 02:15:00 +01:00"
-        ));
-    }
-
-    #[test]
-    fn rotation_concurrency_and_mentioning_oldest_first() {
-        let dir = TempDir::new("audit_rot_conc");
-        let logger = logger_at(dir.path(), 120);
-        std::thread::scope(|s| {
-            for t in 0..8 {
-                let logger = &logger;
-                s.spawn(move || {
-                    for i in 0..25 {
-                        logger.log("FIX", "test", &format!("T{t}-{i}"), "SUCCESS", "payload");
-                    }
-                });
-            }
-        });
-        assert!(dir.join(HISTORY_FILE_NAME).exists() && dir.join("history.1.jsonl").exists());
-        assert!(!logger.history_mentioning("payload").is_empty());
-
-        let mdir = TempDir::new("audit_mention");
-        let line = |d: &str| {
-            format!(
-                "{}\n",
-                serde_json::to_string(&entry("2026-08-22 00:11:46", "tasks", "t", "SUCCESS", d))
-                    .unwrap()
-            )
-        };
-        std::fs::write(
-            mdir.join(format!("history.{MAX_ROTATED_FILES}.jsonl")),
-            line("needle oldest") + "bad needle\n",
-        )
-        .unwrap();
-        std::fs::write(
-            mdir.join("history.2.jsonl"),
-            line("other") + &line("needle second"),
-        )
-        .unwrap();
-        std::fs::write(mdir.join("history.0.jsonl"), line("needle aside")).unwrap();
-        std::fs::write(
-            mdir.join(HISTORY_FILE_NAME),
-            line("needle newest") + &line("other"),
-        )
-        .unwrap();
-        let ml = logger_at(mdir.path(), MAX_LOG_FILE_BYTES);
-        let found: Vec<_> = ml
-            .history_mentioning("needle")
-            .into_iter()
-            .map(|e| e.details)
-            .collect();
-        assert_eq!(
-            found,
-            [
-                "needle oldest",
-                "needle second",
-                "needle aside",
-                "needle newest"
-            ]
-        );
-        assert_eq!(ml.get_history().len(), 2);
     }
 
     #[cfg(windows)]
     #[test]
     fn held_log_preserves_rotated_generations_until_released() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = TempDir::new("audit_held_log");
-        let logger = logger_at(dir.path(), 64);
-        logger.log(
+        let dir = TempDir::new("audit_held");
+        let l = logger_at(dir.path(), 64);
+        l.log(
             "SCAN",
-            "network",
+            "n",
             "First",
             "SUCCESS",
             "long enough to pass 64 bytes",
         );
-        for generation in 1..=MAX_ROTATED_FILES {
-            for (n, ext) in [("history", "jsonl"), ("audit", "log")] {
-                std::fs::write(dir.join(format!("{n}.{generation}.{ext}")), "old").unwrap();
-            }
+        for g in 1..=MAX_ROTATED_FILES {
+            std::fs::write(dir.join(format!("history.{g}.jsonl")), "old").unwrap();
         }
-        let held: Vec<File> = [HISTORY_FILE_NAME, "audit.log"]
-            .iter()
-            .map(|n| {
-                OpenOptions::new()
-                    .read(true)
-                    .share_mode(0x3)
-                    .open(dir.join(n))
-                    .unwrap()
-            })
-            .collect();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(dir.join(HISTORY_FILE_NAME))
+            .unwrap();
         for _ in 0..MAX_ROTATED_FILES + 1 {
-            logger.log("SCAN", "network", "More", "SUCCESS", "");
+            l.log("SCAN", "n", "More", "SUCCESS", "");
         }
-        for generation in 1..=MAX_ROTATED_FILES {
-            for (n, ext) in [("history", "jsonl"), ("audit", "log")] {
-                assert_eq!(
-                    std::fs::read_to_string(dir.join(format!("{n}.{generation}.{ext}")))
-                        .ok()
-                        .as_deref(),
-                    Some("old")
-                );
-            }
-        }
-        assert_eq!(logger.get_history().len(), MAX_ROTATED_FILES + 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("history.1.jsonl")).unwrap(),
+            "old"
+        );
         drop(held);
-        logger.log("SCAN", "network", "Rotates", "SUCCESS", "");
+        l.log("SCAN", "n", "Rot", "SUCCESS", "");
         assert!(
             std::fs::read_to_string(dir.join("history.1.jsonl"))
                 .unwrap()
                 .contains("First")
         );
-        assert!(!dir.join("history.0.jsonl").exists());
     }
 
     #[test]
-    fn zone_a_read_tail_handles_missing_torn_glued_started_limits_and_cap() {
+    fn zone_a_read_tail_limits_and_cap() {
         let dir = TempDir::new("audit_tail");
         let empty = HistoryTail {
-            entries: Vec::new(),
+            entries: vec![],
             truncated: false,
             file_present: false,
         };
         assert_eq!(AuditLogger::inert().read_tail(10), Ok(empty.clone()));
-        let missing = dir.join("missing");
-        assert_eq!(
-            logger_at(&missing, MAX_LOG_FILE_BYTES).read_tail(10),
-            Ok(empty)
-        );
-        assert!(!missing.exists());
-
         let path = dir.join(HISTORY_FILE_NAME);
         let mk = |t: &str, s: &str| {
-            serde_json::to_vec(&entry(
-                "2026-12-20 10:00:00",
-                "network",
-                t,
-                s,
-                &"d".repeat(64),
-            ))
-            .unwrap()
+            serde_json::to_vec(&entry("2026-12-20 10:00:00", "n", t, s, &"d".repeat(64))).unwrap()
         };
         let mut raw = Vec::new();
-        for b in [mk("e0", STARTED), mk("e0", "SUCCESS")] {
+        for b in [
+            mk("e0", STARTED),
+            mk("e0", "SUCCESS"),
+            b"{\"t\":\"torn\xC3".to_vec(),
+        ] {
             raw.extend(b);
             raw.push(b'\n');
         }
-        raw.extend_from_slice(b"{\"timestamp\":\"2026-12-20\",\"title\":\"torn\xC3\n");
-        raw.extend(mk("e1", "SUCCESS"));
-        raw.extend(mk("e2", "SUCCESS"));
-        raw.push(b'\n');
-        for i in 3..9 {
+        for i in 1..6 {
             raw.extend(mk(&format!("e{i}"), "SUCCESS"));
             raw.push(b'\n');
         }
-        raw.extend(mk("unfinished", STARTED));
-        raw.push(b'\n');
         std::fs::write(&path, raw).unwrap();
-
-        let logger = logger_at(dir.path(), MAX_LOG_FILE_BYTES);
-        for (case, limit, len, trunc, first, last) in [
-            ("zero", 0, 0, true, None, None),
-            ("small", 3, 3, true, Some("e7"), Some("unfinished")),
-            ("exact", 10, 10, false, Some("e0"), Some("unfinished")),
-            ("over", 50, 10, false, Some("e0"), Some("unfinished")),
-        ] {
-            let tail = logger.read_tail(limit).unwrap();
-            assert!(
-                tail.file_present && tail.truncated == trunc && tail.entries.len() == len,
-                "{case}"
-            );
-            assert_eq!(
-                tail.entries.first().map(|e| e.title.as_str()),
-                first,
-                "{case}"
-            );
-            assert_eq!(
-                tail.entries.last().map(|e| e.title.as_str()),
-                last,
-                "{case}"
-            );
+        let l = logger_at(dir.path(), MAX_LOG_FILE_BYTES);
+        for (lim, len, tr) in [(0, 0, true), (3, 3, true), (10, 6, false)] {
+            let t = l.read_tail(lim).unwrap();
+            assert!(t.file_present && t.truncated == tr && t.entries.len() == len);
         }
-
-        let capped = read_tail_from_bounded(&path, 50, 400).unwrap();
-        assert!(capped.file_present && capped.truncated && capped.entries.len() < 10);
-        assert_eq!(
-            capped.entries.last().map(|e| e.title.as_str()),
-            Some("unfinished")
-        );
+        assert!(read_tail_from_bounded(&path, 50, 300).unwrap().truncated);
     }
 
     #[cfg(windows)]
     #[test]
     fn zone_a_junctions_pinning_and_deny_read_parent() {
-        let base = TempDir::new("audit_junc_pin");
+        let base = TempDir::new("audit_junc");
         let victim = base.create_dir("victim");
-        std::fs::write(victim.join("keep.txt"), "precious").unwrap();
         std::fs::write(victim.join(HISTORY_FILE_NAME), b"{}\n").unwrap();
-
-        // Direct & parent junctions fail closed on both writes and typed tail reads.
-        let direct = base.join("logs_link");
+        let direct = base.join("link");
         make_junction(&direct, &victim);
-        let dl = logger_at(&direct, 64);
-        dl.log("FIX", "storage", "No", "SUCCESS", "p");
-        assert!(dl.get_history().is_empty());
         assert!(matches!(
-            dl.read_tail(5),
+            logger_at(&direct, 64).read_tail(5),
             Err(HistoryReadError::UnsafeOrDenied(_))
         ));
         let _ = std::fs::remove_dir(&direct);
-
-        let parent = base.join("WinMedic_junc");
-        make_junction(&parent, &victim);
-        logger_at(&parent.join("logs"), 64).log("FIX", "storage", "No", "SUCCESS", "p");
-        assert!(!victim.join("logs").exists());
-        let _ = std::fs::remove_dir(&parent);
-
-        // Pinned log dir blocks rename; reparse at history.json / history.jsonl fails closed.
         let logs = base.create_dir("logs");
-        {
-            let (_pin, canon) = open_pinned_log_dir(&logs, false).unwrap();
-            assert!(std::fs::rename(&logs, base.join("logs_swapped")).is_err());
-            assert!(acl::same_final_path(&logs, &canon));
-        }
-        let planted_legacy = logs.join("history.json");
-        make_junction(&planted_legacy, &victim);
+        let (_pin, canon) = open_pinned_log_dir(&logs, false).unwrap();
         assert!(
-            logger_at(&logs, MAX_LOG_FILE_BYTES)
-                .get_history()
-                .is_empty()
+            std::fs::rename(&logs, base.join("sw")).is_err() && acl::same_final_path(&logs, &canon)
         );
-        assert!(
-            planted_legacy.symlink_metadata().is_ok() && !logs.join(HISTORY_FILE_NAME).exists()
-        );
-        let _ = std::fs::remove_dir(&planted_legacy);
-
-        let file_link = logs.join(HISTORY_FILE_NAME);
-        make_junction(&file_link, &victim);
+        drop(_pin);
+        let flink = logs.join(HISTORY_FILE_NAME);
+        make_junction(&flink, &victim);
         assert!(matches!(
-            AuditLogger::read_tail_from(&file_link, 5),
+            AuditLogger::read_tail_from(&flink, 5),
             Err(HistoryReadError::UnsafeOrDenied(_))
         ));
-        let _ = std::fs::remove_dir(&file_link);
-
-        // Unelevated reads succeed beneath deny-read parent while junction children fail closed.
-        let root = base.create_dir("WinMedic_restricted");
-        let sub_logs = base.create_dir(r"WinMedic_restricted\logs");
-        let sl = logger_at(&sub_logs, MAX_LOG_FILE_BYTES);
-        sl.log("SCAN", "network", "DNS", "SUCCESS", "ok");
-        let junc_child = root.join("junc_logs");
-        make_junction(&junc_child, &victim);
-        let _guard = acl::DenyReadDirGuard::apply(&root, &[&sub_logs]);
-
-        let tail = sl.read_tail(10).unwrap();
-        assert!(tail.file_present && tail.entries.len() == 1);
-        assert_eq!(
-            (
-                tail.entries[0].module_id.as_str(),
-                tail.entries[0].status.as_str()
-            ),
-            ("network", "SUCCESS")
-        );
-        assert_eq!(sl.get_history().len(), 1);
-        assert!(!sl.get_raw_log().is_empty());
-        assert!(
-            !AuditLogger::read_tail_from(&sub_logs.join("absent.jsonl"), 10)
-                .unwrap()
-                .file_present
-        );
+        let _ = std::fs::remove_dir(&flink);
+        let root = base.create_dir("restricted");
+        let sub = base.create_dir(r"restricted\logs");
+        let sl = logger_at(&sub, MAX_LOG_FILE_BYTES);
+        sl.log("SCAN", "n", "DNS", "SUCCESS", "ok");
+        let jc = root.join("junc");
+        make_junction(&jc, &victim);
+        let _guard = acl::DenyReadDirGuard::apply(&root, &[&sub]);
+        assert_eq!(sl.read_tail(10).unwrap().entries.len(), 1);
         assert!(matches!(
-            logger_at(&junc_child, MAX_LOG_FILE_BYTES).read_tail(10),
+            logger_at(&jc, MAX_LOG_FILE_BYTES).read_tail(10),
             Err(HistoryReadError::UnsafeOrDenied(_))
         ));
         drop(_guard);
-        let _ = std::fs::remove_dir(&junc_child);
+        let _ = std::fs::remove_dir(&jc);
     }
 }

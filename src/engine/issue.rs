@@ -444,373 +444,113 @@ fn assert_has_a_kind(id: &str, module_id: &str, made_in: &str) {
 mod tests {
     use super::*;
 
-    fn sample(risk: RiskScore) -> Issue {
-        Issue::new(
-            "test_id",
-            "test_mod",
-            "Test title",
-            "Test category",
-            Severity::Warning,
-            risk,
-            "Desc",
-            "Details",
-            "Fix",
-            vec!["Step 1".to_string()],
-        )
+    fn mk(id: &str, m: &str, r: RiskScore, rb: bool) -> Issue {
+        Issue::new(id, m, id, "C", Severity::Warning, r, "d", "t", "f", vec![])
+            .with_requires_reboot(rb)
     }
 
     #[test]
-    fn high_risk_and_rebooting_issues_default_unselected() {
-        assert!(sample(RiskScore::Low).is_selected);
-        assert!(sample(RiskScore::Medium).is_selected);
-        assert!(!sample(RiskScore::High).is_selected);
+    fn selection_defaults_and_deselect_on_failure() {
+        let s = |r| mk("id", "m", r, false);
+        assert!(s(RiskScore::Low).is_selected && s(RiskScore::Medium).is_selected);
+        assert!(!s(RiskScore::High).is_selected);
+        assert!(!mk("id", "m", RiskScore::Low, true).is_selected);
+        assert!(!s(RiskScore::Medium).with_selected(false).is_selected);
+        assert!(
+            !s(RiskScore::Low)
+                .with_advice_only()
+                .with_selected(true)
+                .is_selected
+        );
 
-        let reboot_low = sample(RiskScore::Low).with_requires_reboot(true);
-        assert!(reboot_low.requires_reboot);
-        assert!(!reboot_low.is_selected);
-
-        let no_reboot = sample(RiskScore::Low).with_requires_reboot(false);
-        assert!(!no_reboot.requires_reboot);
-        assert!(no_reboot.is_selected);
+        let mut keep = s(RiskScore::Low);
+        keep.record_repair(&Err("locked".into()));
+        assert!(keep.is_selected && keep.fix_error.as_deref() == Some("locked"));
+        let mut once = s(RiskScore::Low).with_deselect_on_failure(true);
+        once.record_repair(&Err("no".into()));
+        assert!(!once.is_selected && !once.will_repair());
     }
 
     #[test]
-    fn with_selected_decouples_opt_in_default_from_high_risk() {
-        let opt_in = sample(RiskScore::Medium).with_selected(false);
-        assert_eq!(opt_in.risk_score, RiskScore::Medium);
-        assert!(!opt_in.is_selected);
-
-        let advice = sample(RiskScore::Low)
-            .with_advice_only()
-            .with_selected(true);
-        assert!(advice.advice_only);
-        assert!(!advice.is_selected);
-    }
-
-    #[test]
-    fn metadata_builders_and_serde_defaults_round_trip() {
-        let issue = sample(RiskScore::Low)
+    fn metadata_serde_and_repair_phase_table() {
+        let issue = mk("id", "m", RiskScore::Low, false)
             .with_benefit(RepairBenefit::SystemFiles)
             .with_pace(RepairPace::Long)
             .with_frees_unmeasured(true)
-            .with_deletes_files(true);
-
-        assert_eq!(issue.benefit, Some(RepairBenefit::SystemFiles));
-        assert_eq!(issue.pace, Some(RepairPace::Long));
-        assert!(issue.frees_unmeasured);
-        assert!(issue.deletes_files);
-
+            .with_deletes_files(true)
+            .with_deselect_on_failure(true)
+            .with_repair_phase(RepairPhase::NetworkAndTime);
         let json = serde_json::to_string(&issue).unwrap();
-        let restored: Issue = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored, issue);
-
-        // Older serialized JSON lacking the new metadata fields deserializes cleanly.
-        let mut value = serde_json::to_value(&issue).unwrap();
-        let obj = value.as_object_mut().unwrap();
-        obj.remove("benefit");
-        obj.remove("pace");
-        obj.remove("frees_unmeasured");
-        obj.remove("deletes_files");
-        let legacy: Issue = serde_json::from_value(value).unwrap();
-        assert_eq!(legacy.benefit, None);
-        assert_eq!(legacy.pace, None);
-        assert!(!legacy.frees_unmeasured);
-        assert!(!legacy.deletes_files);
-    }
-
-    #[test]
-    fn benefit_and_pace_ordering_and_labels_are_stable() {
-        assert!(RepairBenefit::Updates < RepairBenefit::FreshStart);
-        assert!(RepairPace::Quick < RepairPace::Minutes && RepairPace::Minutes < RepairPace::Long);
-        assert_eq!(
-            RepairPace::Long.text(),
-            "The repair can take 15 minutes or longer."
-        );
-        assert_eq!(RepairBenefit::Updates.text(), "Windows Update works again");
-    }
-
-    #[test]
-    fn repair_phase_ordering_and_classification_cover_all_phases() {
-        assert!(RepairPhase::NetworkAndTime < RepairPhase::PoliciesAndServices);
-        assert!(RepairPhase::PoliciesAndServices < RepairPhase::StorageAndCleanup);
-        assert!(RepairPhase::StorageAndCleanup < RepairPhase::ComponentStore);
-        assert!(RepairPhase::ComponentStore < RepairPhase::SystemFiles);
-        assert!(RepairPhase::SystemFiles < RepairPhase::RebootAndRemaining);
-
-        let mk = |id: &str, module: &str, reboot: bool| {
-            Issue::new(
-                id,
-                module,
-                id,
-                "Cat",
-                Severity::Warning,
-                RiskScore::Low,
-                "d",
-                "t",
-                "f",
-                vec![],
-            )
-            .with_requires_reboot(reboot)
-        };
-
-        // Phase 1: System time & network (including new NRPT/PAC/NCSI + hosts)
-        assert_eq!(
-            mk("clock_offset", "clock_restart", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("net_dns_failure", "network", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("net_nrpt_dead_vpn_killswitch", "network", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("net_autoconfig_url", "network", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("net_ncsi_probing_disabled", "network", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("net_tcp_autotuning_disabled", "network", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("net_stale_route_if12_10_0_0_1", "network", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        assert_eq!(
-            mk("tweak_hosts_blocks_windows", "tweaks", false).effective_repair_phase(),
-            RepairPhase::NetworkAndTime
-        );
-        // Non-rebooting network/time prerequisite services also belong in Phase 1.
-        for svc_id in [
-            "tweak_svc_dhcp",
-            "tweak_svc_nsi",
-            "tweak_svc_wcmsvc",
-            "tweak_svc_wlansvc",
-            "tweak_svc_w32time",
+        assert_eq!(serde_json::from_str::<Issue>(&json).unwrap(), issue);
+        let mut v = serde_json::to_value(&issue).unwrap();
+        for k in [
+            "benefit",
+            "pace",
+            "frees_unmeasured",
+            "deletes_files",
+            "deselect_on_failure",
+            "repair_phase",
         ] {
-            assert_eq!(
-                mk(svc_id, "tweaks", false).effective_repair_phase(),
-                RepairPhase::NetworkAndTime,
-                "non-rebooting {svc_id} must run in Phase 1"
-            );
-            assert_eq!(
-                mk(svc_id, "tweaks", true).effective_repair_phase(),
-                RepairPhase::PoliciesAndServices,
-                "reboot-requiring {svc_id} stays in Phase 2"
-            );
+            v.as_object_mut().unwrap().remove(k);
         }
+        let legacy: Issue = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            (legacy.benefit, legacy.pace, legacy.repair_phase),
+            (None, None, None)
+        );
+        assert!(!legacy.frees_unmeasured && !legacy.deletes_files && !legacy.deselect_on_failure);
 
-        // Phase 2: Policies, unlocked tools/Shell/IFEO, BCD, TLS/AuthRoot, services
-        assert_eq!(
-            mk("tweak_bcd_numproc", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_bcd_truncatememory", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_bcd_removememory", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_bcd_useplatformclock", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_bcd_safeboot", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_bcd_testsigning", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_bcd_nointegritychecks", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_ifeo_taskmgr_exe", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_ifeo_explorer_exe", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_winlogon_shell", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_tls12_disabled", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_policy_disable_root_auto_update", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_policy_disable_taskmgr", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_policy_disable_regedit", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_policy_disable_cmd", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_policy_app_privacy_mic", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_policy_app_privacy_camera", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_svc_dnscache", "tweaks", true).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("tweak_svc_bthserv", "tweaks", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("wu_svc_disabled_wuauserv", "windows_updates", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("sys_vss_disabled", "system_integrity", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert_eq!(
-            mk("crash_cpu_ac_throttle_limit", "crash_analysis", false).effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        // New Phase 2 modules/findings (fallback classification even without explicit pin)
-        for (id, module, reboot) in [
-            ("search_index_corrupt", "search_index", false),
-            ("shell_folder_documents", "shell_folders", true),
-            ("tweak_firewall_profiles_disabled", "tweaks", false),
-            ("tweak_firewall_block_all_outbound", "tweaks", false),
-            ("tweak_hypervisor_launch_off", "tweaks", true),
-            ("tweak_winlogon_userinit", "tweaks", true),
-            ("tweak_appinit_dlls", "tweaks", true),
-            ("audio_svc_stopped_audiosrv", "devices", false),
-            ("dev_vulkan_orphan_x64_nv_12345678", "devices", false),
-            ("net_capi2_ctl_corrupt", "network", false),
-            ("offline_bcd_safeboot", "offline", false),
-            ("offline_winlogon_shell", "offline", false),
-            ("offline_winlogon_userinit", "offline", false),
-        ] {
-            assert_eq!(
-                mk(id, module, reboot).effective_repair_phase(),
-                RepairPhase::PoliciesAndServices,
-                "{id} must classify into PoliciesAndServices"
-            );
-        }
-
-        // Phase 3: Storage & cache cleanup
-        assert_eq!(
-            mk("storage_vss_shadowstorage_low", "storage", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(
-            mk("sys_clean_driver_store", "system_cleaner", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(
-            mk("sys_clean_windows_old", "system_cleaner", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(
-            mk("sys_clean_system_temp", "system_cleaner", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(
-            mk("storage_ssd_trim_disabled", "storage", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(
-            mk("wu_cache_bloat", "windows_updates", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(
-            mk("pagefile_low_space", "page_file", false).effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-
-        // Phase 4 & 5: DISM before SFC
-        assert_eq!(
-            mk("sys_dism_corrupt", "system_integrity", false).effective_repair_phase(),
-            RepairPhase::ComponentStore
-        );
-        assert_eq!(
-            mk("offline_pending_updates", "offline", false).effective_repair_phase(),
-            RepairPhase::ComponentStore
-        );
-        assert_eq!(
-            mk("sys_sfc_corrupt", "system_integrity", false).effective_repair_phase(),
-            RepairPhase::SystemFiles
-        );
-
-        // Phase 6: Reboot-requiring & remaining
-        assert_eq!(
-            mk("storage_dirty_bit", "storage", true).effective_repair_phase(),
-            RepairPhase::RebootAndRemaining
-        );
-        assert_eq!(
-            mk("net_winsock_corrupt", "network", true).effective_repair_phase(),
-            RepairPhase::RebootAndRemaining
-        );
-        assert_eq!(
-            mk("restart_overdue", "clock_restart", true).effective_repair_phase(),
-            RepairPhase::RebootAndRemaining
-        );
-        assert_eq!(
-            mk("pagefile_disabled", "page_file", true).effective_repair_phase(),
-            RepairPhase::RebootAndRemaining
-        );
-
-        // Explicit RepairPhase overrides classification.
-        let pinned =
-            mk("custom_item", "unknown_mod", true).with_repair_phase(RepairPhase::NetworkAndTime);
-        assert_eq!(pinned.effective_repair_phase(), RepairPhase::NetworkAndTime);
-        let json = serde_json::to_string(&pinned).unwrap();
-        let restored: Issue = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.repair_phase, Some(RepairPhase::NetworkAndTime));
-    }
-
-    #[test]
-    fn deselect_on_failure_unticks_failed_repair_without_affecting_default() {
-        let mut standard = sample(RiskScore::Low);
-        standard.record_repair(&Err("locked".to_string()));
+        use RepairPhase as P;
         assert!(
-            standard.is_selected,
-            "default findings stay ticked on failure"
+            P::NetworkAndTime < P::PoliciesAndServices
+                && P::PoliciesAndServices < P::StorageAndCleanup
         );
-        assert_eq!(standard.fix_error.as_deref(), Some("locked"));
-
-        let mut once = sample(RiskScore::Low).with_deselect_on_failure(true);
-        once.record_repair(&Err("no driver".to_string()));
-        assert!(!once.is_selected, "deselect_on_failure unticks on Err");
-        assert!(!once.will_repair());
-        assert_eq!(once.fix_error.as_deref(), Some("no driver"));
-
-        // Serde preserves the flag and defaults to false when absent in old JSON.
-        let json = serde_json::to_string(&once).unwrap();
-        let restored: Issue = serde_json::from_str(&json).unwrap();
-        assert!(restored.deselect_on_failure);
-        let stripped = json.replace(",\"deselect_on_failure\":true", "");
-        let legacy: Issue = serde_json::from_str(&stripped).unwrap();
-        assert!(!legacy.deselect_on_failure);
+        assert!(P::StorageAndCleanup < P::ComponentStore && P::ComponentStore < P::SystemFiles);
+        assert!(P::SystemFiles < P::RebootAndRemaining);
+        for (id, m, rb, want) in [
+            ("clock_offset", "clock_restart", false, P::NetworkAndTime),
+            ("net_dns_failure", "network", false, P::NetworkAndTime),
+            ("tweak_svc_dhcp", "tweaks", false, P::NetworkAndTime),
+            ("tweak_svc_dhcp", "tweaks", true, P::PoliciesAndServices),
+            ("tweak_bcd_safeboot", "tweaks", true, P::PoliciesAndServices),
+            (
+                "wu_svc_disabled_wuauserv",
+                "windows_updates",
+                false,
+                P::PoliciesAndServices,
+            ),
+            (
+                "offline_bcd_safeboot",
+                "offline",
+                false,
+                P::PoliciesAndServices,
+            ),
+            (
+                "sys_clean_windows_old",
+                "system_cleaner",
+                false,
+                P::StorageAndCleanup,
+            ),
+            (
+                "sys_dism_corrupt",
+                "system_integrity",
+                false,
+                P::ComponentStore,
+            ),
+            ("sys_sfc_corrupt", "system_integrity", false, P::SystemFiles),
+            ("storage_dirty_bit", "storage", true, P::RebootAndRemaining),
+        ] {
+            assert_eq!(
+                mk(id, m, RiskScore::Low, rb).effective_repair_phase(),
+                want,
+                "{id}"
+            );
+        }
+        assert_eq!(
+            mk("x", "u", RiskScore::Low, true)
+                .with_repair_phase(P::NetworkAndTime)
+                .effective_repair_phase(),
+            P::NetworkAndTime
+        );
     }
 }

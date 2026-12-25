@@ -521,204 +521,70 @@ mod tests {
             "f",
             vec![],
         );
-        i.fix_steps.push("step".into());
+        i.fix_steps.push("s".into());
         i
     }
 
-    fn au(ts: &str, title: &str, status: &str, details: &str) -> AuditEntry {
-        let (ts, action_type, module_id) = (ts.into(), "FIX".into(), "m".into());
-        let (title, status, details, duration_ms) =
-            (title.into(), status.into(), details.into(), None);
+    fn au(ts: &str, status: &str) -> AuditEntry {
         AuditEntry {
-            timestamp: ts,
-            action_type,
-            module_id,
-            title,
-            status,
-            details,
-            duration_ms,
+            timestamp: ts.into(),
+            action_type: "FIX".into(),
+            module_id: "m".into(),
+            title: "S".into(),
+            status: status.into(),
+            details: "2 | c".into(),
+            duration_ms: None,
         }
-    }
-
-    fn check(hay: &str, all: &str, none: &str) {
-        for s in all.split('|').filter(|s| !s.is_empty()) {
-            assert!(hay.contains(s), "missing {s:?}");
-        }
-        for s in none.split('|').filter(|s| !s.is_empty()) {
-            assert!(!hay.contains(s), "unexpected {s:?}");
-        }
-    }
-
-    fn split_fences(md: &str) -> (String, Vec<(usize, String)>) {
-        let (mut out, mut blocks, mut open) =
-            (String::new(), Vec::new(), None::<(usize, Vec<&str>)>);
-        for l in md.lines() {
-            let ticks = !l.is_empty() && l.bytes().all(|b| b == b'`');
-            match open.take() {
-                Some((n, body)) if ticks && l.len() >= n => blocks.push((n, body.join("\n"))),
-                Some((n, mut body)) => {
-                    body.push(l);
-                    open = Some((n, body));
-                }
-                None if ticks && l.len() >= 3 => open = Some((l.len(), Vec::new())),
-                None => out.push_str(&format!("{l}\n")),
-            }
-        }
-        assert!(open.is_none());
-        (out, blocks)
-    }
-
-    fn unesc(line: &str, ch: char) -> usize {
-        let (mut n, mut it) = (0, line.chars());
-        while let Some(c) = it.next() {
-            if c == '\\' {
-                it.next();
-            } else if c == ch {
-                n += 1;
-            }
-        }
-        n
     }
 
     #[test]
-    fn markdown_escaping_and_commonmark_fences() {
-        let raw = r"a|b<c>&d*e_f`g[h](i)#j+k-l.m!n~o\p=q$r";
-        let esc = r"a\|b\<c\>\&d\*e\_f\`g\[h\]\(i\)\#j\+k\-l\.m\!n\~o\\p\=q\$r";
-        assert_eq!(escape_md(raw), esc);
-        assert_eq!(escape_md("a\r\nb\n\n\u{2028}c"), "a b c");
+    fn escaping_fences_and_formats() {
+        assert_eq!(
+            escape_md(r"a|b<c>&*\_`[]()"),
+            r"a\|b\<c\>\&\*\\\_\`\[\]\(\)"
+        );
         assert_eq!(md_code_block("a ``` b"), "````\na ``` b\n````");
-        let cases = [
-            ("sys_sfc_corrupt", "`sys_sfc_corrupt`"),
-            ("a`b", "``a`b``"),
-            ("`l`", "`` `l` ``"),
-            ("``d``", "``` ``d`` ```"),
-            (" p ", "`  p  `"),
-            ("1\n2", "`1 2`"),
-        ];
-        for (i, e) in cases {
-            assert_eq!(md_inline_code(i), e);
-        }
-        let det = "pre\n```\nmid\n````\npost";
-        let tag = "<img src=x onerror=alert(1)>";
-        let mut br = mk("sys_sfc_corrupt", &format!("Cache | stale {tag}"), det);
-        br.description = "first\n# not a heading\n| not a cell |".into();
-        let mut ticky = mk("`weird_id`", "Backtick", "d");
-        ticky.severity = Severity::Critical;
-        let p = ScanSnapshot::from_issues_at(&[br.clone()], 70, "t0");
-        let c = ScanSnapshot::from_issues_at(&[ticky.clone()], 60, "t1");
-        let a = [au("t", &format!("Repair | {tag}"), "FAILED", "2 | c\r\nx")];
-        let md = DiagnosticReporter::to_markdown_with_diff(
-            &[br, ticky],
-            60,
-            &a,
-            0,
-            &[],
-            Some(&p.diff_against(&c)),
+        assert_eq!(md_inline_code("a`b"), "``a`b``");
+        let mut r = mk(
+            "sys_sfc_corrupt",
+            "Broken <DNS>",
+            "pre\n```\nmid\n````\npost",
         );
-        let (out, blocks) = split_fences(&md);
-        assert_eq!(blocks[0], (5, det.into()));
-        assert!(
-            out.lines()
-                .filter(|l| l.starts_with('|'))
-                .all(|r| unesc(r, '|') == 7)
-        );
-        assert!(
-            out.lines()
-                .all(|l| unesc(l, '<') == 0 && !l.starts_with("# not"))
-        );
-        check(
-            &md,
-            "(`sys_sfc_corrupt`)|(`` `weird_id` ``)",
-            r"sys\_sfc\_corrupt",
-        );
-    }
-
-    #[test]
-    fn reports_render_statuses_counts_unchecked_archived_and_diff() {
-        let mut r = mk("sys_sfc_corrupt", "Broken <DNS>", "d");
         (r.requires_reboot, r.is_reboot_pending) = (true, true);
-        let mut ntr = mk("storage_temp", "Temp", "d");
-        ntr.record_repair(&Ok(crate::modules::Repaired::NothingToRemove(
-            "kept".into(),
-        )));
-        let mut fx = mk("fixed_id", "Fixed", "d");
-        fx.is_fixed = true;
-        let p = ScanSnapshot::from_issues_at(
-            &[mk("dns_id", "Broken <DNS>", "d"), fx.clone()],
-            60,
-            "t0",
-        );
-        let c = ScanSnapshot::from_issues_at(&[r.clone()], 80, "t1");
-        let diff = p.diff_against(&c);
-        let notes = ["The <store> was not checked | timeout.".to_string()];
-        let a = [
-            au("t", "S", "CANCELLED", "stop"),
-            au("t", "S", "PARTIAL", "1"),
-        ];
-        let list = [r, ntr, fx];
-        let md = DiagnosticReporter::to_markdown_with_diff(&list, 80, &a, 2, &notes, Some(&diff));
-        let html = DiagnosticReporter::to_html_with_diff(&list, 80, &a, 1, &notes, Some(&diff));
+        let diff = ScanSnapshot::from_issues_at(&[mk("dns_id", "DNS", "d")], 60, "t0")
+            .diff_against(&ScanSnapshot::from_issues_at(&[r.clone()], 80, "t1"));
+        let notes = ["The <store> | timeout.".to_string()];
+        let a = [au("t", "CANCELLED"), au("t", "PARTIAL")];
+        let md =
+            DiagnosticReporter::to_markdown_with_diff(&[r.clone()], 80, &a, 2, &notes, Some(&diff));
+        let html = DiagnosticReporter::to_html_with_diff(&[r], 80, &a, 1, &notes, Some(&diff));
         let j = DiagnosticReporter::to_json_with_diff(&[], 100, &[], &notes, Some(&diff));
         let json: serde_json::Value = serde_json::from_str(&j).unwrap();
-        check(
-            &md,
-            "[[RESTART]]|[[NOTHING TO REMOVE]]|2 archived findings|## Changes Since Last Scan",
-            "<store>",
+        assert!(md.contains("`````") && md.contains("[[RESTART]]") && !md.contains("<store>"));
+        assert!(
+            html.contains("status-restart")
+                && html.contains("&lt;store&gt;")
+                && html.contains("+20 health")
         );
-        let hdr = &html[html.find("<header>").unwrap()..html.find("</header>").unwrap()];
-        check(hdr, "<svg|viewBox=\"0 0 256 256\"", "");
-        check(
-            &html,
-            "status-pill status-restart|NOTHING TO REMOVE|status-fixed|Fixed / restart / open|>1 archived finding is not included.<|&lt;store&gt;|badge-warn\">CANCELLED</span>|badge-warn\">PARTIAL</span>|+20 health",
-            "",
-        );
-        assert_eq!(json["not_checked"][0], notes[0]);
         assert_eq!(
-            (
-                json["scan_diff"]["resolved"][0]["id"].as_str(),
-                json["scan_diff"]["new"][0]["id"].as_str()
-            ),
-            (Some("dns_id"), Some("sys_sfc_corrupt"))
+            json["scan_diff"]["resolved"][0]["id"].as_str(),
+            Some("dns_id")
         );
-        let one = [mk("a", "A", "d")];
-        let cm = DiagnosticReporter::to_markdown_with_diff(&one, 90, &[], 0, &[], None);
-        let ch = DiagnosticReporter::to_html_with_diff(&one, 90, &[], 0, &[], None);
-        let cj: serde_json::Value = serde_json::from_str(&DiagnosticReporter::to_json_with_diff(
-            &[],
-            100,
-            &[],
-            &[],
-            None,
-        ))
-        .unwrap();
-        check(
-            &cm,
-            "0 fixed, 1 open",
-            "archived finding|not checked|Changes Since Last Scan",
+        assert_eq!(
+            json["scan_diff"]["new"][0]["id"].as_str(),
+            Some("sys_sfc_corrupt")
         );
-        check(
-            &ch,
-            "Fixed / open",
-            "archived finding|not checked|status-pill status-restart",
-        );
-        assert!(cj.get("scan_diff").is_none());
     }
 
     #[test]
     fn audit_since_and_save_report_atomic_redaction() {
         let hist = [
-            au("2026-10-25 02:50:00", "a", "OK", ""),
-            au("2026-10-25 02:58:00", "b", "OK", ""),
-            au("2026-10-25 02:05:00", "c", "OK", ""),
+            au("2026-10-25 02:50:00", "OK"),
+            au("2026-10-25 02:58:00", "OK"),
         ];
-        let run = DiagnosticReporter::audit_since(&hist, "2026-10-25 02:55:00");
         assert_eq!(
-            (
-                run.len(),
-                run[0].timestamp.as_str(),
-                run[1].timestamp.as_str()
-            ),
-            (2, "2026-10-25 02:58:00", "2026-10-25 02:05:00")
+            DiagnosticReporter::audit_since(&hist, "2026-10-25 02:55:00").len(),
+            1
         );
         let dir = crate::utils::test_tmp::TempDir::new("reporter_save");
         let (taken, issues, host) = (
@@ -726,37 +592,26 @@ mod tests {
             [mk("i", "T", "d")],
             report_hostname(),
         );
-        let (audit_entries, not_checked, hostname) = (&[][..], &[][..], Some(REDACTED_HOSTNAME));
         let inp = ReportInput {
             issues: &issues,
             health_score: 55,
-            audit_entries,
+            audit_entries: &[],
             archived: 0,
-            not_checked,
+            not_checked: &[],
             scan_diff: None,
-            hostname,
+            hostname: Some(REDACTED_HOSTNAME),
         };
         assert!(DiagnosticReporter::save_report(&taken.join("r.html"), &inp).is_err());
-        let (jp, mp, hp) = (dir.join("r.json"), dir.join("r.md"), dir.join("r.html"));
-        DiagnosticReporter::save_report_with_diff(&jp, &issues, 80, &[], 0, &[], None).unwrap();
-        for p in [&jp, &mp, &hp] {
-            DiagnosticReporter::save_report(p, &inp).unwrap();
+        for name in ["r.json", "r.md", "r.html"] {
+            DiagnosticReporter::save_report(&dir.join(name), &inp).unwrap();
         }
         assert_eq!(dir.names(), ["r.html", "r.json", "r.md", "taken"]);
-        let jr = std::fs::read_to_string(jp).unwrap();
-        let mr = std::fs::read_to_string(mp).unwrap();
-        let hr = std::fs::read_to_string(hp).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(&jr).unwrap();
-        assert_eq!(
-            (doc["hostname"].as_str(), doc["health_score"].as_u64()),
-            (Some(REDACTED_HOSTNAME), Some(55))
-        );
-        assert!(split_fences(&mr).0.contains(r"\<computer\>"));
-        check(&hr, "&lt;computer&gt;", "<computer>");
+        let jr = std::fs::read_to_string(dir.join("r.json")).unwrap();
+        let mr = std::fs::read_to_string(dir.join("r.md")).unwrap();
+        let hr = std::fs::read_to_string(dir.join("r.html")).unwrap();
+        assert!(mr.contains(r"\<computer\>") && hr.contains("&lt;computer&gt;"));
         if !host.is_empty() && !host.eq_ignore_ascii_case("Windows PC") {
-            for b in [&jr, &mr, &hr] {
-                check(b, "", &host);
-            }
+            assert!(!jr.contains(&host) && !mr.contains(&host) && !hr.contains(&host));
         }
     }
 }

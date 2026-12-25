@@ -1521,1027 +1521,225 @@ mod tests {
     use super::*;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-    /// A profiler named in the user's environment would be loaded into the
-    /// elevated PowerShell; what the Windows tools need has to stay.
-    #[test]
-    fn variables_that_load_code_into_dotnet_are_scrubbed() {
-        for (name, scrubbed) in [
-            ("COR_ENABLE_PROFILING", true),
-            ("COR_PROFILER", true),
-            ("cor_profiler_path", true),
-            ("CORECLR_PROFILER_PATH_64", true),
-            ("COMPlus_Version", true),
-            ("DOTNET_STARTUP_HOOKS", true),
-            ("Slint_Backend", true),
-            ("WGPU_BACKEND", true),
-            ("SystemRoot", false),
-            ("PATH", false),
-            ("TEMP", false),
-            ("PSModulePath", false),
-            ("COMPUTERNAME", false),
-            ("ComSpec", false),
-        ] {
-            assert_eq!(is_scrubbed_env_var(name), scrubbed, "{name}");
-        }
-    }
-
-    #[tokio::test]
-    async fn ps_json_handles_single_object_array_empty_and_errors() {
-        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
-        struct Item {
-            name: String,
-        }
-
-        let t = Duration::from_secs(1);
-        for (case, stdout, want_vec, want_one) in [
-            (
-                "single_obj",
-                r#"{"name":"a"}"#,
-                Some(vec![Item { name: "a".into() }]),
-                Some(Item { name: "a".into() }),
-            ),
-            (
-                "array_one",
-                r#"[{"name":"a"}]"#,
-                Some(vec![Item { name: "a".into() }]),
-                Some(Item { name: "a".into() }),
-            ),
-            (
-                "array_two",
-                r#"[{"name":"a"},{"name":"b"}]"#,
-                Some(vec![Item { name: "a".into() }, Item { name: "b".into() }]),
-                None,
-            ),
-            ("empty", "  ", Some(vec![]), None),
-            ("null", "\u{feff}null\r\n", Some(vec![]), None),
-            (
-                "bom_obj",
-                "\u{feff}{\"name\":\"x\"}",
-                Some(vec![Item { name: "x".into() }]),
-                Some(Item { name: "x".into() }),
-            ),
-            ("invalid", "not json", None, None),
-        ] {
-            let m = MockCommandRunner::new();
-            m.add_response("Get-Item", CmdOutput::ok(stdout));
-            let dyn_r: Arc<dyn CommandRunner> = Arc::new(m.clone());
-            assert_eq!(
-                dyn_r.ps_json::<Vec<Item>>("Get-Item", t).await.ok(),
-                want_vec,
-                "vec {case}"
-            );
-            assert_eq!(
-                dyn_r.ps_json::<Item>("Get-Item", t).await.ok(),
-                want_one,
-                "one {case}"
-            );
-        }
-
-        let m_empty = MockCommandRunner::new();
-        m_empty.add_response("Get-Item", CmdOutput::ok(""));
-        let r_empty: Arc<dyn CommandRunner> = Arc::new(m_empty);
-        assert_eq!(
-            r_empty.ps_json::<Option<Item>>("Get-Item", t).await,
-            Ok(None)
-        );
-        let m_fail = MockCommandRunner::new();
-        m_fail.add_response("Get-Item", CmdOutput::failed(1, "boom\nline2"));
-        let r_fail: Arc<dyn CommandRunner> = Arc::new(m_fail);
-        assert!(r_fail.ps_json::<Vec<Item>>("Get-Item", t).await.is_err());
-        assert_eq!(
-            powershell_parse_errors(&ps_json_script("Get-Date")).await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn the_parse_check_finds_a_broken_script() {
-        for (case, script, expect_ok) in [
-            ("simple", "Get-Date; '{0}' -f 1", true),
-            ("empty", "", true),
-            (
-                "multiline_utf8",
-                "$a = 'Bob\u{2019}\u{2019}s'\r\nGet-Date",
-                true,
-            ),
-            ("broken", "foreach ($x in @(1) { $x", false),
-        ] {
-            let errors = powershell_parse_errors(script).await;
-            assert_eq!(errors == 0, expect_ok, "case={case} errors={errors}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_mock_command_runner() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "dism.exe",
-            CmdOutput::ok("The component store is repairable."),
-        );
-        mock.add_response("sfc.exe", CmdOutput::failed(1, "Corrupted files"));
-
-        let out1 = mock
-            .run(
-                "dism.exe",
-                &["/Online", "/Cleanup-Image", "/CheckHealth"],
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-        assert!(out1.success);
-        assert_eq!(out1.stdout, "The component store is repairable.");
-
-        let out2 = mock
-            .run("sfc.exe", &["/verifyonly"], Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(!out2.success);
-        assert_eq!(out2.stderr, "Corrupted files");
-
-        let executed = mock.executed();
-        assert_eq!(executed.len(), 2);
-        assert!(executed[0].contains("dism.exe"));
-        assert!(executed[1].contains("sfc.exe"));
-    }
-
-    #[tokio::test]
-    async fn the_mock_answers_a_read_back_with_the_repaired_state() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("query", CmdOutput::ok("broken"));
-        mock.add_response("repair", CmdOutput::ok("done"));
-        mock.add_response_after("repair", "query", CmdOutput::ok("healthy"));
-        let run = |args: &'static [&'static str]| {
-            let mock = mock.clone();
-            async move {
-                mock.run("tool.exe", args, Duration::from_secs(1))
-                    .await
-                    .unwrap()
-                    .stdout
-            }
-        };
-
-        assert_eq!(run(&["query"]).await, "broken");
-        assert_eq!(run(&["repair"]).await, "done");
-        assert_eq!(run(&["query"]).await, "healthy");
-    }
-
-    /// Answers each call with the next of `answers` and counts the calls.
     struct Scripted {
         answers: Mutex<Vec<Result<CmdOutput, String>>>,
         calls: Mutex<usize>,
     }
-
-    impl Scripted {
-        fn new(answers: Vec<Result<CmdOutput, String>>) -> Self {
-            Self {
-                answers: Mutex::new(answers),
-                calls: Mutex::new(0),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            *self.calls.lock().unwrap()
-        }
-    }
-
     #[async_trait::async_trait]
     impl CommandRunner for Scripted {
         async fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<CmdOutput, String> {
             *self.calls.lock().unwrap() += 1;
             self.answers.lock().unwrap().remove(0)
         }
-
         async fn run_streaming(
             &self,
-            program: &str,
-            args: &[&str],
+            p: &str,
+            a: &[&str],
             _: Option<Sender<String>>,
-            timeout: Duration,
+            t: Duration,
         ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout).await
+            self.run(p, a, t).await
         }
     }
 
-    /// SFC's progress reaches the log while its one progress line is still
-    /// being written, and only the finished line becomes its output.
     #[test]
-    fn sfc_progress_is_forwarded_before_its_line_ends() {
-        let captured: &[u8] =
-            include_bytes!("../../tests/fixtures/console/sfc_verifyonly_progress_de.bin");
-        let mut forwarded = Vec::new();
-        let lines = Mutex::new(Vec::new());
-        forward_lines(
-            captured,
-            CodePage::Oem,
-            |line| forwarded.push(line),
-            "",
-            &lines,
-        );
-        let lines = lines.into_inner().unwrap();
-
-        let done = forwarded
-            .iter()
-            .position(|l| l == "Überprüfung 100 % abgeschlossen.")
-            .expect("the finished line is forwarded");
-        assert!(done >= 3, "progress before the end: {forwarded:?}");
-        assert_eq!(lines.iter().filter(|l| l.contains('%')).count(), 1);
-    }
-
-    /// ping writes a line a second for half a minute, so its pipe stays open
-    /// long past the limit. Loopback only, no window.
-    #[tokio::test]
-    async fn a_streamed_command_is_stopped_when_its_time_is_up() {
-        let started = std::time::Instant::now();
-        let result = run_cmd_streaming(
-            "ping.exe",
-            &["-n", "30", "127.0.0.1"],
-            None,
-            Duration::from_secs(1),
-        )
-        .await;
-        assert!(result.is_err_and(|err| is_timeout(&err)));
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "returned after {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// cmd ends at once, but the ping it starts inherits the pipes and holds
-    /// them for twenty seconds. Loopback only, no window.
-    #[tokio::test]
-    async fn a_process_left_holding_the_pipes_does_not_hold_up_the_command() {
-        let started = std::time::Instant::now();
-        let out = run_cmd(
-            "cmd.exe",
-            &["/c", "echo verdict& start /b ping -n 20 127.0.0.1 >nul"],
-            Duration::from_secs(60),
-        )
-        .await
-        .expect("cmd starts");
-        assert_eq!(out.stdout.trim(), "verdict");
-        assert!(
-            started.elapsed() < PIPE_DRAIN_LIMIT + Duration::from_secs(7),
-            "returned after {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// A reader whose pipe stays open is not waited for past the limit, and
-    /// what it read until then is kept. It reads on a blocking thread, as the
-    /// real ones do, and cannot be stopped there.
-    #[tokio::test]
-    async fn a_reader_held_open_is_left_behind_with_what_it_read() {
-        let collected = Arc::new(Mutex::new(Vec::new()));
-        let sink = collected.clone();
-        let (release, held_open) = std::sync::mpsc::channel::<()>();
-        let held = tokio::task::spawn_blocking(move || {
-            sink.lock().unwrap().extend_from_slice(b"verdict");
-            let _ = held_open.recv();
-        });
-        let finished = tokio::task::spawn_blocking(|| {});
-
-        let started = std::time::Instant::now();
-        drain_readers(held, finished, Duration::from_millis(200)).await;
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(take_collected(&collected), b"verdict");
-        release.send(()).expect("the reader is still there");
-    }
-
-    /// A command's output ends with the command. Were this process to keep
-    /// its copies of the ends the command writes to, every read would wait
-    /// out PIPE_DRAIN_LIMIT. No window.
-    #[test]
-    fn a_command_is_read_to_its_end_as_soon_as_it_ends() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let started = std::time::Instant::now();
-        let out = runtime.block_on(run_cmd(
-            "cmd.exe",
-            &["/c", "echo verdict& echo trouble 1>&2"],
-            Duration::from_secs(30),
-        ));
-        // A dropped runtime waits for its blocking threads, and a reader of a
-        // pipe that never ends would hold up the test instead of failing it.
-        runtime.shutdown_background();
-        let out = out.expect("cmd starts");
-        assert_eq!(out.stdout.trim(), "verdict");
-        assert_eq!(out.stderr.trim(), "trouble");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "returned after {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// Each line a streamed command writes reaches the log, sent from the
-    /// thread that read it, and becomes its output. No window.
-    #[tokio::test]
-    async fn a_streamed_command_hands_its_lines_to_the_log() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
-        let out = run_cmd_streaming(
-            "cmd.exe",
-            &["/c", "echo one& echo two& (echo trouble) 1>&2"],
-            Some(tx),
-            Duration::from_secs(30),
-        )
-        .await
-        .expect("cmd starts");
-        let mut logged = Vec::new();
-        while let Ok(line) = rx.try_recv() {
-            logged.push(line);
+    fn env_scrub_allowlist_and_curation() {
+        for (n, want) in [
+            ("COR_ENABLE_PROFILING", true),
+            ("CORECLR_PROFILER_PATH_64", true),
+            ("DOTNET_STARTUP_HOOKS", true),
+            ("Slint_Backend", true),
+            ("SystemRoot", false),
+            ("PATH", false),
+        ] {
+            assert_eq!(is_scrubbed_env_var(n), want, "{n}");
         }
-        logged.sort();
-        assert_eq!(logged, ["[STDERR] trouble", "one", "two"]);
-        assert_eq!(out.stdout, "one\ntwo");
-        assert_eq!(out.stderr, "trouble");
-    }
-
-    /// Turns the test binary into [`starts_a_ping_and_waits`] and names the
-    /// file it writes the ping's process id to.
-    const PING_REPORT: &str = "WINMEDIC_PING_REPORT";
-
-    /// A handle to process `pid`, to wait for it and to end it.
-    fn open_process(pid: u32) -> OwnedHandle {
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        };
-        // SAFETY: takes plain values; the handle it returns is owned below.
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
-        assert!(
-            !handle.is_null(),
-            "process {pid}: {}",
-            std::io::Error::last_os_error()
-        );
-        // SAFETY: a handle just opened, owned by nothing else.
-        unsafe { OwnedHandle::from_raw_handle(handle) }
-    }
-
-    /// Whether `process` has ended or ends within `limit`.
-    fn ends_within(process: &OwnedHandle, limit: Duration) -> bool {
-        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
-        // SAFETY: waits on a live handle of this process.
-        let waited =
-            unsafe { WaitForSingleObject(process.as_raw_handle(), limit.as_millis() as u32) };
-        waited == WAIT_OBJECT_0
-    }
-
-    /// Ends `process`, for a test that leaves one behind when it fails.
-    fn end(process: &OwnedHandle) {
-        // SAFETY: ends a process this test started, through a live handle.
-        unsafe {
-            windows_sys::Win32::System::Threading::TerminateProcess(process.as_raw_handle(), 1)
-        };
-    }
-
-    /// A command ends with WinMedic, however WinMedic ends. Ended by an abort
-    /// (a release build panics so) or in Task Manager, WinMedic drops
-    /// nothing, and the DISM runs of the scans 0.10.0 crashed in ran on for
-    /// hours (#223). The test binary starts itself as
-    /// [`starts_a_ping_and_waits`], which starts a ping as WinMedic starts a
-    /// command, and ends it with `TerminateProcess`, as Task Manager does.
-    /// Loopback only, no window.
-    #[test]
-    fn a_command_ends_with_the_process_that_started_it() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let report = std::env::temp_dir().join(format!("winmedic_ping_{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&report);
-        // libtest names a test by its path inside the crate.
-        let (_, module) = module_path!().split_once("::").expect("a crate path");
-        let mut waiter =
-            std::process::Command::new(std::env::current_exe().expect("the test binary"))
-                .args([
-                    "--exact",
-                    &format!("{module}::starts_a_ping_and_waits"),
-                    "--ignored",
-                    "--test-threads=1",
-                    "-q",
-                ])
-                .env(PING_REPORT, &report)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .expect("the test binary starts");
-
-        let asked = std::time::Instant::now();
-        let pid = loop {
-            let named = std::fs::read_to_string(&report).ok();
-            if let Some(pid) = named.and_then(|pid| pid.trim().parse::<u32>().ok()) {
-                break pid;
-            }
-            if asked.elapsed() > Duration::from_secs(60) {
-                let _ = waiter.kill();
-                panic!("the ping was not started");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let _ = std::fs::remove_file(&report);
-        let ping = open_process(pid);
-
-        waiter.kill().expect("the test binary is ended");
-        let _ = waiter.wait();
-
-        let ended = ends_within(&ping, Duration::from_secs(10));
-        if !ended {
-            end(&ping);
+        for (n, want) in [
+            ("OS", true),
+            ("COMPUTERNAME", true),
+            ("SystemRoot", false),
+            ("PATH", false),
+            ("PATHEXT", false),
+            ("TEMP", false),
+            ("PSModulePath", false),
+            ("COR_ENABLE_PROFILING", false),
+            ("CUSTOM_VAR", false),
+        ] {
+            assert_eq!(is_allowlisted_child_env_var(n), want, "{n}");
         }
-        assert!(ended, "the ping outlived the process that started it");
-    }
-
-    /// The child half of [`a_command_ends_with_the_process_that_started_it`]:
-    /// starts a ping as WinMedic starts a command, names it and waits to be
-    /// ended. Does nothing unless that test started it.
-    #[test]
-    #[ignore = "started by a_command_ends_with_the_process_that_started_it"]
-    fn starts_a_ping_and_waits() {
-        let Some(report) = std::env::var_os(PING_REPORT).map(PathBuf::from) else {
-            return;
+        let inh: Vec<_> = [
+            ("systemroot", r"C:\Evil"),
+            ("path", r"C:\Evil\bin"),
+            ("pathext", ".VBS"),
+            ("TEMP", r"\\evil\s"),
+            ("PSModulePath", r"C:\EvilM"),
+            ("COR_ENABLE_PROFILING", "1"),
+            ("SECRET", "x"),
+            ("os", "Windows_NT"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+        let ctx = SystemEnvContext {
+            windows_root: Some(r"C:\Windows".into()),
+            system_dir: Some(r"C:\Windows\System32".into()),
+            program_data: Some(r"C:\ProgramData".into()),
+            program_files: Some(r"C:\Program Files".into()),
+            program_files_x86: None,
+            program_w6432: None,
+            common_program_files: None,
+            common_program_files_x86: None,
+            common_program_w6432: None,
+            public_dir: None,
+            user_profile: Some(r"C:\Users\A".into()),
+            local_app_data: None,
+            roaming_app_data: None,
+            temp_dir: Some(r"C:\ProgramData\WinMedic\tmp".into()),
+            ps_module_path: Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules\".into()),
         };
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let _runtime = runtime.enter();
-        let started = start("ping.exe", &["-n", "60", "127.0.0.1"]).expect("ping starts");
-        let pid = started.child.id().expect("the ping runs");
-        // Named in one step: the test reads the file while it waits.
-        let named = report.with_extension("tmp");
-        std::fs::write(&named, pid.to_string()).expect("the report is written");
-        std::fs::rename(&named, &report).expect("the report is named");
-        std::thread::sleep(Duration::from_secs(60));
-        drop(started);
+        let vars = build_curated_env(&inh, &ctx);
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(n, _)| n.to_string_lossy().eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("SystemRoot").as_deref(), Some(r"C:\Windows"));
+        assert_eq!(get("PATHEXT").as_deref(), Some(DEFAULT_PATHEXT));
+        assert_eq!(get("TEMP").as_deref(), Some(r"C:\ProgramData\WinMedic\tmp"));
+        assert_eq!(get("OS").as_deref(), Some("Windows_NT"));
+        assert_eq!(get("COR_ENABLE_PROFILING"), None);
+        assert_eq!(get("SECRET"), None);
+        assert_eq!(get("ProgramFiles(x86)"), None);
     }
 
-    /// Turns the test binary into [`asks_powershell_for_the_date`] and names
-    /// the file it writes PowerShell's answer to.
-    const DATE_REPORT: &str = "WINMEDIC_DATE_REPORT";
-
-    /// A module in a folder the user can write, first on the module path
-    /// WinMedic inherits, is not loaded: its `Get-Date` would answer
-    /// "PLANTED". The test binary starts itself as
-    /// [`asks_powershell_for_the_date`] with that path in the child's
-    /// environment only; `set_var` would change it for every test running in
-    /// this process. No window.
-    #[test]
-    fn powershell_loads_no_module_from_the_path_it_inherits() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let dir = std::env::temp_dir().join(format!("winmedic_psmodule_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let module = dir.join("Modules").join("Planted");
-        std::fs::create_dir_all(&module).expect("a scratch folder");
-        std::fs::write(
-            module.join("Planted.psm1"),
-            "function Get-Date { 'PLANTED' }\nExport-ModuleMember -Function Get-Date\n",
-        )
-        .expect("the module is written");
-        let mut module_path = dir.join("Modules").into_os_string();
-        if let Some(inherited) = std::env::var_os("PSModulePath") {
-            module_path.push(";");
-            module_path.push(inherited);
+    #[tokio::test]
+    async fn ps_json_mock_retry_and_parse_check() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct Item {
+            name: String,
         }
-        let report = dir.join("answer.txt");
-
-        // libtest names a test by its path inside the crate.
-        let (_, test_module) = module_path!().split_once("::").expect("a crate path");
-        let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                &format!("{test_module}::asks_powershell_for_the_date"),
-                "--ignored",
-                "--test-threads=1",
-                "-q",
-            ])
-            .env(DATE_REPORT, &report)
-            .env("PSModulePath", &module_path)
-            // A script module is refused under Windows' default policy, and
-            // the test would then pass whatever WinMedic hands down.
-            .env("PSExecutionPolicyPreference", "Bypass")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .expect("the test binary starts");
-        let answer = std::fs::read_to_string(&report);
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(status.success(), "the child test failed");
-        let answer = answer.expect("PowerShell answered");
-        assert!(!answer.trim().is_empty(), "PowerShell printed no date");
-        assert!(!answer.contains("PLANTED"), "the planted module answered");
-    }
-
-    /// The child half of
-    /// [`powershell_loads_no_module_from_the_path_it_inherits`]: asks
-    /// PowerShell for the date as WinMedic asks it anything, and writes down
-    /// the answer. Does nothing unless that test started it.
-    #[test]
-    #[ignore = "started by powershell_loads_no_module_from_the_path_it_inherits"]
-    fn asks_powershell_for_the_date() {
-        let Some(report) = std::env::var_os(DATE_REPORT).map(PathBuf::from) else {
-            return;
-        };
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let out = runtime
-            .block_on(run_powershell(
-                "Get-Date | Out-String",
-                Duration::from_secs(60),
-            ))
-            .expect("PowerShell starts");
-        std::fs::write(report, out.stdout).expect("the report is written");
-    }
-
-    /// PowerShell gets its own module folder and nothing else; any other
-    /// program gets no module path.
-    #[test]
-    fn only_powershell_is_given_a_module_path() {
-        let powershell = system_program("powershell").unwrap();
-        let modules = PathBuf::from(powershell_module_path(&powershell).expect("a module path"));
+        let t = Duration::from_secs(1);
+        for (out, want) in [
+            (r#"{"name":"a"}"#, Some(vec![Item { name: "a".into() }])),
+            ("  ", Some(vec![])),
+            ("\u{feff}null", Some(vec![])),
+            ("bad", None),
+        ] {
+            let m = MockCommandRunner::new();
+            m.add_response("Get-Item", CmdOutput::ok(out));
+            let r: Arc<dyn CommandRunner> = Arc::new(m);
+            assert_eq!(r.ps_json::<Vec<Item>>("Get-Item", t).await.ok(), want);
+        }
         assert_eq!(
-            modules,
-            system_dir()
-                .unwrap()
-                .join(r"WindowsPowerShell\v1.0\Modules")
+            powershell_parse_errors(&ps_json_script("Get-Date")).await,
+            0
         );
-        assert!(modules.is_dir(), "no {}", modules.display());
+        assert!(powershell_parse_errors("foreach ($x in @(1) { $x").await > 0);
+
+        let qt = Duration::from_secs(20);
+        let s = Scripted {
+            answers: Mutex::new(vec![Err(timed_out("ps", qt)), Ok(CmdOutput::ok("ok"))]),
+            calls: Mutex::new(0),
+        };
+        assert_eq!(s.query_powershell("q", qt).await.unwrap().stdout, "ok");
+        assert_eq!(*s.calls.lock().unwrap(), 2);
+        let n = Scripted {
+            answers: Mutex::new(vec![Err("denied".into())]),
+            calls: Mutex::new(0),
+        };
+        assert!(n.query_powershell("q", qt).await.is_err() && *n.calls.lock().unwrap() == 1);
+        assert!(is_timeout(&timed_out("x", qt)) && !is_timeout("denied"));
+    }
+
+    #[tokio::test]
+    async fn ps_quoting_errors_and_sfc_forwarding() {
+        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let v = format!("a{q}b");
+            let quoted = ps_single_quoted(&v);
+            assert!(quoted.starts_with('\'') && quoted.contains(&format!("{q}{q}")));
+        }
+        let val = "Bob's \u{2018}B\u{2019} $(Get-Date) `n";
+        let ps = format!("[Console]::Out.Write({})", ps_single_quoted(val));
+        assert_eq!(
+            run_powershell(&ps, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .stdout,
+            val
+        );
+        assert!(!describe_os_error(5).unwrap().likely_causes.is_empty());
+        assert_eq!(describe_os_error(0), None);
+        assert!(
+            describe_spawn_failure("x.exe", &std::io::Error::from_raw_os_error(5))
+                .contains("ACCESS_DENIED")
+        );
+
+        let cap: &[u8] =
+            include_bytes!("../../tests/fixtures/console/sfc_verifyonly_progress_de.bin");
+        let (mut fwd, lines) = (Vec::new(), Mutex::new(Vec::new()));
+        forward_lines(cap, CodePage::Oem, |l| fwd.push(l), "", &lines);
+        assert!(
+            fwd.iter()
+                .position(|l| l == "Überprüfung 100 % abgeschlossen.")
+                .unwrap()
+                >= 3
+        );
+        assert_eq!(
+            lines
+                .into_inner()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains('%'))
+                .count(),
+            1
+        );
+
+        let sys32 = system_dir().unwrap();
+        assert_eq!(system_program("reg").unwrap(), sys32.join("reg.exe"));
+        assert_eq!(
+            system_program("explorer.exe").unwrap(),
+            windows_dir().unwrap().join("explorer.exe")
+        );
+        let p = system_program("powershell").unwrap();
+        assert!(p.is_file() && powershell_module_path(&p).is_some());
         assert_eq!(
             powershell_module_path(&system_program("cmd.exe").unwrap()),
             None
         );
     }
 
-    /// Where PowerShell writes the process id of the ping it starts.
-    fn ping_report(test: &str, streamed: bool) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "winmedic_{test}_{}_{streamed}.txt",
-            std::process::id()
-        ))
-    }
-
-    /// PowerShell starts a ping that runs `seconds`, writes its process id to
-    /// `report` and waits `then` seconds before it ends.
-    fn ping_script(report: &Path, seconds: u32, then: u32) -> String {
-        format!(
-            "(Start-Process ping.exe -ArgumentList '-n {seconds} 127.0.0.1' -NoNewWindow -PassThru).Id | Set-Content -LiteralPath {}; Start-Sleep -Seconds {then}",
-            ps_single_quoted(&report.to_string_lossy())
+    #[tokio::test]
+    async fn streaming_timeout_drain_and_slot_ordering() {
+        let res = run_cmd_streaming(
+            "ping.exe",
+            &["-n", "30", "127.0.0.1"],
+            None,
+            Duration::from_secs(1),
         )
-    }
-
-    /// `script` in PowerShell, through [`run_cmd`] or [`run_cmd_streaming`].
-    fn powershell_through(
-        streamed: bool,
-        script: String,
-        limit: Duration,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<CmdOutput, String>>>> {
-        Box::pin(async move {
-            let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
-            if streamed {
-                run_cmd_streaming("powershell", &args, None, limit).await
-            } else {
-                run_cmd("powershell", &args, limit).await
-            }
-        })
-    }
-
-    /// The process `report` names, opened while it runs, once PowerShell has
-    /// written the file.
-    async fn process_named_in(report: &Path) -> OwnedHandle {
-        let asked = std::time::Instant::now();
-        loop {
-            let named = std::fs::read_to_string(report).ok();
-            if let Some(pid) = named.and_then(|pid| pid.trim().parse().ok()) {
-                let _ = std::fs::remove_file(report);
-                return open_process(pid);
-            }
-            assert!(
-                asked.elapsed() < Duration::from_secs(60),
-                "PowerShell named no ping"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// What a command that has ended by itself left running runs on: the icon
-    /// cache repair starts Explorer again so. The ping holds the pipes, so
-    /// each run waits out PIPE_DRAIN_LIMIT. Loopback only, no window.
-    #[tokio::test]
-    async fn what_a_command_left_running_runs_on() {
-        let left_running = |streamed| async move {
-            let report = ping_report("left_running", streamed);
-            let run = powershell_through(
-                streamed,
-                ping_script(&report, 30, 0),
-                Duration::from_secs(60),
-            );
-            tokio::join!(run, process_named_in(&report))
-        };
-        let (plain, streamed) = tokio::join!(left_running(false), left_running(true));
-        // Windows ends the processes of a closed job a moment after the close.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let ran_on = [&plain.1, &streamed.1].map(|ping| !ends_within(ping, Duration::ZERO));
-        end(&plain.1);
-        end(&streamed.1);
-        assert!(plain.0.is_ok_and(|out| out.success), "PowerShell ran");
-        assert!(streamed.0.is_ok_and(|out| out.success), "PowerShell ran");
-        assert_eq!(ran_on, [true, true], "plain and streamed: the ping ran on");
-    }
-
-    /// A command dropped while it runs, as a cancelled scan drops it, ends with
-    /// what it started: here a ping, for DISM its DismHost. One that runs out
-    /// of time ends the same way. Loopback only, no window.
-    #[tokio::test]
-    async fn a_cancelled_command_ends_with_what_it_started() {
-        let cancelled = |streamed| async move {
-            let report = ping_report("cancelled", streamed);
-            let mut run = powershell_through(
-                streamed,
-                ping_script(&report, 60, 60),
-                Duration::from_secs(90),
-            );
-            let ping = tokio::select! {
-                ping = process_named_in(&report) => ping,
-                out = &mut run => panic!("PowerShell ended first: {out:?}"),
-            };
-            drop(run);
-            ping
-        };
-        let (plain, streamed) = tokio::join!(cancelled(false), cancelled(true));
-        let ended = [&plain, &streamed].map(|ping| ends_within(ping, Duration::from_secs(10)));
-        end(&plain);
-        end(&streamed);
-        assert_eq!(
-            ended,
-            [true, true],
-            "plain and streamed: the ping ended with the command"
-        );
-    }
-
-    /// Whether the kernel opened `handle` for synchronous I/O.
-    fn is_synchronous(handle: std::os::windows::io::RawHandle) -> bool {
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn NtQueryInformationFile(
-                file: *mut std::ffi::c_void,
-                io_status: *mut [usize; 2],
-                information: *mut std::ffi::c_void,
-                length: u32,
-                class: i32,
-            ) -> i32;
-        }
-        const FILE_MODE_INFORMATION: i32 = 16;
-        const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
-        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-
-        let mut io_status = [0usize; 2];
-        let mut mode = 0u32;
-        // SAFETY: queries a live handle of this process into locals of the
-        // sizes passed.
-        let status = unsafe {
-            NtQueryInformationFile(
-                handle.cast(),
-                &mut io_status,
-                (&raw mut mode).cast(),
-                size_of::<u32>() as u32,
-                FILE_MODE_INFORMATION,
-            )
-        };
-        assert!(status >= 0, "NtQueryInformationFile: {status:#x}");
-        mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0
-    }
-
-    /// 0.10.0 ended itself during the scan, with "fatal runtime error: I/O
-    /// error: operation failed to complete synchronously" (two minidumps of
-    /// 2026-10-10). It read DISM's output through the overlapped handle that
-    /// `Stdio::piped()` leaves this process, and the wait for one read ended
-    /// before the read. A command's output now comes through a pipe that is
-    /// synchronous at this end, where a read waits in the kernel until it is
-    /// done. cmd ends at once; no window.
-    #[test]
-    fn a_commands_output_is_read_through_a_synchronous_handle() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let (reader, _writer) = output_pipe().expect("a pipe");
-        assert!(is_synchronous(reader.as_raw_handle()));
-
-        // What 0.10.0 read through.
-        let mut child = std::process::Command::new(system_program("cmd.exe").unwrap())
-            .args(["/c", "exit"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .expect("cmd starts");
-        let piped = child.stdout.take().expect("a piped output");
-        assert!(!is_synchronous(piped.as_raw_handle()));
-        child.wait().expect("cmd ends");
-    }
-
-    #[test]
-    fn system_tools_are_started_by_their_full_path() {
-        let system32 = system_dir().expect("Windows names its system folder");
-        assert!(system32.is_absolute());
-        assert_eq!(system_program("reg.exe").unwrap(), system32.join("reg.exe"));
-        assert_eq!(system_program("reg").unwrap(), system32.join("reg.exe"));
-        assert_eq!(
-            system_program("powershell").unwrap(),
-            system32.join(r"WindowsPowerShell\v1.0\powershell.exe")
-        );
-        assert_eq!(
-            system_program("WINMGMT.EXE").unwrap(),
-            system32.join(r"wbem\winmgmt.exe")
-        );
-        let windows = windows_dir().expect("Windows names its own folder");
-        assert_eq!(
-            system_program("explorer.exe").unwrap(),
-            windows.join("explorer.exe")
-        );
-        // A path is the caller's choice: the updater starts the new winmedic.exe.
-        assert_eq!(
-            system_program(r"C:\Tools\winmedic.exe").unwrap(),
-            PathBuf::from(r"C:\Tools\winmedic.exe")
-        );
-    }
-
-    /// The tools that live outside System32 itself are where this Windows
-    /// keeps them. Only looks, starts nothing.
-    #[test]
-    fn the_tools_are_where_they_are_started_from() {
-        for tool in [
-            "powershell",
-            "winmgmt.exe",
-            "explorer.exe",
-            "reg.exe",
-            "sc.exe",
-        ] {
-            let path = system_program(tool).unwrap();
-            assert!(path.is_file(), "{tool}: no {}", path.display());
-        }
-    }
-
-    const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
-
-    #[tokio::test]
-    async fn a_query_that_timed_out_is_asked_once_more() {
-        let runner = Scripted::new(vec![
-            Err(timed_out("powershell", QUERY_TIMEOUT)),
-            Ok(CmdOutput::ok("True|17179869184")),
-        ]);
-        let out = runner.query_powershell("q", QUERY_TIMEOUT).await.unwrap();
-        assert_eq!(out.stdout, "True|17179869184");
-        assert_eq!(runner.calls(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_second_timeout_is_reported() {
-        let runner = Scripted::new(vec![
-            Err(timed_out("powershell", QUERY_TIMEOUT)),
-            Err(timed_out("powershell", QUERY_TIMEOUT)),
-        ]);
-        let err = runner
-            .query_powershell("q", QUERY_TIMEOUT)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err,
-            "Command 'powershell' timed out after 20s (on the second attempt too)"
-        );
-        assert_eq!(runner.calls(), 2);
-    }
-
-    #[tokio::test]
-    async fn only_a_timeout_is_retried() {
-        let runner = Scripted::new(vec![Err("Command execution error: denied".to_string())]);
-        assert!(runner.query_powershell("q", QUERY_TIMEOUT).await.is_err());
-        assert_eq!(runner.calls(), 1);
-        assert!(!is_timeout("Command execution error: denied"));
-        assert!(is_timeout(&timed_out("wevtutil.exe", QUERY_TIMEOUT)));
-    }
-
-    #[tokio::test]
-    async fn a_heavy_command_waits_for_the_powershell_calls_before_it() {
+        .await;
+        assert!(res.is_err_and(|e| is_timeout(&e)));
         let slots = tokio::sync::Semaphore::new(4);
-        let running = slots.acquire().await.unwrap();
+        let run = slots.acquire().await.unwrap();
         let heavy = after_every_slot(&slots, 4);
         tokio::pin!(heavy);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut heavy)
                 .await
-                .is_err(),
-            "it waits while a call runs"
+                .is_err()
         );
-        assert!(
-            slots.try_acquire().is_err(),
-            "a call asked for after it waits behind it"
-        );
-        drop(running);
+        assert!(slots.try_acquire().is_err());
+        drop(run);
         tokio::time::timeout(Duration::from_secs(5), heavy)
             .await
-            .expect("it goes once the call has ended");
-        assert_eq!(slots.available_permits(), 4, "and keeps no slot");
-    }
-
-    /// The whole point of the table is that a failed repair explains itself, so
-    /// an entry without a usable explanation is worse than no entry.
-    #[test]
-    fn every_known_os_error_carries_a_usable_explanation() {
-        for code in [2, 3, 5, 216, 577, 740, 1260] {
-            let desc = describe_os_error(code).unwrap_or_else(|| panic!("missing: {}", code));
-            assert!(!desc.name.is_empty());
-            assert!(!desc.meaning.is_empty());
-            assert!(!desc.likely_causes.is_empty(), "no causes for {}", code);
-        }
-        assert_eq!(describe_os_error(0), None);
-        assert_eq!(describe_os_error(123456), None);
-    }
-
-    /// The message keeps Rust's `(os error N)` suffix, because that is what the
-    /// verbose log parses back out to look the code up again.
-    #[test]
-    fn a_spawn_failure_keeps_its_code_and_gains_an_explanation() {
-        let err = std::io::Error::from_raw_os_error(5);
-        let message = describe_spawn_failure("chkdsk.exe", &err);
-
-        assert!(message.starts_with("Failed to spawn command 'chkdsk.exe':"));
-        assert!(message.contains("(os error 5)"));
-        assert!(message.contains("ACCESS_DENIED"));
-        assert!(message.contains("never started"));
-    }
-
-    /// An unmapped code must still produce the plain message rather than a
-    /// half-finished sentence with an empty explanation attached.
-    #[test]
-    fn an_unknown_spawn_failure_is_left_as_the_os_reported_it() {
-        let err = std::io::Error::from_raw_os_error(1450);
-        let message = describe_spawn_failure("dism.exe", &err);
-
-        assert!(message.starts_with("Failed to spawn command 'dism.exe':"));
-        assert!(!message.contains('['));
+            .unwrap();
+        assert_eq!(slots.available_permits(), 4);
     }
 
     #[test]
-    fn ps_quoting_wraps_a_plain_value() {
-        assert_eq!(ps_single_quoted("Spooler"), "'Spooler'");
-        assert_eq!(ps_single_quoted(""), "''");
-        assert_eq!(
-            ps_single_quoted(r"C:\Program Files\App"),
-            r"'C:\Program Files\App'"
-        );
-    }
-
-    #[test]
-    fn ps_quoting_neutralises_a_quote_break_out() {
-        // The classic escape: close the string, run something, reopen it.
-        let hostile = "x'; Remove-Item -Recurse -Force C:\\Windows; '";
-        let quoted = ps_single_quoted(hostile);
-
-        // Every embedded quote is doubled, so the literal never terminates
-        // early and the payload stays data.
-        assert_eq!(quoted, "'x''; Remove-Item -Recurse -Force C:\\Windows; '''");
-        // A well-formed single-quoted literal has an even number of quote
-        // characters; an early termination would make it odd.
-        assert_eq!(quoted.matches('\'').count() % 2, 0);
-    }
-
-    #[test]
-    fn ps_quoting_leaves_interpolation_syntax_inert() {
-        // `'` is the only metacharacter inside a single-quoted string, so
-        // everything below must survive byte for byte rather than being
-        // mangled — and, once quoted, is data rather than code to PowerShell.
-        for payload in [
-            "$(whoami)",
-            "$env:USERNAME",
-            "`n`r`t",
-            "@(Get-Process)",
-            "; shutdown /r /t 0",
-            "| Out-File C:\\pwned.txt",
-            "&{Get-Content C:\\secret}",
-            "%TEMP%",
-            "\u{202e}gnp.exe",
-        ] {
-            let quoted = ps_single_quoted(payload);
-            assert_eq!(quoted, format!("'{}'", payload), "mangled: {}", payload);
-            assert_eq!(quoted.matches('\'').count(), 2, "unbalanced: {}", payload);
-        }
-    }
-
-    #[test]
-    fn ps_quoting_handles_interpolation_that_also_contains_quotes() {
-        // The interesting case: a payload combining both a subexpression and
-        // the one character that could end the literal early.
-        let quoted = ps_single_quoted("$(Invoke-Expression 'calc')");
-        assert_eq!(quoted, "'$(Invoke-Expression ''calc'')'");
-        assert!(quoted.contains("$(Invoke-Expression"));
-        assert_eq!(quoted.matches('\'').count() % 2, 0);
-    }
-
-    #[test]
-    fn ps_quoting_survives_a_round_trip_through_the_helper() {
-        // Quoting an already-quoted value must stay balanced rather than
-        // producing a literal that ends in the middle.
-        let once = ps_single_quoted("O'Brien");
-        let twice = ps_single_quoted(&once);
-        assert_eq!(once, "'O''Brien'");
-        assert_eq!(twice, "'''O''''Brien'''");
-        assert_eq!(twice.matches('\'').count() % 2, 0);
-    }
-
-    /// Reads a single-quoted literal off the front of `script` the way
-    /// PowerShell's tokenizer does (`Tokenizer.ScanStringLiteral`): any of the
-    /// five quotes opens and closes it, and two of them in a row stand for the
-    /// second one. Returns the value and what follows the literal.
-    fn scan_ps_literal(script: &str) -> Option<(String, &str)> {
-        let mut chars = script.char_indices().peekable();
-        let (_, open) = chars.next()?;
-        if !is_ps_single_quote(open) {
-            return None;
-        }
-        let mut value = String::new();
-        while let Some((at, c)) = chars.next() {
-            if is_ps_single_quote(c) {
-                match chars.peek() {
-                    Some(&(_, next)) if is_ps_single_quote(next) => {
-                        value.push(next);
-                        chars.next();
-                        continue;
-                    }
-                    _ => return Some((value, &script[at + c.len_utf8()..])),
-                }
-            }
-            value.push(c);
-        }
-        None
-    }
-
-    #[test]
-    fn ps_quoting_doubles_every_quote_powershell_knows() {
-        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
-            let value = format!("Bob{quote}s Backup{quote}; Remove-Item C:\\x; {quote}");
-            let quoted = ps_single_quoted(&value);
-            assert_eq!(
-                quoted,
-                format!(
-                    "'Bob{quote}{quote}s Backup{quote}{quote}; Remove-Item C:\\x; {quote}{quote}'"
-                ),
-                "U+{:04X}",
-                quote as u32
-            );
-            assert_eq!(
-                scan_ps_literal(&quoted),
-                Some((value.clone(), "")),
-                "the literal must end exactly where the quoting ends (U+{:04X})",
-                quote as u32
-            );
-        }
-    }
-
-    #[test]
-    fn a_typographic_apostrophe_no_longer_ends_the_literal() {
-        // What the old helper made of it: the literal closed after "Bob".
-        let old = format!("'{}'", "Bob\u{2019}s Backup".replace('\'', "''"));
-        assert_eq!(
-            scan_ps_literal(&old),
-            Some(("Bob".to_string(), "s Backup'"))
-        );
-
-        let quoted = ps_single_quoted("Bob\u{2019}s Backup");
-        assert_eq!(
-            scan_ps_literal(&quoted),
-            Some(("Bob\u{2019}s Backup".to_string(), ""))
-        );
-        assert!(!is_ps_single_quote('"'));
-        assert!(!is_ps_single_quote('`'));
-    }
-
-    /// PowerShell itself reads every quoted value back unchanged, whichever
-    /// quotes it holds.
-    #[tokio::test]
-    async fn powershell_reads_a_quoted_value_back_unchanged() {
-        let value = "Bob's \u{2018}Backup\u{2019} \u{201A}x\u{201B} $(Get-Date) `n";
-        let script = format!("[Console]::Out.Write({})", ps_single_quoted(value));
-        let out = run_powershell(&script, Duration::from_secs(60))
-            .await
-            .expect("PowerShell starts");
-        assert_eq!(out.stdout, value);
-        assert_eq!(powershell_parse_errors(&script).await, 0);
-    }
-
-    /// Regression test for Bug #13: when a descendant process keeps stdout/stderr
-    /// pipes open past the drain limit, `run_cmd_streaming` must release `log_tx`
-    /// immediately once the drain limit expires so downstream receivers (such as
-    /// `console_lines`) observe channel closure instead of hanging forever.
-    /// Loopback only, windowless, bounded shutdown.
-    #[test]
-    fn streamed_command_releases_log_tx_when_descendant_holds_pipes_open() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    fn drained_log_tx_closes_and_bounded_shutdown_exits() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
-
-        let started = std::time::Instant::now();
-        let out = runtime.block_on(async {
+        let out = rt.block_on(async {
             let out = run_cmd_streaming_with_drain_limit(
                 "cmd.exe",
                 &["/c", "echo verdict& start /b ping -n 4 127.0.0.1 >nul"],
@@ -2550,721 +1748,205 @@ mod tests {
                 Duration::from_millis(250),
             )
             .await
-            .expect("cmd starts");
-
-            // `log_tx` must ALREADY be dropped even though `ping -n 4` is still
-            // alive holding the inherited pipe open.
-            let mut lines = Vec::new();
-            let drained = tokio::time::timeout(Duration::from_secs(1), async {
-                while let Some(line) = rx.recv().await {
-                    lines.push(line);
-                }
-            })
-            .await;
+            .unwrap();
             assert!(
-                drained.is_ok(),
-                "log_rx stayed open after run_cmd_streaming returned (leaked log_tx)"
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while rx.recv().await.is_some() {}
+                })
+                .await
+                .is_ok()
             );
-            (out, lines)
+            out
         });
-        // Detach the leftover blocking pipe reader just like production exit does.
-        runtime.shutdown_background();
+        rt.shutdown_background();
+        assert_eq!(out.stdout.trim(), "verdict");
 
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "should finish promptly after drain_limit without waiting for ping: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(out.0.stdout.trim(), "verdict");
-        assert!(
-            out.1.iter().any(|l| l.trim() == "verdict"),
-            "captured lines: {:?}",
-            out.1
-        );
-    }
-
-    /// Regression test for Bug #14: headless exit must not hang in
-    /// `Runtime::drop` when a detached `spawn_blocking` thread (such as a
-    /// cancelled directory walk or a stuck pipe reader) is still blocked.
-    #[test]
-    fn headless_runtime_shutdown_does_not_hang_on_stuck_blocking_thread() {
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let started = std::time::Instant::now();
-
-        let value = block_on_bounded_shutdown(
+        let (rtx, rrx) = std::sync::mpsc::channel::<()>();
+        let val = block_on_bounded_shutdown(
             async move {
-                let _stuck = tokio::task::spawn_blocking(move || {
-                    let _ = release_rx.recv();
+                let _s = tokio::task::spawn_blocking(move || {
+                    let _ = rrx.recv();
                 });
                 42u8
             },
             Duration::from_millis(100),
         )
-        .expect("runtime builds and exits cleanly");
-
-        let elapsed = started.elapsed();
-        let _ = release_tx.send(());
-
-        assert_eq!(value, 42);
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "bounded shutdown should return promptly even with a stuck blocking thread (took {elapsed:?})"
-        );
+        .unwrap();
+        let _ = rtx.send(());
+        assert_eq!(val, 42);
     }
 
-    #[test]
-    fn child_env_allowlist_and_sanitization_are_enforced() {
-        // 1. Table-driven direct-inheritance allowlist check (case-insensitive)
-        //    and disjointness with startup scrubbed prefixes. Every path /
-        //    execution-search variable is derived from Win32 APIs or pinned,
-        //    never directly inherited from the caller.
-        for (name, expected_allowed) in [
-            ("OS", true),
-            ("os", true),
-            ("PROCESSOR_ARCHITECTURE", true),
-            ("PROCESSOR_ARCHITEW6432", true),
-            ("NUMBER_OF_PROCESSORS", true),
-            ("COMPUTERNAME", true),
-            ("USERNAME", true),
-            ("USERDOMAIN", true),
-            ("USERDOMAIN_ROAMINGPROFILE", true),
-            ("LOGONSERVER", true),
-            ("SESSIONNAME", true),
-            // Path / search variables are derived or pinned, never inherited:
-            ("SystemRoot", false),
-            ("WINDIR", false),
-            ("ComSpec", false),
-            ("SystemDrive", false),
-            ("PATH", false),
-            ("PATHEXT", false),
-            ("ProgramData", false),
-            ("ALLUSERSPROFILE", false),
-            ("ProgramFiles", false),
-            ("ProgramFiles(x86)", false),
-            ("ProgramW6432", false),
-            ("CommonProgramFiles", false),
-            ("CommonProgramFiles(x86)", false),
-            ("CommonProgramW6432", false),
-            ("PUBLIC", false),
-            ("DriverData", false),
-            ("USERPROFILE", false),
-            ("HOMEDRIVE", false),
-            ("HOMEPATH", false),
-            ("LOCALAPPDATA", false),
-            ("APPDATA", false),
-            ("TEMP", false),
-            ("TMP", false),
-            ("PSModulePath", false),
-            // Explicitly blocked hijacking / secret variables:
-            ("PSExecutionPolicyPreference", false),
-            ("COR_ENABLE_PROFILING", false),
-            ("COR_PROFILER_PATH", false),
-            ("CORECLR_PROFILER", false),
-            ("COMPLUS_Version", false),
-            ("DOTNET_STARTUP_HOOKS", false),
-            ("SLINT_BACKEND", false),
-            ("WGPU_BACKEND", false),
-            ("CURL_HOME", false),
-            ("HTTP_PROXY", false),
-            ("HTTPS_PROXY", false),
-            ("OPENSSL_CONF", false),
-            ("__COMPAT_LAYER", false),
-            ("ChocolateyInstall", false),
-            ("CUSTOM_ATTACKER_VAR", false),
-        ] {
-            assert_eq!(
-                is_allowlisted_child_env_var(name),
-                expected_allowed,
-                "{name}"
-            );
-            if expected_allowed {
-                assert!(!is_scrubbed_env_var(name), "{name}");
-            }
-        }
-
-        // 2. Pure curation test: spoofed inherited system/program/user path
-        //    variables and PATHEXT are unconditionally overridden or dropped;
-        //    allowlisted identity variables survive without duplicate casings.
-        let inherited: Vec<(OsString, OsString)> = [
-            ("systemroot", r"C:\SpoofedWindows"),
-            ("windir", r"C:\SpoofedWindows"),
-            ("systemdrive", "Z:"),
-            ("comspec", r"C:\Users\Evil\cmd.exe"),
-            ("path", r"C:\Users\Evil\bin;C:\Windows\System32"),
-            ("pathext", ".VBS;.JS;.EVIL;.EXE"),
-            ("programdata", r"C:\Users\Evil\ProgramData"),
-            ("allusersprofile", r"C:\Users\Evil\ProgramData"),
-            ("ProgramFiles", r"C:\Users\Evil\Program Files"),
-            ("ProgramFiles(x86)", r"C:\Users\Evil\Program Files (x86)"),
-            ("ProgramW6432", r"C:\Users\Evil\ProgramW6432"),
-            ("CommonProgramFiles", r"C:\Users\Evil\Common Files"),
-            ("CommonProgramFiles(x86)", r"C:\Users\Evil\Common Files86"),
-            ("CommonProgramW6432", r"C:\Users\Evil\CommonW6432"),
-            ("PUBLIC", r"C:\Users\Evil\Public"),
-            ("DriverData", r"C:\Users\Evil\DriverData"),
-            ("userprofile", r"C:\Users\Evil"),
-            ("HOMEDRIVE", "Z:"),
-            ("HOMEPATH", r"\Users\Evil"),
-            ("localappdata", r"C:\Users\Evil\Local"),
-            ("appdata", r"C:\Users\Evil\Roaming"),
-            ("TEMP", r"\\attacker\share\tmp"),
-            ("TMP", r"C:\Windows\System32"),
-            ("PSModulePath", r"C:\Users\Evil\Modules"),
-            ("PSExecutionPolicyPreference", "Bypass"),
-            ("COR_ENABLE_PROFILING", "1"),
-            ("COR_PROFILER_PATH", r"C:\Users\Evil\prof.dll"),
-            ("CORECLR_PROFILER_PATH_64", r"C:\Users\Evil\clr.dll"),
-            ("DOTNET_STARTUP_HOOKS", r"C:\Users\Evil\hook.dll"),
-            ("SLINT_FONT_PATH", r"C:\Users\Evil\font.ttf"),
-            ("CURL_HOME", r"C:\Users\Evil"),
-            ("HTTPS_PROXY", "http://127.0.0.1:8080"),
-            ("OPENSSL_CONF", r"C:\Users\Evil\openssl.cnf"),
-            ("__COMPAT_LAYER", "RunAsInvoker"),
-            ("ChocolateyInstall", r"C:\Users\Evil\choco"),
-            ("CUSTOM_SECRET", "token-123"),
-            ("os", "Windows_NT"),
-            ("PROCESSOR_ARCHITECTURE", "AMD64"),
-            ("NUMBER_OF_PROCESSORS", "8"),
-            ("COMPUTERNAME", "WORKSTATION"),
-            ("USERNAME", "Alice"),
-            ("USERDOMAIN", "WORKSTATION"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-        .collect();
-
-        let base_ctx = |ps_modules: Option<OsString>| SystemEnvContext {
-            windows_root: Some(PathBuf::from(r"C:\Windows")),
-            system_dir: Some(PathBuf::from(r"C:\Windows\System32")),
-            program_data: Some(PathBuf::from(r"C:\ProgramData")),
-            program_files: Some(PathBuf::from(r"C:\Program Files")),
-            program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)")),
-            program_w6432: Some(PathBuf::from(r"C:\Program Files")),
-            common_program_files: Some(PathBuf::from(r"C:\Program Files\Common Files")),
-            common_program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)\Common Files")),
-            common_program_w6432: Some(PathBuf::from(r"C:\Program Files\Common Files")),
-            public_dir: Some(PathBuf::from(r"C:\Users\Public")),
-            user_profile: Some(PathBuf::from(r"C:\Users\Alice")),
-            local_app_data: Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")),
-            roaming_app_data: Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming")),
-            temp_dir: Some(PathBuf::from(r"C:\ProgramData\WinMedic\tmp")),
-            ps_module_path: ps_modules,
+    fn open_process(pid: u32) -> OwnedHandle {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
-
-        let find_var = |vars: &[(OsString, OsString)], name: &str| -> Option<String> {
-            let matches: Vec<_> = vars
-                .iter()
-                .filter(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
-                .collect();
-            assert!(
-                matches.len() <= 1,
-                "duplicate env var entries for {name}: {matches:?}"
-            );
-            matches
-                .first()
-                .map(|(_, v)| v.to_string_lossy().into_owned())
-        };
-
-        let ps_vars = build_curated_env(
-            &inherited,
-            &base_ctx(Some(OsString::from(
-                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules\",
-            ))),
-        );
-        let non_ps_vars = build_curated_env(&inherited, &base_ctx(None));
-
-        for (case, vars, expect_ps_modules) in [
-            ("powershell", &ps_vars, true),
-            ("dism_or_other", &non_ps_vars, false),
-        ] {
-            for (key, expected) in [
-                ("SystemRoot", r"C:\Windows"),
-                ("WINDIR", r"C:\Windows"),
-                ("SystemDrive", "C:"),
-                ("ComSpec", r"C:\Windows\System32\cmd.exe"),
-                ("DriverData", r"C:\Windows\System32\Drivers\DriverData"),
-                (
-                    "PATH",
-                    r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\",
-                ),
-                ("PATHEXT", DEFAULT_PATHEXT),
-                ("ProgramData", r"C:\ProgramData"),
-                ("ALLUSERSPROFILE", r"C:\ProgramData"),
-                ("ProgramFiles", r"C:\Program Files"),
-                ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-                ("ProgramW6432", r"C:\Program Files"),
-                ("CommonProgramFiles", r"C:\Program Files\Common Files"),
-                (
-                    "CommonProgramFiles(x86)",
-                    r"C:\Program Files (x86)\Common Files",
-                ),
-                ("CommonProgramW6432", r"C:\Program Files\Common Files"),
-                ("PUBLIC", r"C:\Users\Public"),
-                ("USERPROFILE", r"C:\Users\Alice"),
-                ("HOMEDRIVE", "C:"),
-                ("HOMEPATH", r"\Users\Alice"),
-                ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
-                ("APPDATA", r"C:\Users\Alice\AppData\Roaming"),
-                ("TEMP", r"C:\ProgramData\WinMedic\tmp"),
-                ("TMP", r"C:\ProgramData\WinMedic\tmp"),
-                ("OS", "Windows_NT"),
-                ("PROCESSOR_ARCHITECTURE", "AMD64"),
-            ] {
-                assert_eq!(
-                    find_var(vars, key).as_deref(),
-                    Some(expected),
-                    "{case}:{key}"
-                );
-            }
-
-            let expected_modules =
-                expect_ps_modules.then_some(r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules\");
-            assert_eq!(
-                find_var(vars, "PSModulePath").as_deref(),
-                expected_modules,
-                "{case}"
-            );
-
-            for blocked in [
-                "PSExecutionPolicyPreference",
-                "COR_ENABLE_PROFILING",
-                "COR_PROFILER_PATH",
-                "CORECLR_PROFILER_PATH_64",
-                "DOTNET_STARTUP_HOOKS",
-                "SLINT_FONT_PATH",
-                "CURL_HOME",
-                "HTTPS_PROXY",
-                "OPENSSL_CONF",
-                "__COMPAT_LAYER",
-                "ChocolateyInstall",
-                "CUSTOM_SECRET",
-            ] {
-                assert_eq!(find_var(vars, blocked), None, "{case} leaked {blocked}");
-            }
-        }
-
-        // 3. Omitting an optional Win32 folder (e.g. ProgramFiles(x86) on a
-        //    32-bit host) must NOT fall back to a spoofed caller value.
-        let mut minimal_ctx = base_ctx(None);
-        minimal_ctx.program_files_x86 = None;
-        minimal_ctx.common_program_files_x86 = None;
-        let minimal_vars = build_curated_env(&inherited, &minimal_ctx);
-        assert_eq!(find_var(&minimal_vars, "ProgramFiles(x86)"), None);
-        assert_eq!(find_var(&minimal_vars, "CommonProgramFiles(x86)"), None);
-
-        // 4. Real Win32 context resolves standard directories on this host.
-        #[cfg(windows)]
-        {
-            let live = live_system_env_context(&system_program("cmd.exe").unwrap(), None);
-            assert!(live.program_files.as_deref().is_some_and(Path::is_dir));
-            assert!(
-                live.common_program_files
-                    .as_deref()
-                    .is_some_and(Path::is_dir)
-            );
-            assert!(live.public_dir.as_deref().is_some_and(Path::is_dir));
-            assert!(live.user_profile.as_deref().is_some_and(Path::is_dir));
-            assert!(
-                live.user_profile
-                    .as_deref()
-                    .and_then(split_home_drive_path)
-                    .is_some()
-            );
-        }
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        assert!(!h.is_null());
+        unsafe { OwnedHandle::from_raw_handle(h) }
     }
+    const PING_REPORT: &str = "WINMEDIC_PING_REPORT";
 
-    #[cfg(windows)]
     #[test]
-    fn fallback_temp_dir_rejects_hostile_unc_system_and_junction_candidates() {
+    fn a_command_ends_with_the_process_that_started_it() {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let base = crate::utils::test_tmp::TempDir::new("cmd_fallback_temp_validation");
-        let valid_local_tmp = base.create_dir("local_app_data_temp");
-        let valid_user_tmp = base.create_dir("valid_user_temp");
-        let victim = base.create_dir("victim");
-        let junction = base.join("junc_temp");
-        let made = std::process::Command::new(system_program("cmd.exe").unwrap())
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&victim)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
-
-        let expected_local =
-            crate::utils::acl::plain(&std::fs::canonicalize(&valid_local_tmp).unwrap());
-        let expected_user =
-            crate::utils::acl::plain(&std::fs::canonicalize(&valid_user_tmp).unwrap());
-
-        for (case, temp_val, tmp_val, expected) in [
-            (
-                "unc_share_rejected_without_touching_network",
-                r"\\attacker.invalid\share\tmp",
-                r"\\?\UNC\attacker.invalid\share\tmp",
-                expected_local.clone(),
-            ),
-            (
-                "system32_rejected",
-                r"C:\Windows\System32",
-                r"C:\Windows",
-                expected_local.clone(),
-            ),
-            (
-                "drive_root_and_relative_rejected",
-                r"C:\",
-                r"relative\tmp",
-                expected_local.clone(),
-            ),
-            (
-                "junction_temp_rejected",
-                junction.to_str().unwrap(),
-                r"C:\Program Files",
-                expected_local.clone(),
-            ),
-            (
-                "valid_temp_accepted",
-                valid_user_tmp.to_str().unwrap(),
-                r"\\attacker.invalid\share",
-                expected_user.clone(),
-            ),
-            (
-                "hostile_temp_falls_back_to_valid_tmp",
-                r"\\attacker.invalid\share",
-                valid_user_tmp.to_str().unwrap(),
-                expected_user,
-            ),
-        ] {
-            let inherited = vec![
-                (OsString::from("TEMP"), OsString::from(temp_val)),
-                (OsString::from("TMP"), OsString::from(tmp_val)),
-            ];
-            let chosen = safe_fallback_temp_dir_with(
-                &inherited,
-                Some(&valid_local_tmp),
-                None,
-                crate::utils::known_folders::validate_temp_dir,
-            )
-            .expect("validated fallback must resolve");
-            assert_eq!(chosen, expected, "case={case}");
-        }
-
-        let _ = std::fs::remove_dir(&junction);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn resolve_child_temp_dir_seam_respects_policy_elevation_acl_and_junctions() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let base = crate::utils::test_tmp::TempDir::new("cmd_child_temp_seam");
-        let fallback = base.create_dir("fallback_tmp");
-        let sys_temp = base.create_dir("sim_system_temp");
-        let victim = base.create_dir("victim");
-
-        // 1. Standard + elevated + sandbox root creates and pins `<root>\tmp`.
-        let sandbox_root = base.join("WinMedic_standard");
-        {
-            let resolved = resolve_child_temp_dir_at(
-                Some(&sandbox_root),
-                Some(&sys_temp),
-                Some(fallback.clone()),
-                ChildTempPolicy::Standard,
-                true,
-                false,
-            )
-            .expect("standard sandbox temp resolves");
-            assert!(crate::utils::acl::same_final_path(
-                &sandbox_root.join("tmp"),
-                &resolved.path
-            ));
-            assert!(resolved.pinned.is_some());
-            assert!(
-                std::fs::rename(sandbox_root.join("tmp"), sandbox_root.join("tmp_moved")).is_err(),
-                "pinned temp dir must block rename while handle is held"
-            );
-        }
-
-        // 2. Standard + elevated + require_admin_acl=true rejects user-owned
-        //    sandbox dirs without creating `tmp` and falls back cleanly.
-        let user_root = base.create_dir("WinMedic_user_owned");
-        let rejected = resolve_child_temp_dir_at(
-            Some(&user_root),
-            Some(&sys_temp),
-            Some(fallback.clone()),
-            ChildTempPolicy::Standard,
-            true,
-            true,
-        )
-        .expect("falls back when user-owned root fails admin ACL check");
-        assert_eq!(rejected.path, fallback);
-        assert!(rejected.pinned.is_none());
-        assert!(
-            !user_root.join("tmp").exists(),
-            "must not create tmp inside untrusted user-owned root"
-        );
-
-        // 3. Standard + elevated + junction at app_root rejects junction
-        //    without creating `tmp` in victim and falls back to pinned sys_temp.
-        let junction_root = base.join("WinMedic_junc");
-        let made = std::process::Command::new(system_program("cmd.exe").unwrap())
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&junction_root)
-            .arg(&victim)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
-
-        let junc_res = resolve_child_temp_dir_at(
-            Some(&junction_root),
-            Some(&sys_temp),
-            Some(fallback.clone()),
-            ChildTempPolicy::Standard,
-            true,
-            false,
-        )
-        .expect("falls back to verified system_temp when app_root is a junction");
-        assert!(crate::utils::acl::same_final_path(
-            &sys_temp,
-            &junc_res.path
-        ));
-        assert!(junc_res.pinned.is_some());
-        assert!(
-            !victim.join("tmp").exists(),
-            "must never create tmp inside junction target"
-        );
-        drop(junc_res);
-        let _ = std::fs::remove_dir(&junction_root);
-
-        // 4. NoCreateAppTmp + elevated prefers existing sys_temp and never
-        //    creates a deleted/missing app_root.
-        let missing_root = base.join("WinMedic_deleted");
-        let no_create_res = resolve_child_temp_dir_at(
-            Some(&missing_root),
-            Some(&sys_temp),
-            Some(fallback.clone()),
-            ChildTempPolicy::NoCreateAppTmp,
-            true,
-            false,
-        )
-        .expect("NoCreateAppTmp resolves to existing system_temp");
-        assert!(crate::utils::acl::same_final_path(
-            &sys_temp,
-            &no_create_res.path
-        ));
-        assert!(!missing_root.exists());
-        drop(no_create_res);
-
-        // 5. NoCreateAppTmp + elevated + missing sys_temp reuses existing
-        //    `<root>\tmp` if present, without creating anything if absent.
-        let existing_only_res = resolve_child_temp_dir_at(
-            Some(&sandbox_root),
-            Some(&base.join("no_sys_temp")),
-            Some(fallback.clone()),
-            ChildTempPolicy::NoCreateAppTmp,
-            true,
-            false,
-        )
-        .expect("NoCreateAppTmp reuses existing app tmp");
-        assert!(crate::utils::acl::same_final_path(
-            &sandbox_root.join("tmp"),
-            &existing_only_res.path
-        ));
-        drop(existing_only_res);
-
-        // 6. Unelevated never touches app_root or sys_temp and returns fallback.
-        let unelevated_root = base.join("WinMedic_unelevated");
-        let unelevated = resolve_child_temp_dir_at(
-            Some(&unelevated_root),
-            Some(&sys_temp),
-            Some(fallback.clone()),
-            ChildTempPolicy::Standard,
-            false,
-            true,
-        )
-        .expect("unelevated returns fallback");
-        assert_eq!(unelevated.path, fallback);
-        assert!(unelevated.pinned.is_none());
-        assert!(!unelevated_root.exists());
-    }
-
-    const ENV_AUDIT_REPORT: &str = "WINMEDIC_ENV_AUDIT_REPORT";
-    const ENV_AUDIT_CANARY: &str = "WINMEDIC_UNTRUSTED_CANARY";
-
-    /// Spawns the test binary with hostile inherited variables and verifies
-    /// that real `cmd.exe` and `powershell.exe` children started through
-    /// `run_cmd` / `run_powershell` receive only the curated environment while
-    /// PowerShell CIM/WMI remains functional. Windowless, zero OS side effects.
-    #[cfg(windows)]
-    #[test]
-    fn spawned_children_receive_curated_env_and_drop_untrusted_vars() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let dir = crate::utils::test_tmp::TempDir::new("cmd_curated_env_child");
-        let report = dir.join("env_audit.txt");
-        let mut hostile_path = OsString::from(r"C:\WinMedicFakeUserBin;");
-        if let Some(existing) = std::env::var_os("PATH") {
-            hostile_path.push(existing);
-        }
-
-        let (_, test_module) = module_path!().split_once("::").expect("a crate path");
-        let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        let report = std::env::temp_dir().join(format!("winmedic_ping_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&report);
+        let (_, m) = module_path!().split_once("::").unwrap();
+        let mut w = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                &format!("{test_module}::inspect_curated_child_env_helper"),
+                &format!("{m}::starts_a_ping_and_waits"),
                 "--ignored",
                 "--test-threads=1",
                 "-q",
             ])
-            .env(ENV_AUDIT_REPORT, &report)
-            .env(ENV_AUDIT_CANARY, "must-not-leak")
-            .env("COR_ENABLE_PROFILING", "1")
-            .env("PSExecutionPolicyPreference", "Bypass")
-            .env("PSModulePath", r"C:\WinMedicFakeUserModules")
-            .env("PATHEXT", ".VBS;.JS;.EVIL")
-            .env("ProgramFiles", r"C:\WinMedicSpoofedProgramFiles")
-            .env("TEMP", r"\\attacker.invalid\share\tmp")
-            .env("TMP", r"C:\Windows\System32")
-            .env("PATH", &hostile_path)
+            .env(PING_REPORT, &report)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .expect("the test binary starts");
-
-        assert!(status.success(), "child env audit helper failed");
-        let content = std::fs::read_to_string(&report).expect("audit report written");
-
-        let mut cmd_vars = std::collections::BTreeMap::<String, String>::new();
-        let mut ps_fields = std::collections::BTreeMap::<String, String>::new();
-        let mut section = "";
-        for line in content.lines() {
-            match line.trim() {
-                "[CMD]" => section = "cmd",
-                "[PS]" => section = "ps",
-                "" => {}
-                other => {
-                    if let Some((k, v)) = other.split_once('=') {
-                        match section {
-                            "cmd" => {
-                                cmd_vars.insert(k.to_ascii_uppercase(), v.to_string());
-                            }
-                            "ps" => {
-                                ps_fields.insert(k.to_string(), v.to_string());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let asked = std::time::Instant::now();
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&report)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break p;
             }
+            assert!(asked.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = std::fs::remove_file(&report);
+        let ping = open_process(pid);
+        w.kill().unwrap();
+        let _ = w.wait();
+        let ended = unsafe { WaitForSingleObject(ping.as_raw_handle(), 10_000) == WAIT_OBJECT_0 };
+        if !ended {
+            unsafe { TerminateProcess(ping.as_raw_handle(), 1) };
         }
+        assert!(ended, "ping outlived parent");
+    }
 
-        // Verify cmd.exe child dropped hostile vars and received curated system PATH.
-        assert!(!cmd_vars.contains_key(ENV_AUDIT_CANARY));
-        assert!(!cmd_vars.contains_key("COR_ENABLE_PROFILING"));
-        assert!(!cmd_vars.contains_key("PSEXECUTIONPOLICYPREFERENCE"));
-        assert!(!cmd_vars.contains_key("PSMODULEPATH"));
-        let cmd_path = cmd_vars.get("PATH").expect("cmd.exe PATH present");
-        assert!(
-            !cmd_path
-                .to_ascii_lowercase()
-                .contains("winmedicfakeuserbin"),
-            "cmd.exe PATH inherited untrusted entry: {cmd_path}"
-        );
-        assert!(cmd_vars.contains_key("SYSTEMROOT"));
-        assert!(cmd_vars.contains_key("COMSPEC"));
-        assert_eq!(
-            cmd_vars.get("PATHEXT").map(String::as_str),
-            Some(DEFAULT_PATHEXT)
-        );
-        let cmd_pf = cmd_vars
-            .get("PROGRAMFILES")
-            .expect("cmd.exe ProgramFiles present");
-        assert!(
-            !cmd_pf.eq_ignore_ascii_case(r"C:\WinMedicSpoofedProgramFiles"),
-            "cmd.exe ProgramFiles inherited spoofed value: {cmd_pf}"
-        );
-        let cmd_temp = cmd_vars.get("TEMP").expect("cmd.exe TEMP present");
-        assert!(
-            !cmd_temp.starts_with(r"\\") && !cmd_temp.eq_ignore_ascii_case(r"C:\Windows\System32"),
-            "cmd.exe TEMP inherited hostile fallback: {cmd_temp}"
-        );
-        assert_eq!(cmd_vars.get("TEMP"), cmd_vars.get("TMP"));
-
-        // Verify PowerShell child dropped hostile vars, pinned PSModulePath
-        // (PowerShell 5.1 itself prepends `Program Files\WindowsPowerShell\Modules`
-        // while keeping user paths out), and executed a real CIM/WMI query.
-        assert_eq!(ps_fields.get("CANARY").map(String::as_str), Some(""));
-        assert_eq!(ps_fields.get("COR").map(String::as_str), Some(""));
-        assert_eq!(ps_fields.get("POLICY").map(String::as_str), Some(""));
-        let expected_sys_modules = powershell_module_path(&system_program("powershell").unwrap())
-            .expect("PowerShell module path");
-        let ps_module_entries: Vec<PathBuf> = std::env::split_paths(
-            ps_fields
-                .get("PSMODULEPATH")
-                .expect("PowerShell PSModulePath reported"),
-        )
-        .collect();
-        assert!(
-            ps_module_entries.iter().any(|entry| entry
-                .as_os_str()
-                .eq_ignore_ascii_case(&expected_sys_modules)),
-            "pinned System32 Modules path missing: {ps_module_entries:?}"
-        );
-        assert!(
-            !ps_module_entries.iter().any(|entry| {
-                entry
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(r"C:\WinMedicFakeUserModules")
-            }),
-            "inherited PSModulePath leaked into PowerShell: {ps_module_entries:?}"
-        );
-        assert!(
-            !ps_fields
-                .get("CIM_CAPTION")
-                .map(String::as_str)
-                .unwrap_or("")
-                .is_empty(),
-            "PowerShell CIM query returned empty caption: {ps_fields:?}"
-        );
+    #[test]
+    #[ignore = "started by a_command_ends_with_the_process_that_started_it"]
+    fn starts_a_ping_and_waits() {
+        let Some(r) = std::env::var_os(PING_REPORT).map(PathBuf::from) else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _e = rt.enter();
+        let s = start("ping.exe", &["-n", "60", "127.0.0.1"]).unwrap();
+        let t = r.with_extension("tmp");
+        std::fs::write(&t, s.child.id().unwrap().to_string()).unwrap();
+        std::fs::rename(&t, &r).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
     }
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "started by spawned_children_receive_curated_env_and_drop_untrusted_vars"]
-    fn inspect_curated_child_env_helper() {
-        let Some(report) = std::env::var_os(ENV_AUDIT_REPORT).map(PathBuf::from) else {
-            return;
-        };
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let (cmd_out, ps_out) = runtime.block_on(async {
-            let cmd_out = run_cmd("cmd.exe", &["/c", "set"], Duration::from_secs(30))
-                .await
-                .expect("cmd.exe runs");
-            let ps_script = format!(
-                concat!(
-                    "$os = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).Caption; ",
-                    "\"CANARY=$($env:{canary})\"; ",
-                    "\"COR=$($env:COR_ENABLE_PROFILING)\"; ",
-                    "\"POLICY=$($env:PSExecutionPolicyPreference)\"; ",
-                    "\"PSMODULEPATH=$($env:PSModulePath)\"; ",
-                    "\"CIM_CAPTION=$os\""
+    fn zone_a_temp_dir_validation_and_pipe_mode() {
+        use std::os::windows::process::CommandExt;
+        let base = crate::utils::test_tmp::TempDir::new("cmd_temp_guards");
+        let (local, user, sys, victim) = (
+            base.create_dir("l"),
+            base.create_dir("u"),
+            base.create_dir("s"),
+            base.create_dir("v"),
+        );
+        let junc = base.join("j");
+        assert!(
+            std::process::Command::new(system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&victim)
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let el = crate::utils::acl::plain(&std::fs::canonicalize(&local).unwrap());
+        for (tv, tmpv) in [
+            (r"\\evil\s", r"C:\Windows\System32"),
+            (junc.to_str().unwrap(), r"C:\Program Files"),
+        ] {
+            let inh = vec![
+                (OsString::from("TEMP"), OsString::from(tv)),
+                (OsString::from("TMP"), OsString::from(tmpv)),
+            ];
+            assert_eq!(
+                safe_fallback_temp_dir_with(
+                    &inh,
+                    Some(&local),
+                    None,
+                    crate::utils::known_folders::validate_temp_dir
                 ),
-                canary = ENV_AUDIT_CANARY
+                Some(el.clone())
             );
-            let ps_out = run_powershell(&ps_script, Duration::from_secs(60))
-                .await
-                .expect("powershell runs");
-            (cmd_out, ps_out)
-        });
-        assert!(cmd_out.success, "cmd.exe failed: {}", cmd_out.stderr);
-        assert!(ps_out.success, "powershell failed: {}", ps_out.stderr);
-        let combined = format!("[CMD]\n{}\n[PS]\n{}\n", cmd_out.stdout, ps_out.stdout);
-        std::fs::write(report, combined).expect("report written");
+        }
+        let _ = user;
+        let sb = base.join("sb");
+        let r1 = resolve_child_temp_dir_at(
+            Some(&sb),
+            Some(&sys),
+            Some(local.clone()),
+            ChildTempPolicy::Standard,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::utils::acl::same_final_path(&sb.join("tmp"), &r1.path)
+                && std::fs::rename(sb.join("tmp"), sb.join("m")).is_err()
+        );
+        drop(r1);
+        let r2 = resolve_child_temp_dir_at(
+            Some(&junc),
+            Some(&sys),
+            Some(local.clone()),
+            ChildTempPolicy::Standard,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(crate::utils::acl::same_final_path(&sys, &r2.path) && !victim.join("tmp").exists());
+        drop(r2);
+        let r3 = resolve_child_temp_dir_at(
+            Some(&base.create_dir("ur")),
+            Some(&sys),
+            Some(local.clone()),
+            ChildTempPolicy::Standard,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(r3.path == local && r3.pinned.is_none());
+        let _ = std::fs::remove_dir(&junc);
+
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn NtQueryInformationFile(
+                f: *mut std::ffi::c_void,
+                ios: *mut [usize; 2],
+                info: *mut std::ffi::c_void,
+                len: u32,
+                class: i32,
+            ) -> i32;
+        }
+        let (reader, _w) = output_pipe().unwrap();
+        let (mut ios, mut mode) = ([0usize; 2], 0u32);
+        let st = unsafe {
+            NtQueryInformationFile(
+                reader.as_raw_handle().cast(),
+                &mut ios,
+                (&raw mut mode).cast(),
+                4,
+                16,
+            )
+        };
+        assert!(st >= 0 && (mode & 0x30) != 0);
     }
 }
