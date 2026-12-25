@@ -346,8 +346,8 @@ pub(crate) async fn fix(
 mod tests {
     use super::*;
     use crate::safety::reg_backup::RegBackupManager;
-    use crate::safety::reg_backup::test_support::{text_of, utf16};
-    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::safety::reg_backup::test_support::text_of;
+    use crate::utils::cmd::CmdOutput;
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
     use std::path::PathBuf;
@@ -356,9 +356,13 @@ mod tests {
     const REG_ENV_PATH_REAL: &[u8] =
         include_bytes!("../../../tests/fixtures/console/reg_query_env_path.bin");
 
-    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
-        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
-            .with_auto_backup(cfg.auto_backup_registry);
+    fn reg_for(
+        store: &crate::utils::registry::InMemoryRegistryStore,
+        cfg: &ModuleConfig,
+        dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg =
+            SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(cfg.auto_backup_registry);
         if let Some(d) = dir {
             reg = reg.with_backup_dir(d.to_path_buf());
         }
@@ -470,10 +474,14 @@ mod tests {
                 true,
             ),
         ] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("/v Path", out);
+            let store = crate::utils::registry::InMemoryRegistryStore::new();
+            if out.success {
+                store.load_reg_query(&out.stdout, RegView::Default);
+            } else {
+                store.fail_reads_matching("Environment", "ERROR: Access is denied.");
+            }
             let unchecked = Unchecked::default();
-            let issues = scan(&reg_for(&mock, &cfg, None), &cfg, &win, &unchecked).await;
+            let issues = scan(&reg_for(&store, &cfg, None), &cfg, &win, &unchecked).await;
             match expect_id {
                 Some(id) => {
                     assert_eq!(issues.len(), 1, "{case}");
@@ -504,35 +512,20 @@ mod tests {
         let win = PathBuf::from(r"C:\Windows");
         let after = r"C:\MyTools;%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem";
 
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "/v Path",
-            path_out("REG_SZ", r"C:\MyTools;%SystemRoot%\system32"),
-        );
-        mock.add_response_after("reg.exe add", "/v Path", path_out("REG_EXPAND_SZ", after));
-        mock.add_written_file(
-            "reg.exe export",
-            2,
-            utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment]\r\n\"Path\"=\"C:\\\\MyTools;%SystemRoot%\\\\system32\"\r\n\"OS\"=\"Windows_NT\"\r\n\r\n"),
-        );
-        mock.add_response("reg.exe export", CmdOutput::ok(""));
-        mock.add_response("reg.exe add", CmdOutput::ok(""));
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        store.insert_sz(ENV_KEY, "Path", r"C:\MyTools;%SystemRoot%\system32");
+        store.insert_sz(ENV_KEY, "OS", "Windows_NT");
 
         let cfg = ModuleConfig {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        fix(&reg_for(&mock, &cfg, Some(&backup_dir)), &cfg, &win)
+        fix(&reg_for(&store, &cfg, Some(&backup_dir)), &cfg, &win)
             .await
             .unwrap();
-        let add_cmd = mock
-            .executed()
-            .into_iter()
-            .find(|c| c.contains("reg.exe add"))
-            .unwrap();
-        assert!(
-            add_cmd.contains("/t REG_EXPAND_SZ") && add_cmd.contains(after),
-            "{add_cmd}"
+        assert_eq!(
+            store.get_value_sync(ENV_KEY, "Path", RegView::Default),
+            Some(RegData::ExpandSz(after.to_string()))
         );
 
         // Single-value backup keeps Path only, not sibling OS.
@@ -542,9 +535,9 @@ mod tests {
         assert!(text.contains("\"Path\"=") && !text.contains("\"OS\"="));
 
         // Stale REG_SZ read-back must fail honestly.
-        let stale = MockCommandRunner::new();
-        stale.add_response("/v Path", path_out("REG_SZ", r"%SystemRoot%\system32"));
-        stale.add_response("reg.exe add", CmdOutput::ok(""));
+        let stale = crate::utils::registry::InMemoryRegistryStore::new();
+        stale.insert_sz(ENV_KEY, "Path", r"%SystemRoot%\system32");
+        stale.make_write_sticky(ENV_KEY, Some("Path"), RegView::Default);
         let no_bak = ModuleConfig {
             auto_backup_registry: false,
             ..ModuleConfig::default()

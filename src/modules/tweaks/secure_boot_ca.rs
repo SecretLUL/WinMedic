@@ -620,8 +620,8 @@ mod tests {
     const REAL_TPM_WMI_1808: &[u8] =
         include_bytes!("../../../tests/fixtures/events/wevtutil_tpm_wmi_1808.bin");
 
-    fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
-        SafeRegistry::via_runner(Arc::new(mock.clone()))
+    fn reg_for(store: &crate::utils::registry::InMemoryRegistryStore) -> SafeRegistry {
+        SafeRegistry::new(Arc::new(store.clone()))
     }
 
     fn tpm_xml(id: u32, time: &str, data: &str) -> String {
@@ -661,37 +661,25 @@ mod tests {
         assert!(!evs.is_empty() && evs.iter().all(|e| e.event_id == 1808));
 
         let mock = MockCommandRunner::new();
-        mock.add_response(
-            format!("query {CONTROL_KEY} /v PEFirmwareType"),
-            CmdOutput::with_output(1, "", "FEHLER: Wert nicht gefunden"),
-        );
-        mock.add_response(
-            format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"),
-            CmdOutput::ok(state),
-        );
-        mock.add_response(
-            format!("query {SECURE_BOOT_SERVICING_KEY}"),
-            CmdOutput::ok(servicing),
-        );
         mock.add_response("wevtutil.exe", CmdOutput::ok(xml));
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        store.load_reg_query(&state, RegView::Default);
+        store.load_reg_query(&servicing, RegView::Default);
         let nc = Unchecked::default();
-        assert!(scan(&mock, &reg_for(&mock), &nc).await.is_empty());
+        assert!(scan(&mock, &reg_for(&store), &nc).await.is_empty());
         assert!(nc.notes().is_empty());
     }
 
     #[tokio::test]
     async fn scan_handles_legacy_bios_detection_failure_and_event_log_failure() {
-        let bios_reg = MockCommandRunner::new();
-        bios_reg.add_response(format!("query {CONTROL_KEY} /v PEFirmwareType"), CmdOutput::ok("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    PEFirmwareType    REG_DWORD    0x1\r\n"));
-        bios_reg.add_response(
-            format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"),
-            CmdOutput::with_output(1, "", "ERROR: not found"),
-        );
+        let bios_mock = MockCommandRunner::new();
+        let bios_store = crate::utils::registry::InMemoryRegistryStore::new();
+        bios_store.insert_dword(CONTROL_KEY, "PEFirmwareType", 1);
         let nc = Unchecked::default();
-        assert!(scan(&bios_reg, &reg_for(&bios_reg), &nc).await.is_empty());
+        assert!(scan(&bios_mock, &reg_for(&bios_store), &nc).await.is_empty());
         assert!(nc.notes().is_empty());
         assert!(
-            !bios_reg
+            !bios_mock
                 .executed()
                 .iter()
                 .any(|c| c.contains("wevtutil.exe"))
@@ -710,10 +698,10 @@ mod tests {
             ),
         ] {
             let m = MockCommandRunner::new();
-            m.add_response("reg.exe", CmdOutput::with_output(1, "", "ERROR: not found"));
             m.add_response("Confirm-SecureBootUEFI", CmdOutput::ok(ps_json));
+            let empty_store = crate::utils::registry::InMemoryRegistryStore::new();
             let nc = Unchecked::default();
-            assert!(scan(&m, &reg_for(&m), &nc).await.is_empty(), "{case}");
+            assert!(scan(&m, &reg_for(&empty_store), &nc).await.is_empty(), "{case}");
             assert_eq!(
                 nc.notes(),
                 expected_note.into_iter().collect::<Vec<_>>(),
@@ -725,25 +713,33 @@ mod tests {
             CmdOutput::with_output(1, "", "ERROR: not found"),
             CmdOutput::failed(5, "Access denied"),
         );
+        let uefi_store = crate::utils::registry::InMemoryRegistryStore::new();
+        uefi_store.insert_dword(CONTROL_KEY, "PEFirmwareType", 2);
+        uefi_store.insert_dword(SECURE_BOOT_STATE_KEY, "UEFISecureBootEnabled", 1);
         let nc = Unchecked::default();
-        assert!(scan(&ev_fail, &reg_for(&ev_fail), &nc).await.is_empty());
+        assert!(scan(&ev_fail, &reg_for(&uefi_store), &nc).await.is_empty());
         assert_eq!(nc.notes(), vec![SECURE_BOOT_EVENTS_NOT_CHECKED]);
     }
 
     #[tokio::test]
     async fn rollover_failure_and_verdict_superseding_rules() {
         let mock = uefi_mock(
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    InProgress\r\n    UEFICA2023Error    REG_DWORD    0x80070013\r\n    UEFICA2023Capable    REG_DWORD    0x0\r\n",
-            ),
+            CmdOutput::ok(""),
             CmdOutput::ok(tpm_xml(
                 1795,
                 "2026-05-14T10:15:00.000Z",
                 "<Data Name='Error'>0x80070013</Data>",
             )),
         );
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        store.insert_dword(CONTROL_KEY, "PEFirmwareType", 2);
+        store.insert_dword(SECURE_BOOT_STATE_KEY, "UEFISecureBootEnabled", 1);
+        store.load_reg_query(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    InProgress\r\n    UEFICA2023Error    REG_DWORD    0x80070013\r\n    UEFICA2023Capable    REG_DWORD    0x0\r\n",
+            RegView::Default,
+        );
         let nc = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock), &nc).await;
+        let issues = scan(&mock, &reg_for(&store), &nc).await;
         assert!(nc.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
