@@ -1,6 +1,7 @@
 use crate::utils::decode::{CodePage, LineDecoder, decode_output_in};
 use crate::utils::job::Job;
 use crate::utils::pnp::PnpDevice;
+use serde::de::DeserializeOwned;
 use std::ffi::OsString;
 use std::io::{PipeReader, Read};
 use std::path::{Path, PathBuf};
@@ -125,6 +126,17 @@ pub trait CommandRunner: Send + Sync {
     }
 }
 
+impl dyn CommandRunner + '_ {
+    /// Execute a PowerShell script with UTF-8 + `ConvertTo-Json -Compress` and deserialize JSON.
+    pub async fn ps_json<T: DeserializeOwned>(
+        &self,
+        script: &str,
+        timeout_duration: Duration,
+    ) -> Result<T, String> {
+        ps_json_via(self, script, timeout_duration).await
+    }
+}
+
 /// The error [`run_cmd`] and [`run_cmd_streaming`] return when a command did
 /// not finish in time.
 pub(crate) fn timed_out(program: &str, timeout_duration: Duration) -> String {
@@ -168,6 +180,64 @@ pub fn powershell_script(command_str: &str) -> String {
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
         command_str
     )
+}
+
+/// Wrap a PowerShell script to emit compact JSON (depth 4).
+pub fn ps_json_script(script: &str) -> String {
+    format!("& {{ {script} }} | ConvertTo-Json -Compress -Depth 4")
+}
+
+/// Parse PowerShell JSON output, handling single-object vs array quirks and empty/null output.
+pub fn parse_ps_json<T: DeserializeOwned>(stdout: &str) -> Result<T, String> {
+    let trimmed = stdout.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return serde_json::from_str("null")
+            .or_else(|_| serde_json::from_str("[]"))
+            .map_err(|_| "PowerShell JSON query returned empty output".to_string());
+    }
+    let primary_err = match serde_json::from_str::<T>(trimmed) {
+        Ok(val) => return Ok(val),
+        Err(err) => err,
+    };
+    // PowerShell 5.1 emits a bare object instead of a 1-element array.
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<T>(&format!("[{trimmed}]"))
+    {
+        return Ok(val);
+    }
+    if trimmed.starts_with('[')
+        && let Ok(serde_json::Value::Array(mut items)) = serde_json::from_str(trimmed)
+    {
+        if items.len() == 1
+            && let Ok(val) = serde_json::from_value::<T>(items.remove(0))
+        {
+            return Ok(val);
+        }
+        if items.is_empty()
+            && let Ok(val) = serde_json::from_str::<T>("null")
+        {
+            return Ok(val);
+        }
+    }
+    Err(format!("Failed to parse PowerShell JSON: {primary_err}"))
+}
+
+async fn ps_json_via<T: DeserializeOwned>(
+    runner: &dyn CommandRunner,
+    script: &str,
+    timeout_duration: Duration,
+) -> Result<T, String> {
+    let out = runner
+        .query_powershell(&ps_json_script(script), timeout_duration)
+        .await?;
+    if !out.success {
+        return Err(format!(
+            "PowerShell query failed (exit code {:?}): {}",
+            out.exit_code,
+            out.stderr.lines().next().unwrap_or("").trim()
+        ));
+    }
+    parse_ps_json(&out.stdout)
 }
 
 /// Production runner executing actual OS processes via tokio::process::Command.
@@ -1716,6 +1786,75 @@ mod tests {
         ] {
             assert_eq!(is_scrubbed_env_var(name), scrubbed, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn ps_json_handles_single_object_array_empty_and_errors() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct Item {
+            name: String,
+        }
+
+        let t = Duration::from_secs(1);
+        for (case, stdout, want_vec, want_one) in [
+            (
+                "single_obj",
+                r#"{"name":"a"}"#,
+                Some(vec![Item { name: "a".into() }]),
+                Some(Item { name: "a".into() }),
+            ),
+            (
+                "array_one",
+                r#"[{"name":"a"}]"#,
+                Some(vec![Item { name: "a".into() }]),
+                Some(Item { name: "a".into() }),
+            ),
+            (
+                "array_two",
+                r#"[{"name":"a"},{"name":"b"}]"#,
+                Some(vec![Item { name: "a".into() }, Item { name: "b".into() }]),
+                None,
+            ),
+            ("empty", "  ", Some(vec![]), None),
+            ("null", "\u{feff}null\r\n", Some(vec![]), None),
+            (
+                "bom_obj",
+                "\u{feff}{\"name\":\"x\"}",
+                Some(vec![Item { name: "x".into() }]),
+                Some(Item { name: "x".into() }),
+            ),
+            ("invalid", "not json", None, None),
+        ] {
+            let m = MockCommandRunner::new();
+            m.add_response("Get-Item", CmdOutput::ok(stdout));
+            let dyn_r: Arc<dyn CommandRunner> = Arc::new(m.clone());
+            assert_eq!(
+                dyn_r.ps_json::<Vec<Item>>("Get-Item", t).await.ok(),
+                want_vec,
+                "vec {case}"
+            );
+            assert_eq!(
+                dyn_r.ps_json::<Item>("Get-Item", t).await.ok(),
+                want_one,
+                "one {case}"
+            );
+        }
+
+        let m_empty = MockCommandRunner::new();
+        m_empty.add_response("Get-Item", CmdOutput::ok(""));
+        let r_empty: Arc<dyn CommandRunner> = Arc::new(m_empty);
+        assert_eq!(
+            r_empty.ps_json::<Option<Item>>("Get-Item", t).await,
+            Ok(None)
+        );
+        let m_fail = MockCommandRunner::new();
+        m_fail.add_response("Get-Item", CmdOutput::failed(1, "boom\nline2"));
+        let r_fail: Arc<dyn CommandRunner> = Arc::new(m_fail);
+        assert!(r_fail.ps_json::<Vec<Item>>("Get-Item", t).await.is_err());
+        assert_eq!(
+            powershell_parse_errors(&ps_json_script("Get-Date")).await,
+            0
+        );
     }
 
     #[tokio::test]

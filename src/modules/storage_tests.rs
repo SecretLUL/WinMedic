@@ -74,12 +74,11 @@ fn healthy_storage() -> MockCommandRunner {
         ("DirtyBitSet", "False\r\n"),
         ("Get-PhysicalDisk", PHYSICAL_DISKS),
         ("wevtutil.exe", ""),
-        ("Win32_LogicalDisk", "C:|245482201088|1799247360000\r\n"),
         (
-            "MSFT_Partition",
-            "0|1|{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|104857600|64254976|100663296\r\n\
-             0|4|{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|1048576000|419430400|1048571904\r\n",
+            "Win32_LogicalDisk",
+            r#"{"drive":"C:","free_bytes":245482201088,"total_bytes":1799247360000}"#,
         ),
+        ("MSFT_Partition", SPECIAL_PARTITIONS_FIXTURE),
         (
             "MSFT_PhysicalDiskToStorageReliabilityCounter",
             r#"{"ok":true,"error_code":"","hresult":"","error":"","disks":[]}"#,
@@ -88,7 +87,10 @@ fn healthy_storage() -> MockCommandRunner {
             "Win32_EncryptableVolume",
             r#"{"ok":true,"supported":false,"error_code":"InvalidNamespace","hresult":"0x8004100e","error":"","volumes":[]}"#,
         ),
-        ("MSFT_PhysicalDisk", "4|17|Samsung SSD 980 PRO 2TB\r\n"),
+        (
+            "MSFT_PhysicalDisk",
+            r#"{"media_type":"4","bus_type":"17","name":"Samsung SSD 980 PRO 2TB"}"#,
+        ),
         (
             "behavior query DisableDeleteNotify",
             "NTFS DisableDeleteNotify = 0\r\nReFS DisableDeleteNotify = 0\r\n",
@@ -124,7 +126,7 @@ fn mklink_junction(link: &Path, target: &Path) {
 
 #[tokio::test]
 async fn smart_disks_and_probe_failures() {
-    let disks = parse_physical_disks(PHYSICAL_DISKS);
+    let disks: Vec<PhysicalDisk> = parse_ps_json(PHYSICAL_DISKS).unwrap();
     assert_eq!(disks.len(), 1);
     assert!(!disks[0].degraded());
     assert_eq!(
@@ -140,9 +142,10 @@ async fn smart_disks_and_probe_failures() {
     );
 
     // Multi-disk degraded findings including `|` in disk name.
-    let multi = PHYSICAL_DISKS.replace("|Healthy|", "|Warning|")
-        + "WD-WX12A34B5C6D|5000C500A1B2C3D4|Unhealthy|Predictive Failure|WDC WD20EZRZ\r\n"
-        + "||Warning|OK|Generic | USB Disk\r\n";
+    let multi = format!(
+        "[{}, {{\"serial\":\"WD-WX12A34B5C6D\",\"unique_id\":\"5000C500A1B2C3D4\",\"health\":\"Unhealthy\",\"status\":\"Predictive Failure\",\"name\":\"WDC WD20EZRZ\"}}, {{\"serial\":\"\",\"unique_id\":\"\",\"health\":\"Warning\",\"status\":\"OK\",\"name\":\"Generic | USB Disk\"}}]",
+        PHYSICAL_DISKS.trim().replace("\"Healthy\"", "\"Warning\"")
+    );
     let mock = healthy_storage().with_override("Get-PhysicalDisk", CmdOutput::ok(multi));
     let issues = isolated(&mock).scan(None).await.unwrap();
     let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
@@ -544,33 +547,46 @@ async fn temp_folders_and_icon_cache_safety() {
 #[tokio::test]
 async fn drive_space_special_partitions_winre_and_trim_contracts() {
     const GB: u64 = 1024 * 1024 * 1024;
-    assert_eq!(parse_system_drive_space("C:|1024|0"), None);
-    assert_eq!(
-        parse_system_drive_space("D:|1024|2048").unwrap().free_bytes,
-        1024
-    );
-
     for (drive, pat, out, sev, unchecked) in [
         (
             "C:",
             "Win32_LogicalDisk",
-            CmdOutput::ok(format!("C:|{}|{}\r\n", 10 * GB, 500 * GB)),
+            CmdOutput::ok(format!(
+                r#"{{"drive":"C:","free_bytes":{},"total_bytes":{}}}"#,
+                10 * GB,
+                500 * GB
+            )),
             None,
             false,
         ),
         (
             "C:",
             "Win32_LogicalDisk",
-            CmdOutput::ok(format!("C:|{}|{}\r\n", 6 * GB, 500 * GB)),
+            CmdOutput::ok(format!(
+                r#"{{"drive":"C:","free_bytes":{},"total_bytes":{}}}"#,
+                6 * GB,
+                500 * GB
+            )),
             Some(Severity::Warning),
             false,
         ),
         (
             "D:",
             "DeviceID='D:'",
-            CmdOutput::ok(format!("D:|{}|{}\r\n", 2 * GB, 250 * GB)),
+            CmdOutput::ok(format!(
+                r#"{{"drive":"D:","free_bytes":{},"total_bytes":{}}}"#,
+                2 * GB,
+                250 * GB
+            )),
             Some(Severity::Critical),
             false,
+        ),
+        (
+            "C:",
+            "Win32_LogicalDisk",
+            CmdOutput::ok(r#"{"drive":"C:","free_bytes":1024,"total_bytes":0}"#),
+            None,
+            true,
         ),
         (
             "C:",
@@ -600,8 +616,8 @@ async fn drive_space_special_partitions_winre_and_trim_contracts() {
         }
     }
 
-    // Special partitions fixture & legacy parser.
-    let layout = parse_partition_layout(SPECIAL_PARTITIONS_FIXTURE);
+    // Special partitions fixture & WinRE shrink guidance.
+    let layout = parse_partition_layout(SPECIAL_PARTITIONS_FIXTURE).unwrap();
     assert_eq!(
         (
             layout.disks.len(),
@@ -612,19 +628,17 @@ async fn drive_space_special_partitions_winre_and_trim_contracts() {
     );
     assert!(special_partition_findings_with_layout("storage", &layout, "C:").is_empty());
 
-    let standard = "\
-        DISK|0|2|512110190592\r\n\
-        PART|0|1|1048576|104857600||{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|64241664|100663296|\r\n\
-        PART|0|2|105906176|16777216||{e3c9e316-0b5c-4db8-817d-f92df00215ae}|||\r\n\
-        PART|0|3|122683392|510998691840|C|{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}|214748364800|510998687744|200000000000\r\n\
-        PART|0|4|511121375232|987758592||{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|60461056|987754496|\r\n";
-    let winre_issues =
-        special_partition_findings_with_layout("storage", &parse_partition_layout(standard), "C:");
+    let standard = r#"{"disks":[{"disk_number":0,"partition_style":2,"size_bytes":512110190592}],"partitions":[{"disk_number":0,"partition_number":1,"offset_bytes":1048576,"size_bytes":104857600,"drive_letter":null,"gpt_type":"{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}","free_bytes":64241664,"volume_bytes":100663296,"max_shrink_bytes":null},{"disk_number":0,"partition_number":2,"offset_bytes":105906176,"size_bytes":16777216,"drive_letter":null,"gpt_type":"{e3c9e316-0b5c-4db8-817d-f92df00215ae}","free_bytes":null,"volume_bytes":null,"max_shrink_bytes":null},{"disk_number":0,"partition_number":3,"offset_bytes":122683392,"size_bytes":510998691840,"drive_letter":"C","gpt_type":"{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}","free_bytes":214748364800,"volume_bytes":510998687744,"max_shrink_bytes":200000000000},{"disk_number":0,"partition_number":4,"offset_bytes":511121375232,"size_bytes":987758592,"drive_letter":null,"gpt_type":"{de94bba4-06d1-4d40-a16a-bfd50179d6ac}","free_bytes":60461056,"volume_bytes":987754496,"max_shrink_bytes":null}]}"#;
+    let winre_issues = special_partition_findings_with_layout(
+        "storage",
+        &parse_partition_layout(standard).unwrap(),
+        "C:",
+    );
     assert_eq!(winre_issues.len(), 1);
     assert!(has_step(&winre_issues[0], "shrink desired=594 minimum=594"));
     let blocked = special_partition_findings_with_layout(
         "storage",
-        &parse_partition_layout(&standard.replace("|200000000000\r\n", "|125829120\r\n")),
+        &parse_partition_layout(&standard.replace("200000000000", "125829120")).unwrap(),
         "C:",
     );
     assert!(has_step(&blocked[0], "powercfg /h off"));
@@ -648,10 +662,10 @@ async fn drive_space_special_partitions_winre_and_trim_contracts() {
     );
     assert_eq!(parse_registry_trim_disabled("1\r\n"), Some(true));
 
-    const SSD: &str = "4|17|Samsung SSD 980 PRO 2TB\r\n";
+    const SSD: &str = r#"{"media_type":"4","bus_type":"17","name":"Samsung SSD 980 PRO 2TB"}"#;
     for (media, fsutil, reg, want_find, want_unchecked) in [
         (
-            "3|11|WDC WD20EZRZ\r\n",
+            r#"{"media_type":"3","bus_type":"11","name":"WDC WD20EZRZ"}"#,
             CmdOutput::ok("NTFS DisableDeleteNotify = 1\r\n"),
             None,
             false,
@@ -740,9 +754,10 @@ async fn drive_space_special_partitions_winre_and_trim_contracts() {
         assert!(empty.fix(id, None).await.is_err(), "{id}");
     }
     for script in [
-        system_drive_space_script("C:"),
-        SPECIAL_PARTITIONS_SCRIPT.into(),
-        DISK_MEDIA_SCRIPT.into(),
+        crate::utils::cmd::ps_json_script(&system_drive_space_script("C:")),
+        crate::utils::cmd::ps_json_script(PHYSICAL_DISKS_SCRIPT),
+        crate::utils::cmd::ps_json_script(SPECIAL_PARTITIONS_SCRIPT),
+        crate::utils::cmd::ps_json_script(DISK_MEDIA_SCRIPT),
         TRIM_REGISTRY_SCRIPT.into(),
     ] {
         assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
@@ -767,7 +782,9 @@ async fn vss_resize_uses_volume_size_and_never_shrinks() {
         let m = MockCommandRunner::new();
         m.add_response(
             "Win32_LogicalDisk",
-            CmdOutput::ok(format!("C:|200000000000|{FIVE_HUNDRED_GIB}")),
+            CmdOutput::ok(format!(
+                r#"{{"drive":"C:","free_bytes":200000000000,"total_bytes":{FIVE_HUNDRED_GIB}}}"#
+            )),
         );
         m.add_response("list shadowstorage", CmdOutput::ok(before));
         m.add_response("resize shadowstorage", CmdOutput::ok("ok"));
