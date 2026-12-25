@@ -14,7 +14,28 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
-/// Parsed WHEA hardware event record.
+const WHEA_PROVIDER: &str = "Microsoft-Windows-WHEA-Logger";
+const WHEA_EVENT_LIMIT: usize = 50;
+const SEVERE_IDS: &str = "EventID=1 or EventID=16 or EventID=18 or EventID=19 or EventID=20 or EventID=40 or EventID=46 or EventID=47 or Level=1 or Level=2";
+const MIN_WINDOW_HOURS: u32 = 7 * 24;
+const OLDER_EVENTS_NOT_CHECKED: &str = "Older hardware errors were not checked: Windows logged more than this check reads at once, and the rest could not be read.";
+const ASPM_OFF_AC: [&str; 5] = [
+    "/setacvalueindex",
+    "SCHEME_CURRENT",
+    "SUB_PCIEXPRESS",
+    "ASPM",
+    "0",
+];
+const ASPM_OFF_DC: [&str; 5] = [
+    "/setdcvalueindex",
+    "SCHEME_CURRENT",
+    "SUB_PCIEXPRESS",
+    "ASPM",
+    "0",
+];
+const ASPM_QUERY: [&str; 4] = ["/query", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"];
+const CAT: &str = "Hardware & Stability";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WheaEventRecord {
     pub event_id: u32,
@@ -38,13 +59,10 @@ pub struct WheaLoggerModule {
     not_checked: crate::modules::Unchecked,
 }
 
-const OLDER_EVENTS_NOT_CHECKED: &str = "Older hardware errors were not checked: Windows logged more than this check reads at once, and the rest could not be read.";
-
 impl WheaLoggerModule {
     pub fn new(config: ModuleConfig) -> Self {
         Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
     }
-
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             config,
@@ -52,48 +70,38 @@ impl WheaLoggerModule {
             not_checked: Default::default(),
         }
     }
-
-    /// How many hours back the `wevtutil` query looks: the event log
-    /// setting, but at least a week. WHEA faults are rare, and this is the
-    /// only check that reads them.
     fn window_hours(&self) -> u32 {
         self.config.max_event_log_hours.max(MIN_WINDOW_HOURS)
     }
 
-    fn lookback_ms(&self) -> u64 {
-        u64::from(self.window_hours()) * 3_600_000
+    async fn query_events(
+        &self,
+        dbg: &DebugTrace,
+        extra: &str,
+    ) -> Result<Vec<EventRecord>, String> {
+        let q = system_log_query(
+            &format!("Provider[@Name='{WHEA_PROVIDER}']{extra}"),
+            u64::from(self.window_hours()) * 3_600_000,
+            WHEA_EVENT_LIMIT,
+        );
+        let args: Vec<&str> = q.iter().map(String::as_str).collect();
+        read_events(
+            dbg.run(&self.runner, "wevtutil.exe", &args, Duration::from_secs(15))
+                .await,
+        )
     }
 
-    /// The fatal, processor, and memory events (1, 16, 18, 19, 20, 40, 46, 47,
-    /// or any Level 1/2 event) of the window that are not among `events`, for
-    /// when the first query came back full.
-    ///
-    /// A PC with a link power management problem logs event 17 many times a
-    /// minute. The newest [`WHEA_EVENT_LIMIT`] events are then all 17, and a
-    /// machine check from yesterday was never returned: only the PCIe
-    /// finding appeared (#265). Storage asks twice for the same reason. A
-    /// second query that fails leaves the first one's events standing.
+    /// Re-query fatal/CPU/memory events when high-frequency Event 17 fills the first page.
     async fn older_severe_events(
         &self,
         dbg: &DebugTrace,
         events: &[EventRecord],
     ) -> Vec<EventRecord> {
-        let query = system_log_query(
-            &format!("Provider[@Name='{WHEA_PROVIDER}'] and ({SEVERE_EVENT_IDS})"),
-            self.lookback_ms(),
-            WHEA_EVENT_LIMIT,
-        );
-        let query: Vec<&str> = query.iter().map(String::as_str).collect();
-        let out = dbg
-            .run(
-                &self.runner,
-                "wevtutil.exe",
-                &query,
-                Duration::from_secs(15),
-            )
-            .await;
-        match read_events(out) {
-            Ok(severe) => severe.into_iter().filter(|e| !events.contains(e)).collect(),
+        match self
+            .query_events(dbg, &format!(" and ({SEVERE_IDS})"))
+            .await
+        {
+            Ok(s) => s.into_iter().filter(|e| !events.contains(e)).collect(),
             Err(err) => {
                 self.not_checked.push(OLDER_EVENTS_NOT_CHECKED);
                 dbg.warn(format!(
@@ -111,19 +119,15 @@ impl DiagnosticModule for WheaLoggerModule {
     fn id(&self) -> &'static str {
         "whea_logger"
     }
-
     fn name(&self) -> &'static str {
         "WHEA Hardware Error Logger"
     }
-
     fn description(&self) -> &'static str {
         "Monitors Windows Hardware Error Architecture (WHEA) events: CPU cache hierarchy, PCIe root ports, APIC IDs, and memory bus errors"
     }
-
     fn icon(&self) -> &'static str {
         "[WHEA]"
     }
-
     fn not_checked(&self) -> Vec<String> {
         self.not_checked.notes()
     }
@@ -132,96 +136,61 @@ impl DiagnosticModule for WheaLoggerModule {
         &self,
         progress_tx: Option<Sender<ModuleProgress>>,
     ) -> Result<Vec<Issue>, String> {
-        let mut issues = Vec::new();
         self.not_checked.clear();
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
-
-        let window_hours = self.window_hours();
-        send_progress(
-            &progress_tx,
-            self.id(),
+        let prog = async |pct, msg: &str, d: Option<&str>| {
+            send_progress(&progress_tx, self.id(), pct, msg, d).await
+        };
+        let hrs = self.window_hours();
+        prog(
             15,
-            &format!(
-                "Scanning WHEA hardware errors over the last {}h...",
-                window_hours
-            ),
+            &format!("Scanning WHEA hardware errors over the last {hrs}h..."),
             Some("Querying Microsoft-Windows-WHEA-Logger via wevtutil..."),
         )
         .await;
-
-        let query = system_log_query(
-            &format!("Provider[@Name='{WHEA_PROVIDER}']"),
-            self.lookback_ms(),
-            WHEA_EVENT_LIMIT,
-        );
-        let query: Vec<&str> = query.iter().map(String::as_str).collect();
-
         dbg.section("WHEA-Logger Query").await;
         dbg.kv("provider", WHEA_PROVIDER).await;
-        dbg.kv("lookback_hours", window_hours.to_string()).await;
-
-        let whea_out = dbg
-            .run(
-                &self.runner,
-                "wevtutil.exe",
-                &query,
-                Duration::from_secs(15),
-            )
-            .await;
-
-        send_progress(
-            &progress_tx,
-            self.id(),
+        dbg.kv("lookback_hours", hrs.to_string()).await;
+        let out = self.query_events(&dbg, "").await;
+        prog(
             50,
             "Analysing WHEA events & hardware fault localization...",
             Some("Parsing APIC-IDs, MCA Banks, and PCIe Root Port addresses..."),
         )
         .await;
-
-        // A refused query is not a clean bill of health (see `read_events`).
-        let (parsed_events, capped) = match read_events(whea_out) {
-            Ok(mut events) => {
-                let capped = events.len() >= WHEA_EVENT_LIMIT;
-                if capped {
-                    let older = self.older_severe_events(&dbg, &events).await;
-                    events.extend(older);
+        let (parsed, capped) = match out {
+            Ok(mut ev) => {
+                let c = ev.len() >= WHEA_EVENT_LIMIT;
+                if c {
+                    let o = self.older_severe_events(&dbg, &ev).await;
+                    ev.extend(o);
                 }
-                (whea_records(events), capped)
+                (whea_records(ev), c)
             }
             Err(err) => {
-                dbg.warn(format!("Failed to query WHEA event logs: {}", err))
+                dbg.warn(format!("Failed to query WHEA event logs: {err}"))
                     .await;
                 return Err(err);
             }
         };
-        dbg.kv("total_whea_events", parsed_events.len().to_string())
-            .await;
-
-        if parsed_events.is_empty() {
-            send_progress(
-                &progress_tx,
-                self.id(),
+        dbg.kv("total_whea_events", parsed.len().to_string()).await;
+        if parsed.is_empty() {
+            prog(
                 90,
                 "WHEA hardware telemetry healthy",
                 Some("No WHEA CPU, memory, or PCIe bus errors recorded."),
             )
             .await;
-            send_progress(&progress_tx, self.id(), 100, "WHEA analysis complete", None).await;
-            return Ok(issues);
+            prog(100, "WHEA analysis complete", None).await;
+            return Ok(Vec::new());
         }
-
-        send_progress(
-            &progress_tx,
-            self.id(),
+        prog(
             80,
             "Classifying CPU, PCIe and memory faults...",
             Some("Triangulating core, bank and bus mappings..."),
         )
         .await;
-
-        // A passed memory test answers the findings that offer one; it is
-        // read only when there is such a finding.
-        let memory_test = if parsed_events
+        let mt = if parsed
             .iter()
             .any(|e| matches!(e.event_id, 18 | 19 | 20 | 46 | 47))
         {
@@ -229,32 +198,12 @@ impl DiagnosticModule for WheaLoggerModule {
         } else {
             None
         };
-
-        if let Some(issue) = self.build_cpu_cache_issue(&parsed_events, window_hours, memory_test) {
-            issues.push(issue);
-        }
-        if let Some(issue) = self
-            .build_pcie_bus_issue(&dbg, &parsed_events, capped)
-            .await
-        {
-            issues.push(issue);
-        }
-        if let Some(issue) = self.build_memory_issue(&parsed_events, memory_test) {
-            issues.push(issue);
-        }
-        if let Some(issue) = self.build_fatal_hardware_issue(&parsed_events) {
-            issues.push(issue);
-        }
-
-        send_progress(
-            &progress_tx,
-            self.id(),
-            100,
-            "WHEA hardware diagnosis complete",
-            None,
-        )
-        .await;
-
+        let mut issues = Vec::new();
+        issues.extend(self.build_cpu_cache_issue(&parsed, hrs, mt));
+        issues.extend(self.build_pcie_bus_issue(&dbg, &parsed, capped).await);
+        issues.extend(self.build_memory_issue(&parsed, mt));
+        issues.extend(self.build_fatal_hardware_issue(&parsed));
+        prog(100, "WHEA hardware diagnosis complete", None).await;
         Ok(issues)
     }
 
@@ -265,13 +214,12 @@ impl DiagnosticModule for WheaLoggerModule {
     ) -> Result<String, String> {
         match issue_id {
             "whea_pcie_bus_error" => {
-                if let Some(ref tx) = progress_tx {
+                if let Some(tx) = progress_tx {
                     let _ = tx
                         .send(FixProgress {
-                            issue_id: issue_id.to_string(),
+                            issue_id: issue_id.into(),
                             step_description:
-                                "Switching PCIe Link State Power Management (ASPM) off..."
-                                    .to_string(),
+                                "Switching PCIe Link State Power Management (ASPM) off...".into(),
                             is_success: true,
                             error: None,
                             console_line: Some(format!("powercfg {}", ASPM_OFF_AC.join(" "))),
@@ -283,73 +231,86 @@ impl DiagnosticModule for WheaLoggerModule {
             "whea_cpu_cache_error" | "whea_memory_error" => {
                 schedule_memory_test(&*self.runner).await
             }
-            // The fatal-error finding is advice: a repair run never asks.
-            _ => Err(format!("Unknown WHEA issue id: {}", issue_id)),
+            _ => Err(format!("Unknown WHEA issue id: {issue_id}")),
         }
     }
 }
 
-/// `powercfg` arguments that switch PCIe ASPM off on mains and on battery.
-/// `ASPM` is the setting's alias; without it powercfg has three arguments
-/// instead of four and exits with "Invalid parameters".
-const ASPM_OFF_AC: [&str; 5] = [
-    "/setacvalueindex",
-    "SCHEME_CURRENT",
-    "SUB_PCIEXPRESS",
-    "ASPM",
-    "0",
-];
-const ASPM_OFF_DC: [&str; 5] = [
-    "/setdcvalueindex",
-    "SCHEME_CURRENT",
-    "SUB_PCIEXPRESS",
-    "ASPM",
-    "0",
-];
-const ASPM_QUERY: [&str; 4] = ["/query", "SCHEME_CURRENT", "SUB_PCIEXPRESS", "ASPM"];
-
-/// The AC and DC index `powercfg /query` prints for one setting.
-///
-/// The labels are translated ("Index der aktuellen Wechselstromeinstellung");
-/// the two indices are the only `0x` numbers of an option setting, AC first.
+/// Extract the AC and DC hex indices from `powercfg /query` (language-neutral).
 pub fn powercfg_indices(output: &str) -> Option<(u32, u32)> {
-    let values: Vec<u32> = output
+    let v: Vec<u32> = output
         .lines()
-        .filter_map(|line| {
-            let hex = line.trim().rsplit(' ').next()?.strip_prefix("0x")?;
-            u32::from_str_radix(hex, 16).ok()
+        .filter_map(|l| {
+            u32::from_str_radix(l.trim().rsplit(' ').next()?.strip_prefix("0x")?, 16).ok()
         })
         .collect();
-    match values[..] {
+    match v[..] {
         [.., ac, dc] => Some((ac, dc)),
         _ => None,
     }
 }
 
-fn sample_snippets(events: &[&WheaEventRecord]) -> String {
-    events
-        .iter()
+fn whea_issue(
+    id: &str,
+    mod_id: &str,
+    title: String,
+    sev: Severity,
+    risk: RiskScore,
+    desc: impl Into<String>,
+    details: String,
+    rec: &str,
+    steps: &[&str],
+) -> Issue {
+    Issue::new(
+        id,
+        mod_id,
+        title,
+        CAT,
+        sev,
+        risk,
+        desc,
+        details,
+        rec,
+        steps.iter().map(|s| (*s).to_string()).collect(),
+    )
+}
+fn snippets(ev: &[&WheaEventRecord]) -> String {
+    ev.iter()
         .take(2)
         .map(|e| e.raw_snippet.as_str())
         .collect::<Vec<_>>()
         .join("\n---\n")
 }
-
-fn downgrade_pcie_issue_to_advice(
-    mut issue: Issue,
-    description: String,
-    details_prefix: Option<&str>,
-) -> Issue {
-    issue.description = description;
-    if let Some(prefix) = details_prefix {
-        issue.technical_details = format!("{prefix}\n{}", issue.technical_details);
+fn join_set(s: BTreeSet<String>, take: usize, sep: &str, fb: &str) -> String {
+    if s.is_empty() {
+        fb.into()
+    } else {
+        s.into_iter().take(take).collect::<Vec<_>>().join(sep)
+    }
+}
+fn bdfs_and_devs(ev: &[&WheaEventRecord]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut b, mut d) = (BTreeSet::new(), BTreeSet::new());
+    for e in ev {
+        if let Some(x) = &e.bus_dev_func {
+            b.insert(x.clone());
+        }
+        if let Some(x) = &e.primary_device_name {
+            d.insert(x.clone());
+        }
+    }
+    (b, d)
+}
+fn to_advice(mut issue: Issue, desc: String, prefix: Option<&str>) -> Issue {
+    issue.description = desc;
+    if let Some(p) = prefix {
+        issue.technical_details = format!("{p}\n{}", issue.technical_details);
     }
     issue.recommended_fix =
-        "Check the device's seating and riser cable, and update its firmware".to_string();
+        "Check the device's seating and riser cable, and update its firmware".into();
     issue.fix_steps.remove(0);
-    for step in &mut issue.fix_steps {
-        if let Some(rest) = step.strip_prefix(BY_HAND) {
-            *step = rest.to_string();
+    for s in &mut issue.fix_steps {
+        if let Some(r) = s.strip_prefix(BY_HAND) {
+            *s = r.into();
         }
     }
     issue.pace = None;
@@ -357,150 +318,107 @@ fn downgrade_pcie_issue_to_advice(
 }
 
 impl WheaLoggerModule {
-    /// CPU / Cache Hierarchy / MCA Errors (Events 18, 19 & 20).
     fn build_cpu_cache_issue(
         &self,
-        parsed_events: &[WheaEventRecord],
-        window_hours: u32,
-        memory_test: Option<DateTime<Utc>>,
+        parsed: &[WheaEventRecord],
+        hrs: u32,
+        mt: Option<DateTime<Utc>>,
     ) -> Option<Issue> {
-        let cpu_events: Vec<&WheaEventRecord> = parsed_events
+        let cpu: Vec<&WheaEventRecord> = parsed
             .iter()
             .filter(|e| matches!(e.event_id, 18..=20))
             .collect();
-        if cpu_events.is_empty() {
+        if cpu.is_empty() {
             return None;
         }
-
-        let has_fatal = cpu_events.iter().any(|e| matches!(e.event_id, 18 | 20));
-        let count = cpu_events.len();
-
-        let mut apic_ids = BTreeMap::new();
-        let mut mca_banks = BTreeSet::new();
-        let mut fault_addrs = BTreeSet::new();
-        let mut mci_stats = BTreeSet::new();
-
-        for e in &cpu_events {
-            if let Some(apic) = e.apic_id {
-                *apic_ids.entry(apic).or_insert(0usize) += 1;
+        let (fatal, count) = (cpu.iter().any(|e| matches!(e.event_id, 18 | 20)), cpu.len());
+        let (mut apic, mut banks, mut addrs, mut stats) = (
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        for e in &cpu {
+            if let Some(a) = e.apic_id {
+                *apic.entry(a).or_insert(0usize) += 1;
             }
-            if let Some(bank) = e.mca_bank {
-                mca_banks.insert(bank);
+            if let Some(b) = e.mca_bank {
+                banks.insert(format!("MCABank {b}"));
             }
-            if let Some(ref addr) = e.mci_addr
-                && addr != "0x0"
-                && addr != "0"
+            if let Some(a) = &e.mci_addr
+                && a != "0x0"
+                && a != "0"
             {
-                fault_addrs.insert(addr.clone());
+                addrs.insert(a.clone());
             }
-            if let Some(ref stat) = e.mci_stat {
-                mci_stats.insert(stat.clone());
+            if let Some(s) = &e.mci_stat {
+                stats.insert(s.clone());
             }
         }
-
-        let apic_summary = if !apic_ids.is_empty() {
-            apic_ids
-                .iter()
-                .map(|(apic, cnt)| {
-                    let core_est = apic / 2;
-                    format!("APIC ID {} (Core ~#{}, {} events)", apic, core_est, cnt)
-                })
+        let apic_str = if apic.is_empty() {
+            "Unknown Core".into()
+        } else {
+            apic.iter()
+                .map(|(a, c)| format!("APIC ID {a} (Core ~#{}, {c} events)", a / 2))
                 .collect::<Vec<_>>()
                 .join(", ")
-        } else {
-            "Unknown Core".to_string()
         };
-
-        let banks_summary = if !mca_banks.is_empty() {
-            mca_banks
-                .into_iter()
-                .map(|b| format!("MCABank {}", b))
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            "N/A".to_string()
-        };
-
-        let addrs_summary = if !fault_addrs.is_empty() {
-            format!(
-                "Fault Addresses: {}",
-                fault_addrs
-                    .into_iter()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            String::new()
-        };
-
-        let severity = if has_fatal || count >= 10 {
+        let mut tech = vec![
+            format!("Detected {count} WHEA CPU/Cache Hierarchy error events within {hrs}h window."),
+            format!("Affected Hardware: {apic_str}"),
+            format!("MCA Banks: {}", join_set(banks, usize::MAX, ", ", "N/A")),
+        ];
+        if !addrs.is_empty() {
+            tech.push(format!("Fault Addresses: {}", join_set(addrs, 4, ", ", "")));
+        }
+        if !stats.is_empty() {
+            tech.push(format!(
+                "MciStat Signature(s): {}",
+                join_set(stats, 3, ", ", "")
+            ));
+        }
+        let sev = if fatal || count >= 10 {
             Severity::Critical
         } else {
             Severity::Warning
         };
-
-        let mut tech_lines = vec![
-            format!(
-                "Detected {} WHEA CPU/Cache Hierarchy error events within {}h window.",
-                count, window_hours
-            ),
-            format!("Affected Hardware: {}", apic_summary),
-            format!("MCA Banks: {}", banks_summary),
+        let desc = format!(
+            "Windows Hardware Error Architecture (WHEA) logged {count} CPU machine check / cache hierarchy warning(s). Typical root causes include unstable CPU undervolt/overclock (Curve Optimizer), degraded CPU silicon, memory controller strain, or outdated motherboard BIOS."
+        );
+        let steps = [
+            "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot",
+            "Update motherboard BIOS/UEFI to latest AGESA/Microcode firmware",
+            "Relax aggressive CPU undervolts (Curve Optimizer) or reset overclocking to defaults",
         ];
-        if !addrs_summary.is_empty() {
-            tech_lines.push(addrs_summary);
-        }
-        if !mci_stats.is_empty() {
-            tech_lines.push(format!(
-                "MciStat Signature(s): {}",
-                mci_stats.into_iter().take(3).collect::<Vec<_>>().join(", ")
-            ));
-        }
-
         Some(memory_test_finding(
-            Issue::new(
+            whea_issue(
                 "whea_cpu_cache_error",
                 self.id(),
-                format!("WHEA CPU & Cache Hierarchy error(s) on {}", apic_summary),
-                "Hardware & Stability",
-                severity,
+                format!("WHEA CPU & Cache Hierarchy error(s) on {apic_str}"),
+                sev,
                 RiskScore::Medium,
-                format!(
-                    "Windows Hardware Error Architecture (WHEA) logged {} CPU machine check / cache hierarchy warning(s). Typical root causes include unstable CPU undervolt/overclock (Curve Optimizer), degraded CPU silicon, memory controller strain, or outdated motherboard BIOS.",
-                    count
-                ),
+                desc,
                 format!(
                     "{}\n\nEvent Log Excerpt:\n{}",
-                    tech_lines.join("\n"),
-                    sample_snippets(&cpu_events)
+                    tech.join("\n"),
+                    snippets(&cpu)
                 ),
                 "Schedule Windows Memory Diagnostic (mdsched.exe) and review BIOS voltage / XMP / Curve Optimizer settings",
-                vec![
-                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot"
-                        .to_string(),
-                    "Update motherboard BIOS/UEFI to latest AGESA/Microcode firmware".to_string(),
-                    "Relax aggressive CPU undervolts (Curve Optimizer) or reset overclocking to defaults"
-                        .to_string(),
-                ],
+                &steps,
             ),
-            memory_test,
-            cpu_events.iter().map(|e| e.logged),
+            mt,
+            cpu.iter().map(|e| e.logged),
         ))
     }
 
-    /// Corrected PCIe Root Port / Bus Errors (Event 17, or other
-    /// non-fatal/corrected events with PCIe Bus:Device:Function such as
-    /// Event 41). Fatal PCIe errors (Event 16, Event 40, or any Level 1/2
-    /// Critical/Error event) must NEVER be downgraded into corrected PCIe
-    /// warnings; they are handled in [`Self::build_fatal_hardware_issue`].
     async fn build_pcie_bus_issue(
         &self,
         dbg: &DebugTrace,
-        parsed_events: &[WheaEventRecord],
+        parsed: &[WheaEventRecord],
         capped: bool,
     ) -> Option<Issue> {
-        let pcie_events: Vec<&WheaEventRecord> = parsed_events
+        // Never downgrade fatal/Error PCIe events into corrected warnings.
+        let pcie: Vec<&WheaEventRecord> = parsed
             .iter()
             .filter(|e| {
                 e.event_id == 17
@@ -509,95 +427,53 @@ impl WheaLoggerModule {
                         && !matches!(e.level.as_deref(), Some("Critical" | "Error")))
             })
             .collect();
-        if pcie_events.is_empty() {
+        if pcie.is_empty() {
             return None;
         }
-
-        let count = pcie_events.len();
-        // The query stops at its limit, so a full answer is a floor.
+        let count = pcie.len();
         let counted = if capped {
             format!("{count} or more")
         } else {
             count.to_string()
         };
-        let mut devices = BTreeSet::new();
-        let mut bdfs = BTreeSet::new();
-
-        for e in &pcie_events {
-            if let Some(ref dev) = e.primary_device_name {
-                devices.insert(dev.clone());
-            }
-            if let Some(ref bdf) = e.bus_dev_func {
-                bdfs.insert(bdf.clone());
-            }
-        }
-
-        let bdf_str = if !bdfs.is_empty() {
-            bdfs.into_iter().collect::<Vec<_>>().join(", ")
-        } else {
-            "PCIe Root Port".to_string()
-        };
-
-        let dev_str = if !devices.is_empty() {
-            devices.into_iter().take(3).collect::<Vec<_>>().join("; ")
-        } else {
-            "Generic PCI Express Device".to_string()
-        };
-
-        let severity = if count >= 20 {
+        let (bdfs, devs) = bdfs_and_devs(&pcie);
+        let (bdf_str, dev_str) = (
+            join_set(bdfs, usize::MAX, ", ", "PCIe Root Port"),
+            join_set(devs, 3, "; ", "Generic PCI Express Device"),
+        );
+        let sev = if count >= 20 {
             Severity::Critical
         } else {
             Severity::Warning
         };
-
-        let mut issue = Issue::new(
-            "whea_pcie_bus_error",
-            self.id(),
-            format!("WHEA PCI Express Root Port error(s) on {}", bdf_str),
-            "Hardware & Stability",
-            severity,
-            RiskScore::Medium,
-            format!(
-                "{} corrected PCIe hardware error(s) logged by WHEA. This typically points to aggressive PCIe Active State Power Management (ASPM) link transitions, GPU/NVMe riser cable issues, or PCIe signal degradation.",
-                counted
-            ),
-            format!(
-                "Bus:Device:Function: {}\nDevice ID: {}\nTotal Occurrences: {}\n\nEvent Log Excerpt:\n{}",
-                bdf_str,
-                dev_str,
-                counted,
-                sample_snippets(&pcie_events)
-            ),
-            "Disable aggressive PCIe Link State Power Management (ASPM) via powercfg and check PCIe riser/seating",
-            vec![
-                "Switch PCIe Link State Power Management (ASPM) off on mains and battery (powercfg /setacvalueindex and /setdcvalueindex ... ASPM 0)".to_string(),
-                format!("{BY_HAND}Check GPU / NVMe physical seating and PCIe riser cable integrity"),
-                format!("{BY_HAND}Update motherboard chipset and NVMe / GPU driver firmware"),
-            ],
-        )
-        .with_pace(RepairPace::Quick);
-        // Switching ASPM off on DC battery degrades laptop deep C-states /
-        // battery life, so the user opts in rather than auto-applying it.
+        let desc = format!(
+            "{counted} corrected PCIe hardware error(s) logged by WHEA. This typically points to aggressive PCIe Active State Power Management (ASPM) link transitions, GPU/NVMe riser cable issues, or PCIe signal degradation."
+        );
+        let s2 =
+            format!("{BY_HAND}Check GPU / NVMe physical seating and PCIe riser cable integrity");
+        let s3 = format!("{BY_HAND}Update motherboard chipset and NVMe / GPU driver firmware");
+        let steps = [
+            "Switch PCIe Link State Power Management (ASPM) off on mains and battery (powercfg /setacvalueindex and /setdcvalueindex ... ASPM 0)",
+            s2.as_str(),
+            s3.as_str(),
+        ];
+        let mut issue = whea_issue("whea_pcie_bus_error", self.id(), format!("WHEA PCI Express Root Port error(s) on {bdf_str}"), sev, RiskScore::Medium, desc, format!("Bus:Device:Function: {bdf_str}\nDevice ID: {dev_str}\nTotal Occurrences: {counted}\n\nEvent Log Excerpt:\n{}", snippets(&pcie)), "Disable aggressive PCIe Link State Power Management (ASPM) via powercfg and check PCIe riser/seating", &steps).with_pace(RepairPace::Quick);
+        // Opt-in because disabling ASPM on DC reduces laptop battery runtime.
         issue.is_selected = false;
-
-        // The events stay in the window for a week after ASPM is off.
-        // With it off already (or unavailable via powercfg, e.g. Modern
-        // Standby laptops) the repair cannot or need not change it, so the
-        // finding is advice.
         match self.aspm_indices().await {
             Ok((0, 0)) => {
-                issue = downgrade_pcie_issue_to_advice(
+                issue = to_advice(
                     issue,
                     format!(
                         "{counted} corrected PCIe hardware error(s) logged by WHEA. PCIe Link State Power Management (ASPM) is already off on mains and battery. If it was switched off after these errors, see whether new ones are logged; if they keep coming, the device, its slot or riser cable, or its firmware is the likelier cause."
                     ),
                     Some("ASPM: off on mains and battery"),
-                );
+                )
             }
             Ok(_) => {}
             Err(err) => {
                 dbg.warn(format!("PCIe ASPM not read: {err}")).await;
-                issue = downgrade_pcie_issue_to_advice(
+                issue = to_advice(
                     issue,
                     format!(
                         "{counted} corrected PCIe hardware error(s) logged by WHEA. Windows powercfg does not expose PCIe Link State Power Management (ASPM) on this PC, so WinMedic cannot toggle it automatically."
@@ -609,75 +485,58 @@ impl WheaLoggerModule {
         Some(issue)
     }
 
-    /// Memory Integrity Errors (Event 46 fatal/uncorrectable, Event 47 corrected).
     fn build_memory_issue(
         &self,
-        parsed_events: &[WheaEventRecord],
-        memory_test: Option<DateTime<Utc>>,
+        parsed: &[WheaEventRecord],
+        mt: Option<DateTime<Utc>>,
     ) -> Option<Issue> {
-        let mem_events: Vec<&WheaEventRecord> = parsed_events
+        let mem: Vec<&WheaEventRecord> = parsed
             .iter()
             .filter(|e| matches!(e.event_id, 46 | 47))
             .collect();
-        if mem_events.is_empty() {
+        if mem.is_empty() {
             return None;
         }
-
-        let count = mem_events.len();
-        let has_uncorrectable = mem_events.iter().any(|e| e.event_id == 46);
-        let mut addrs = BTreeSet::new();
-
-        for e in &mem_events {
-            if let Some(ref addr) = e.mci_addr {
-                addrs.insert(addr.clone());
-            }
-        }
-
-        let description = if has_uncorrectable {
+        let count = mem.len();
+        let addrs = mem
+            .iter()
+            .filter_map(|e| e.mci_addr.as_deref())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let desc = if mem.iter().any(|e| e.event_id == 46) {
             "Windows Hardware Error Architecture logged fatal uncorrectable physical memory errors (Event 46). This strongly indicates a failing DIMM module or unstable RAM timing/voltage (XMP/EXPO)."
         } else {
             "Windows Hardware Error Architecture logged physical memory parity or corrected ECC/RAM errors. This indicates RAM timing/voltage instability (XMP/EXPO) or a failing DIMM module."
         };
-
+        let steps = [
+            "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot",
+            "Lower XMP/EXPO memory frequency by 200-400 MT/s in BIOS or increase DRAM/SOC voltage",
+        ];
         Some(memory_test_finding(
-            Issue::new(
+            whea_issue(
                 "whea_memory_error",
                 self.id(),
-                format!("WHEA Memory parity & controller error(s) ({} events)", count),
-                "Hardware & Stability",
+                format!("WHEA Memory parity & controller error(s) ({count} events)"),
                 Severity::Critical,
                 RiskScore::Low,
-                description,
+                desc,
                 format!(
-                    "Error count: {}\nAddresses: {}\n\n{}",
-                    count,
-                    addrs.into_iter().collect::<Vec<_>>().join(", "),
-                    sample_snippets(&mem_events)
+                    "Error count: {count}\nAddresses: {addrs}\n\n{}",
+                    snippets(&mem)
                 ),
                 "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
-                vec![
-                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot"
-                        .to_string(),
-                    "Lower XMP/EXPO memory frequency by 200-400 MT/s in BIOS or increase DRAM/SOC voltage"
-                        .to_string(),
-                ],
+                &steps,
             ),
-            memory_test,
-            mem_events.iter().map(|e| e.logged),
+            mt,
+            mem.iter().map(|e| e.logged),
         ))
     }
 
-    /// Fatal hardware errors (Event 1 generic fatal, Event 16 fatal PCIe
-    /// Root Port error, Event 40 fatal PCI/PCIe device error, plus any other
-    /// unclassified Level 1/2 WHEA event — even when `Bus`/`Device`/`Function`
-    /// is populated). The specific non-fatal/CPU/memory events (17 for
-    /// corrected PCIe, 18/19/20 for processor/MCA, 46/47 for memory) are
-    /// classified in their dedicated buckets above.
-    ///
-    /// The id is older than this reading and kept, so earlier reports and the
-    /// history still match.
-    fn build_fatal_hardware_issue(&self, parsed_events: &[WheaEventRecord]) -> Option<Issue> {
-        let fatal_events: Vec<&WheaEventRecord> = parsed_events
+    /// Issue ID `whea_storage_platform_error` is preserved for historical report compatibility.
+    fn build_fatal_hardware_issue(&self, parsed: &[WheaEventRecord]) -> Option<Issue> {
+        let fatal: Vec<&WheaEventRecord> = parsed
             .iter()
             .filter(|e| {
                 matches!(e.event_id, 1 | 16 | 40)
@@ -685,80 +544,43 @@ impl WheaLoggerModule {
                         && matches!(e.level.as_deref(), Some("Critical" | "Error")))
             })
             .collect();
-        if fatal_events.is_empty() {
+        if fatal.is_empty() {
             return None;
         }
-
-        let count = fatal_events.len();
-        let mut fatal_bdfs = BTreeSet::new();
-        let mut fatal_devices = BTreeSet::new();
-        for e in &fatal_events {
-            if let Some(ref bdf) = e.bus_dev_func {
-                fatal_bdfs.insert(bdf.clone());
-            }
-            if let Some(ref dev) = e.primary_device_name {
-                fatal_devices.insert(dev.clone());
-            }
-        }
-        let sample_snippet = sample_snippets(&fatal_events);
-
-        let (description, technical_details, steps) = if !fatal_bdfs.is_empty() {
-            let bdf_str = fatal_bdfs.into_iter().collect::<Vec<_>>().join(", ");
-            let mut detail_lines = vec![
+        let (count, (bdfs, devs), snip) = (fatal.len(), bdfs_and_devs(&fatal), snippets(&fatal));
+        let (desc, details, steps): (String, String, &[&str]) = if !bdfs.is_empty() {
+            let bdf = join_set(bdfs, usize::MAX, ", ", "");
+            let mut lines = vec![
                 format!("Total Events: {count}"),
-                format!("Bus:Device:Function: {bdf_str}"),
+                format!("Bus:Device:Function: {bdf}"),
             ];
-            if !fatal_devices.is_empty() {
-                detail_lines.push(format!(
-                    "Device ID: {}",
-                    fatal_devices
-                        .into_iter()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ));
+            if !devs.is_empty() {
+                lines.push(format!("Device ID: {}", join_set(devs, 3, "; ", "")));
             }
             (
                 format!(
-                    "Windows logged a fatal, uncorrectable PCIe hardware error (Bus:Device:Function {bdf_str}). Unlike corrected PCIe warnings (Event 17), this indicates a serious device, slot, riser cable, or platform stability fault and often accompanies a WHEA_UNCORRECTABLE_ERROR blue screen."
+                    "Windows logged a fatal, uncorrectable PCIe hardware error (Bus:Device:Function {bdf}). Unlike corrected PCIe warnings (Event 17), this indicates a serious device, slot, riser cable, or platform stability fault and often accompanies a WHEA_UNCORRECTABLE_ERROR blue screen."
                 ),
-                format!(
-                    "{}\n\nEvent Log Excerpt:\n{}",
-                    detail_lines.join("\n"),
-                    sample_snippet
-                ),
-                vec![
-                    "Check physical seating and riser cable integrity for the affected PCIe device"
-                        .to_string(),
-                    "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults"
-                        .to_string(),
-                    "Update the motherboard BIOS/UEFI, chipset, and device drivers".to_string(),
-                    "Check system temperatures and power delivery under load".to_string(),
+                format!("{}\n\nEvent Log Excerpt:\n{snip}", lines.join("\n")),
+                &[
+                    "Check physical seating and riser cable integrity for the affected PCIe device",
+                    "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults",
+                    "Update the motherboard BIOS/UEFI, chipset, and device drivers",
+                    "Check system temperatures and power delivery under load",
                 ],
             )
         } else {
-            (
-                "Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.".to_string(),
-                format!("Total Events: {count}\n\nEvent Log Excerpt:\n{sample_snippet}"),
-                vec![
-                    "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults"
-                        .to_string(),
-                    "Update the motherboard BIOS/UEFI".to_string(),
-                    "Check CPU temperatures and the power supply under load".to_string(),
-                ],
-            )
+            ("Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.".into(), format!("Total Events: {count}\n\nEvent Log Excerpt:\n{snip}"), &["Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults", "Update the motherboard BIOS/UEFI", "Check CPU temperatures and the power supply under load"])
         };
-
         Some(
-            Issue::new(
+            whea_issue(
                 "whea_storage_platform_error",
                 self.id(),
-                format!("WHEA fatal hardware error(s) ({} events)", count),
-                "Hardware & Stability",
+                format!("WHEA fatal hardware error(s) ({count} events)"),
                 Severity::Critical,
                 RiskScore::Medium,
-                description,
-                technical_details,
+                desc,
+                details,
                 "Run the PC at BIOS defaults and see whether the error comes back",
                 steps,
             )
@@ -779,20 +601,13 @@ impl WheaLoggerModule {
             ));
         }
         powercfg_indices(&out.stdout)
-            .ok_or_else(|| "powercfg /query printed no ASPM setting".to_string())
+            .ok_or_else(|| "powercfg /query printed no ASPM setting".into())
     }
 
-    /// Switch ASPM off, then read the setting back. The message names the
-    /// values it had, so they can be set again.
     async fn switch_aspm_off(&self) -> Result<String, String> {
         let (ac, dc) = self.aspm_indices().await?;
-        // Off since the scan: nothing to change is no repair, and counted as
-        // one it was recorded as a success on every run.
         if (ac, dc) == (0, 0) {
-            return Err(
-                "PCIe Link State Power Management is already off on mains and battery; nothing was changed."
-                    .to_string(),
-            );
+            return Err("PCIe Link State Power Management is already off on mains and battery; nothing was changed.".into());
         }
         for args in [
             &ASPM_OFF_AC[..],
@@ -816,98 +631,67 @@ impl WheaLoggerModule {
             (0, 0) => Ok(format!(
                 "PCIe Link State Power Management is off; on battery that costs a little runtime. It was {ac} on mains and {dc} on battery: `powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM {ac}` and `/setdcvalueindex ... {dc}` put it back."
             )),
-            (ac_now, dc_now) => Err(format!(
-                "powercfg ran, but ASPM still reads {ac_now} on mains and {dc_now} on battery."
+            (a, d) => Err(format!(
+                "powercfg ran, but ASPM still reads {a} on mains and {d} on battery."
             )),
         }
     }
 }
 
-const WHEA_PROVIDER: &str = "Microsoft-Windows-WHEA-Logger";
-
-/// How many events one query returns, the newest first.
-const WHEA_EVENT_LIMIT: usize = 50;
-
-/// The events that are no corrected PCIe error: a fatal error of an unknown
-/// component (1), a fatal PCIe error (16, 40), a machine check (18, 20), a
-/// cache hierarchy error (19), a memory error (46, 47), or any other
-/// Critical/Error WHEA event.
-const SEVERE_EVENT_IDS: &str = "EventID=1 or EventID=16 or EventID=18 or EventID=19 or EventID=20 or EventID=40 or EventID=46 or EventID=47 or Level=1 or Level=2";
-
-/// A week, see [`WheaLoggerModule::window_hours`].
-const MIN_WINDOW_HOURS: u32 = 7 * 24;
-
-/// Parses `wevtutil /f:xml` output into `WheaEventRecord`s using named
-/// `EventData` fields (language-neutral; `wevtutil` text output localizes
-/// field labels and XML attributes may use single or double quotes).
 pub fn parse_whea_output(raw_output: &str) -> Vec<WheaEventRecord> {
     whea_records(parse_events(raw_output))
 }
-
 pub fn whea_records(events: Vec<EventRecord>) -> Vec<WheaEventRecord> {
     events
         .into_iter()
-        .filter(|event| event.provider == WHEA_PROVIDER)
-        .map(|event| {
-            let non_empty = |name: &str| {
-                event
-                    .data(name)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-            };
-            let text = |name: &str| non_empty(name).map(str::to_string);
-            let number = |name: &str| event.data(name).and_then(parse_number);
-            let bus_dev_func = match (non_empty("Bus"), non_empty("Device"), non_empty("Function"))
-            {
-                (Some(bus), Some(device), Some(function)) => {
-                    Some(format!("{bus}:{device}:{function}"))
-                }
+        .filter(|e| e.provider == WHEA_PROVIDER)
+        .map(|e| {
+            let ne = |n: &str| e.data(n).map(str::trim).filter(|v| !v.is_empty());
+            let txt = |n: &str| ne(n).map(str::to_string);
+            let num = |n: &str| e.data(n).and_then(parse_number);
+            let bdf = match (ne("Bus"), ne("Device"), ne("Function")) {
+                (Some(b), Some(d), Some(f)) => Some(format!("{b}:{d}:{f}")),
                 _ => None,
             };
-            let primary_device_name = text("PrimaryDeviceName").or_else(|| {
-                let vendor = event.data("VendorID").and_then(parse_number)?;
-                let device = event.data("DeviceID").and_then(parse_number)?;
-                Some(format!(r"PCI\VEN_{vendor:04X}&DEV_{device:04X}"))
+            let dev = txt("PrimaryDeviceName").or_else(|| {
+                Some(format!(
+                    r"PCI\VEN_{:04X}&DEV_{:04X}",
+                    num("VendorID")?,
+                    num("DeviceID")?
+                ))
             });
             WheaEventRecord {
-                event_id: event.event_id,
-                level: event.level.map(|level| level_name(level).to_string()),
-                logged: logged_at(&event),
-                error_source: text("ErrorSource"),
-                error_type: text("ErrorType"),
-                apic_id: number("ApicId"),
-                mca_bank: number("MCABank"),
-                mci_stat: text("MciStat"),
-                // Memory events (47) carry a physical address instead.
-                mci_addr: text("MciAddr").or_else(|| text("PhysicalAddress")),
-                mci_misc: text("MciMisc"),
-                bus_dev_func,
-                primary_device_name,
-                raw_snippet: event.details(),
+                event_id: e.event_id,
+                level: e.level.map(|l| {
+                    match l {
+                        1 => "Critical",
+                        2 => "Error",
+                        3 => "Warning",
+                        4 => "Information",
+                        _ => "Verbose",
+                    }
+                    .into()
+                }),
+                logged: logged_at(&e),
+                error_source: txt("ErrorSource"),
+                error_type: txt("ErrorType"),
+                apic_id: num("ApicId"),
+                mca_bank: num("MCABank"),
+                mci_stat: txt("MciStat"),
+                mci_addr: txt("MciAddr").or_else(|| txt("PhysicalAddress")),
+                mci_misc: txt("MciMisc"),
+                bus_dev_func: bdf,
+                primary_device_name: dev,
+                raw_snippet: e.details(),
             }
         })
         .collect()
 }
-
-/// `0x1c` or `28`.
-fn parse_number(value: &str) -> Option<u32> {
-    let value = value.trim();
-    match value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-        None => value.parse().ok(),
-    }
-}
-
-fn level_name(level: u8) -> &'static str {
-    match level {
-        1 => "Critical",
-        2 => "Error",
-        3 => "Warning",
-        4 => "Information",
-        _ => "Verbose",
+fn parse_number(v: &str) -> Option<u32> {
+    let v = v.trim();
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
     }
 }
 
