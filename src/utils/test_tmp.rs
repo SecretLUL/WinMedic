@@ -94,6 +94,49 @@ pub fn create_junction(link: &Path, target: &Path) {
     );
 }
 
+/// Test-only guard denying read/list on `parent` so unelevated tests simulate admin-only roots.
+#[cfg(all(windows, test))]
+pub(crate) struct DenyReadDirGuard {
+    parent: PathBuf,
+}
+
+#[cfg(all(windows, test))]
+impl DenyReadDirGuard {
+    fn icacls(target: &Path, args: &[&str]) -> bool {
+        use std::os::windows::process::CommandExt;
+        crate::utils::cmd::system_program("icacls.exe")
+            .and_then(|p| {
+                std::process::Command::new(p)
+                    .arg(target)
+                    .args(args)
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .map_err(|e| e.to_string())
+            })
+            .is_ok_and(|o| o.status.success())
+    }
+
+    pub(crate) fn apply(restricted_parent: &Path, readable_children: &[&Path]) -> Self {
+        for child in readable_children {
+            assert!(Self::icacls(child, &["/inheritance:d", "/Q"]));
+        }
+        assert!(Self::icacls(
+            restricted_parent,
+            &["/deny", "*S-1-1-0:(RD,REA,RA,RC)", "/Q"]
+        ));
+        Self {
+            parent: restricted_parent.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for DenyReadDirGuard {
+    fn drop(&mut self) {
+        let _ = Self::icacls(&self.parent, &["/remove:d", "*S-1-1-0", "/Q"]);
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
