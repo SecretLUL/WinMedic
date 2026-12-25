@@ -54,8 +54,7 @@ impl CmdOutput {
     }
 }
 
-/// Abstract runner for executing system commands, enabling deterministic unit testing
-/// of diagnostic detection and repair parsing logic without real system execution.
+/// Abstract runner for executing system commands and mocking them in tests.
 #[async_trait::async_trait]
 pub trait CommandRunner: Send + Sync {
     async fn run(
@@ -87,30 +86,14 @@ pub trait CommandRunner: Send + Sync {
         .await
     }
 
-    /// Every device connected now, with the problem code Device Manager
-    /// shows. Only the real runner asks Windows; any other knows no devices
-    /// unless a test gives it some.
     async fn connected_devices(&self) -> Result<Vec<PnpDevice>, String> {
         Ok(Vec::new())
     }
 
-    /// Waits until the PowerShell calls asked for so far have finished, for a
-    /// command that keeps the disk busy for minutes.
-    ///
-    /// Started next to them, `DISM /AnalyzeComponentStore` made other
-    /// modules' PowerShell calls time out twice over on CI runners: it reads
-    /// the component store in small pieces, and the disk's latency went from
-    /// 3 ms to 52 ms on average while CPU stayed at a few percent. Only the
-    /// real runner waits.
+    /// Wait until in-flight PowerShell calls complete (e.g. before heavy disk scans like DISM).
     async fn after_pending_powershell(&self) {}
 
-    /// [`Self::run_powershell`] for a script that only reads: a timeout is
-    /// retried once.
-    ///
-    /// At scan start every module asks WMI something at the same moment, and
-    /// on a busy machine (seen on CI runners) the first query of a module
-    /// sometimes stalls past its timeout while the same query answers at
-    /// once a little later. A second timeout is reported as before.
+    /// Read-only PowerShell wrapper that retries once on timeout.
     async fn query_powershell(
         &self,
         command_str: &str,
@@ -137,24 +120,15 @@ impl dyn CommandRunner + '_ {
     }
 }
 
-/// The error [`run_cmd`] and [`run_cmd_streaming`] return when a command did
-/// not finish in time.
 pub(crate) fn timed_out(program: &str, timeout_duration: Duration) -> String {
     format!("Command '{program}' timed out after {timeout_duration:?}")
 }
 
-/// Whether an error from a [`CommandRunner`] is a timeout.
 pub fn is_timeout(err: &str) -> bool {
     err.starts_with("Command '") && err.contains("' timed out after ")
 }
 
-/// How many PowerShell processes the real runner starts at once.
-///
-/// Every module of a scan starts at the same time, and most ask PowerShell
-/// and WMI something first: a dozen processes loading CIM together. Capping
-/// them costs a couple of seconds on a fast PC and keeps WMI from being
-/// swamped on a slow one. Waiting for a slot does not count against a
-/// command's timeout.
+// Cap concurrent PowerShell/WMI spawns so busy machines do not thrash.
 const POWERSHELL_SLOTS: usize = 4;
 
 fn powershell_slots() -> &'static tokio::sync::Semaphore {
@@ -162,19 +136,11 @@ fn powershell_slots() -> &'static tokio::sync::Semaphore {
     SLOTS.get_or_init(|| tokio::sync::Semaphore::new(POWERSHELL_SLOTS))
 }
 
-/// Waits until all `count` slots are free at once. The semaphore is fair: this
-/// queues behind the calls that asked before it, and the ones that ask later
-/// wait only for the moment it holds every slot.
 async fn after_every_slot(slots: &tokio::sync::Semaphore, count: usize) {
     let _ = slots.acquire_many(count as u32).await;
 }
 
-/// Prefix a script with the switch that makes PowerShell write UTF-8.
-///
-/// Left alone, PowerShell writes into a pipe in the OEM code page, which cannot
-/// hold every character a device name, a path or a task description may carry.
-/// UTF-8 can, and [`crate::utils::decode`] takes UTF-8 as it is. No byte order
-/// mark: the output would otherwise start with one.
+/// Prefix a PowerShell script so pipe output is UTF-8 without a BOM.
 pub fn powershell_script(command_str: &str) -> String {
     format!(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
@@ -302,23 +268,14 @@ impl CommandRunner for SystemCommandRunner {
 
 pub use crate::utils::cmd_mock::MockCommandRunner;
 
-/// What a process-creation error code means, in the terms the log needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OsErrorDescription {
-    /// The Windows symbolic name, e.g. `ACCESS_DENIED`.
     pub name: &'static str,
-    /// What the code says about the attempt itself.
     pub meaning: &'static str,
-    /// The explanations worth checking first, most likely one first.
     pub likely_causes: &'static [&'static str],
 }
 
-/// Explain a Windows error code returned while starting a process.
-///
-/// `CreateProcess` failing is categorically different from the tool running and
-/// reporting a problem: nothing executed, so no exit code and no output exist to
-/// look at. Without this the log shows only a number, and "os error 5" reads as
-/// "chkdsk said access denied" when it actually means "chkdsk never started".
+/// Explain a Windows `CreateProcess` error code.
 pub fn describe_os_error(code: i32) -> Option<OsErrorDescription> {
     let desc = match code {
         2 => OsErrorDescription {
@@ -371,11 +328,6 @@ pub fn describe_os_error(code: i32) -> Option<OsErrorDescription> {
     Some(desc)
 }
 
-/// Render a spawn failure with the explanation attached.
-///
-/// Keeps Rust's own message intact — including the `(os error N)` suffix that
-/// [`crate::utils::debug_log::extract_os_error_code`] reads back out — and adds
-/// what that number means for the repair the user just watched fail.
 fn describe_spawn_failure(program: &str, err: &std::io::Error) -> String {
     let base = format!("Failed to spawn command '{}': {}", program, err);
     match err.raw_os_error().and_then(describe_os_error) {
@@ -384,16 +336,7 @@ fn describe_spawn_failure(program: &str, err: &std::io::Error) -> String {
     }
 }
 
-/// The full path of a Windows tool WinMedic starts by name, such as
-/// `reg.exe`, `powershell` or `explorer.exe`. A name with a folder in it is
-/// taken as it is.
-///
-/// Given a bare name, Rust looks in the folder of the running executable
-/// before System32, and winmedic.exe usually sits in Downloads or in WinGet's
-/// package folder under %LOCALAPPDATA%, both writable without Administrator
-/// rights: a `reg.exe` put next to it would run in the elevated WinMedic
-/// process. So every tool is started from the Windows folders, as Windows
-/// reports them, never as the environment (`%SystemRoot%`, `PATH`) says.
+/// Resolve a bare Windows tool name to its Win32 system path so CWD/`PATH` cannot hijack it.
 pub fn system_program(program: &str) -> Result<PathBuf, String> {
     if program.contains(['\\', '/']) {
         return Ok(PathBuf::from(program));
@@ -416,7 +359,6 @@ pub fn system_program(program: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// System32, from `GetSystemDirectoryW`.
 pub(crate) fn system_dir() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     #[cfg(windows)]
@@ -428,8 +370,6 @@ pub(crate) fn system_dir() -> Option<&'static Path> {
     dir.as_deref()
 }
 
-/// The Windows folder, from `GetSystemWindowsDirectoryW`, which unlike
-/// `GetWindowsDirectoryW` is the shared one on a terminal server too.
 pub(crate) fn windows_dir() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     #[cfg(windows)]
@@ -441,20 +381,7 @@ pub(crate) fn windows_dir() -> Option<&'static Path> {
     dir.as_deref()
 }
 
-/// The `PSModulePath` for a Windows PowerShell started from `program`; `None`
-/// for any other program.
-///
-/// Left with the one it inherits, or with none, PowerShell searches
-/// `<Documents>\WindowsPowerShell\Modules` first and loads the first module
-/// there that exports a command the script calls: a `Get-NetAdapter` put
-/// there by any program of the user would run in the elevated WinMedic.
-/// `-NoProfile` does not turn that off. Given its own folder under System32
-/// alone, PowerShell adds the one under Program Files by itself and leaves
-/// the user's out (seen on Windows 11 with Windows PowerShell 5.1).
-///
-/// The separator at the end is deliberate. PowerShell puts the user's folder
-/// in front of a value that equals the machine's own `PSModulePath`, which is
-/// never spelled like this.
+// Trailing `\` prevents PowerShell from prepending the user's `Documents\WindowsPowerShell\Modules`.
 pub(crate) fn powershell_module_path(program: &Path) -> Option<std::ffi::OsString> {
     let name = program.file_name()?.to_str()?;
     if !name.eq_ignore_ascii_case("powershell.exe") {
@@ -467,19 +394,10 @@ pub(crate) fn powershell_module_path(program: &Path) -> Option<std::ffi::OsStrin
     Some(modules)
 }
 
-/// Beginnings of the environment variables WinMedic removes from its own
-/// process at startup, in upper case.
-///
-/// `SLINT_` and `WGPU_` steer its window. The others steer the .NET runtime,
-/// which Windows PowerShell runs on: with `COR_ENABLE_PROFILING=1` and
-/// `COR_PROFILER_PATH` it loads any DLL into the process it starts in. Each
-/// user can set those for their own account without Administrator rights, and
-/// the elevated WinMedic would hand them on to an elevated PowerShell.
+// Scrubbed at startup so user-set Slint/WGPU/.NET profiler vars cannot inject into elevated PowerShell.
 const SCRUBBED_ENV_PREFIXES: &[&str] =
     &["SLINT_", "WGPU_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_"];
 
-/// Whether WinMedic drops the inherited environment variable `name` at
-/// startup. Windows ignores the case of these names, so this does too.
 pub fn is_scrubbed_env_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SCRUBBED_ENV_PREFIXES
@@ -487,15 +405,7 @@ pub fn is_scrubbed_env_var(name: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
 }
 
-/// Inherited environment variable names allowed through to child processes.
-///
-/// Only non-path host/processor/session identity variables are inherited from
-/// the parent process. Every filesystem path and execution-search variable
-/// (`SystemRoot`, `WINDIR`, `SystemDrive`, `ComSpec`, `PATH`, `PATHEXT`,
-/// `ProgramData`, `ALLUSERSPROFILE`, `ProgramFiles*`, `CommonProgramFiles*`,
-/// `PUBLIC`, `DriverData`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`,
-/// `LOCALAPPDATA`, `APPDATA`, `TEMP`, `TMP`, `PSModulePath`) is derived from
-/// Win32 APIs or pinned rather than trusting the caller environment.
+// Only non-path identity variables are inherited; all paths are derived from Win32 APIs.
 const ALLOWED_INHERITED_ENV_VARS: &[&str] = &[
     "COMPUTERNAME",
     "LOGONSERVER",
@@ -511,37 +421,21 @@ const ALLOWED_INHERITED_ENV_VARS: &[&str] = &[
     "USERDOMAIN_ROAMINGPROFILE",
     "USERNAME",
 ];
-
-/// Pinned `PATHEXT` for curated child processes so a caller cannot inject
-/// scripting extensions (such as `.VBS`, `.JS`, or custom handlers).
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
-/// Whether `name` is on the allowlist of directly inherited environment
-/// variables for curated child processes (matched ASCII case-insensitively as
-/// Windows does).
 pub fn is_allowlisted_child_env_var(name: &str) -> bool {
     ALLOWED_INHERITED_ENV_VARS
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
 }
 
-/// Policy controlling how a child process's `TEMP` and `TMP` directory is
-/// resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildTempPolicy {
-    /// Normal elevated operations: prefer (creating if needed) the verified
-    /// admin-only `%ProgramData%\WinMedic\tmp`, falling back to existing
-    /// verified admin-only `%SystemRoot%\SystemTemp` and then to inherited
-    /// `TEMP`/`TMP` when unelevated, in tests, or when admin-only directories
-    /// are unavailable.
     Standard,
     #[cfg(test)]
     NoCreateAppTmp,
 }
 
-/// Curated environment block for a spawned child process, optionally holding a
-/// pinned handle to the verified admin-only `TEMP`/`TMP` directory so it
-/// cannot be renamed or junction-swapped while the child starts or runs.
 #[derive(Debug)]
 pub(crate) struct ChildEnv {
     vars: Vec<(OsString, OsString)>,
@@ -549,8 +443,6 @@ pub(crate) struct ChildEnv {
 }
 
 impl ChildEnv {
-    /// Clear the inherited environment of `cmd` and install only the curated
-    /// variables.
     #[cfg(test)]
     pub(crate) fn apply_std(&self, cmd: &mut std::process::Command) {
         cmd.env_clear();
@@ -559,8 +451,6 @@ impl ChildEnv {
         }
     }
 
-    /// Clear the inherited environment of `cmd` and install only the curated
-    /// variables.
     pub(crate) fn apply_tokio(&self, cmd: &mut TokioCommand) {
         cmd.env_clear();
         for (key, value) in &self.vars {
@@ -568,8 +458,6 @@ impl ChildEnv {
         }
     }
 
-    /// Extract the pinned `TEMP`/`TMP` directory handle so callers can keep it
-    /// alive for the lifetime of the child process.
     pub(crate) fn into_pinned_tmp(self) -> Option<crate::utils::acl::PinnedDir> {
         self.pinned_tmp
     }
@@ -828,14 +716,11 @@ fn resolve_child_temp_dir_at(
     fallback.map(|path| ResolvedChildTemp { path, pinned: None })
 }
 
-/// Pure assembly of a curated child-process environment from `inherited`
-/// variables and Win32-derived [`SystemEnvContext`] values.
 fn build_curated_env(
     inherited: &[(OsString, OsString)],
     ctx: &SystemEnvContext,
 ) -> Vec<(OsString, OsString)> {
     let mut vars: Vec<(OsString, OsString)> = Vec::with_capacity(ALLOWED_INHERITED_ENV_VARS.len());
-
     for (key, value) in inherited {
         if value.is_empty() {
             continue;
@@ -848,13 +733,15 @@ fn build_curated_env(
             set_env_var(&mut vars, canonical, value.clone());
         }
     }
-
-    if let Some(win) = &ctx.windows_root {
-        set_env_var(&mut vars, "SystemRoot", win.as_os_str().to_os_string());
-        set_env_var(&mut vars, "WINDIR", win.as_os_str().to_os_string());
-        if let Some(drive) = drive_prefix(win) {
-            set_env_var(&mut vars, "SystemDrive", OsString::from(drive));
+    let set_path = |vars: &mut Vec<(OsString, OsString)>, key: &str, p: &Option<PathBuf>| {
+        if let Some(path) = p {
+            set_env_var(vars, key, path.as_os_str().to_os_string());
         }
+    };
+    set_path(&mut vars, "SystemRoot", &ctx.windows_root);
+    set_path(&mut vars, "WINDIR", &ctx.windows_root);
+    if let Some(drive) = ctx.windows_root.as_deref().and_then(drive_prefix) {
+        set_env_var(&mut vars, "SystemDrive", OsString::from(drive));
     }
     if let Some(sys32) = &ctx.system_dir {
         set_env_var(&mut vars, "ComSpec", sys32.join("cmd.exe").into_os_string());
@@ -868,70 +755,34 @@ fn build_curated_env(
     {
         set_env_var(&mut vars, "PATH", path);
     }
-    // Always pin PATHEXT rather than inheriting caller-controlled extensions.
     set_env_var(&mut vars, "PATHEXT", OsString::from(DEFAULT_PATHEXT));
-    if let Some(pd) = &ctx.program_data {
-        set_env_var(&mut vars, "ProgramData", pd.as_os_str().to_os_string());
-        set_env_var(&mut vars, "ALLUSERSPROFILE", pd.as_os_str().to_os_string());
+    for (key, val) in [
+        ("ProgramData", &ctx.program_data),
+        ("ALLUSERSPROFILE", &ctx.program_data),
+        ("ProgramFiles", &ctx.program_files),
+        ("ProgramFiles(x86)", &ctx.program_files_x86),
+        ("ProgramW6432", &ctx.program_w6432),
+        ("CommonProgramFiles", &ctx.common_program_files),
+        ("CommonProgramFiles(x86)", &ctx.common_program_files_x86),
+        ("CommonProgramW6432", &ctx.common_program_w6432),
+        ("PUBLIC", &ctx.public_dir),
+        ("USERPROFILE", &ctx.user_profile),
+        ("LOCALAPPDATA", &ctx.local_app_data),
+        ("APPDATA", &ctx.roaming_app_data),
+        ("TEMP", &ctx.temp_dir),
+        ("TMP", &ctx.temp_dir),
+    ] {
+        set_path(&mut vars, key, val);
     }
-    if let Some(pf) = &ctx.program_files {
-        set_env_var(&mut vars, "ProgramFiles", pf.as_os_str().to_os_string());
-    }
-    if let Some(pf86) = &ctx.program_files_x86 {
-        set_env_var(
-            &mut vars,
-            "ProgramFiles(x86)",
-            pf86.as_os_str().to_os_string(),
-        );
-    }
-    if let Some(pw64) = &ctx.program_w6432 {
-        set_env_var(&mut vars, "ProgramW6432", pw64.as_os_str().to_os_string());
-    }
-    if let Some(cpf) = &ctx.common_program_files {
-        set_env_var(
-            &mut vars,
-            "CommonProgramFiles",
-            cpf.as_os_str().to_os_string(),
-        );
-    }
-    if let Some(cpf86) = &ctx.common_program_files_x86 {
-        set_env_var(
-            &mut vars,
-            "CommonProgramFiles(x86)",
-            cpf86.as_os_str().to_os_string(),
-        );
-    }
-    if let Some(cpw64) = &ctx.common_program_w6432 {
-        set_env_var(
-            &mut vars,
-            "CommonProgramW6432",
-            cpw64.as_os_str().to_os_string(),
-        );
-    }
-    if let Some(public) = &ctx.public_dir {
-        set_env_var(&mut vars, "PUBLIC", public.as_os_str().to_os_string());
-    }
-    if let Some(profile) = &ctx.user_profile {
-        set_env_var(&mut vars, "USERPROFILE", profile.as_os_str().to_os_string());
-        if let Some((home_drive, home_path)) = split_home_drive_path(profile) {
-            set_env_var(&mut vars, "HOMEDRIVE", OsString::from(home_drive));
-            set_env_var(&mut vars, "HOMEPATH", OsString::from(home_path));
-        }
-    }
-    if let Some(local) = &ctx.local_app_data {
-        set_env_var(&mut vars, "LOCALAPPDATA", local.as_os_str().to_os_string());
-    }
-    if let Some(roaming) = &ctx.roaming_app_data {
-        set_env_var(&mut vars, "APPDATA", roaming.as_os_str().to_os_string());
-    }
-    if let Some(temp) = &ctx.temp_dir {
-        set_env_var(&mut vars, "TEMP", temp.as_os_str().to_os_string());
-        set_env_var(&mut vars, "TMP", temp.as_os_str().to_os_string());
+    if let Some((home_drive, home_path)) =
+        ctx.user_profile.as_deref().and_then(split_home_drive_path)
+    {
+        set_env_var(&mut vars, "HOMEDRIVE", OsString::from(home_drive));
+        set_env_var(&mut vars, "HOMEPATH", OsString::from(home_path));
     }
     if let Some(modules) = &ctx.ps_module_path {
         set_env_var(&mut vars, "PSModulePath", modules.clone());
     }
-
     vars
 }
 
@@ -998,51 +849,35 @@ fn live_system_env_context(program: &Path, temp_dir: Option<PathBuf>) -> SystemE
     }
 }
 
-/// Build the curated environment for spawning `program` under `policy`.
-///
-/// Clears all unallowlisted inherited variables, derives all system/program/
-/// user directory variables from Win32 APIs, pins `PATHEXT` and `PSModulePath`
-/// (for `powershell.exe` only), and routes `TEMP`/`TMP` to the verified
-/// admin-only `%ProgramData%\WinMedic\tmp` (or `%SystemRoot%\SystemTemp`
-/// fallback) when running elevated outside tests.
 pub(crate) fn curated_child_env(program: &Path, policy: ChildTempPolicy) -> ChildEnv {
     let inherited: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-
-    // Unit tests run directly on the maintainer's desktop and MUST NEVER touch
-    // real `%ProgramData%\WinMedic` or `%SystemRoot%\SystemTemp`. Production
-    // runs only use the admin-only temp directory when actually elevated.
+    // Tests run on the maintainer's desktop and must never touch real admin-only temp dirs.
     let elevated = !cfg!(test) && is_process_elevated();
     let app_root = elevated.then(crate::utils::known_folders::app_data_dir);
     let system_temp = elevated.then(|| windows_root().join("SystemTemp"));
     let fallback_temp = safe_fallback_temp_dir(&inherited);
-    let resolved_tmp = resolve_child_temp_dir_at(
+    let (temp_dir, pinned_tmp) = match resolve_child_temp_dir_at(
         app_root.as_deref(),
         system_temp.as_deref(),
         fallback_temp,
         policy,
         elevated,
         true,
-    );
-    let (temp_dir, pinned_tmp) = match resolved_tmp {
+    ) {
         Some(resolved) => (Some(resolved.path), resolved.pinned),
         None => (None, None),
     };
-
     let ctx = live_system_env_context(program, temp_dir);
-    let vars = build_curated_env(&inherited, &ctx);
-    ChildEnv { vars, pinned_tmp }
+    ChildEnv {
+        vars: build_curated_env(&inherited, &ctx),
+        pinned_tmp,
+    }
 }
 
-/// The Windows folder as Windows reports it, for every path WinMedic deletes,
-/// renames or writes under. `%SystemRoot%` is only what the environment calls
-/// it, and a program of the user can set that for the elevated WinMedic.
 pub fn windows_root() -> PathBuf {
     windows_dir().map_or_else(|| PathBuf::from(r"C:\Windows"), Path::to_path_buf)
 }
 
-/// Ask one of the `Get...DirectoryW` functions for its folder. They return
-/// the length without the terminating null, or the size needed with it when
-/// the buffer was too small, or 0 on failure.
 #[cfg(windows)]
 fn windows_folder(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
@@ -1061,23 +896,10 @@ fn windows_folder(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Optio
     }
 }
 
-/// How long the output readers get to finish once the process has exited.
-///
-/// They end when the pipes close, and a process the command started can hold
-/// them open after the command itself has ended: waiting for the readers
-/// without a limit then waited for that process, however long it ran. The
-/// command's own output is in the pipe by the time it exits, so reading the
-/// rest takes milliseconds; whatever arrived by the limit is kept.
+// Descendant processes can keep inherited pipes open after the parent exits.
 const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
-/// Run `fut` on a fresh Tokio runtime and shut the runtime down with a bounded
-/// grace period instead of blocking indefinitely in `Runtime::drop`.
-///
-/// Headless invocations (`--scan`, `--auto-fix`, `--offline`) can
-/// leave `spawn_blocking` threads running past exit — for example a cancelled
-/// directory walk after `Ctrl+C` or a pipe-reader thread left behind after
-/// `PIPE_DRAIN_LIMIT`. Shutting down with a short grace period mirrors
-/// `run_gui`'s non-blocking shutdown so the CLI never hangs on exit.
+/// Run `fut` on a fresh Tokio runtime and shut down within `shutdown_grace`.
 pub fn block_on_bounded_shutdown<F, T>(
     fut: F,
     shutdown_grace: Duration,
@@ -1094,75 +916,50 @@ where
     }
 }
 
-/// Wait up to `limit` ([`PIPE_DRAIN_LIMIT`]) for both readers. A reader that
-/// is still reading then goes on in the background until its pipe closes;
-/// the caller takes what it has collected so far.
 async fn drain_readers<T>(
     stdout: tokio::task::JoinHandle<T>,
     stderr: tokio::task::JoinHandle<T>,
     limit: Duration,
 ) {
     let (stop_stdout, stop_stderr) = (stdout.abort_handle(), stderr.abort_handle());
-    let both = async {
+    if timeout(limit, async {
         let _ = tokio::join!(stdout, stderr);
-    };
-    if timeout(limit, both).await.is_err() {
+    })
+    .await
+    .is_err()
+    {
         stop_stdout.abort();
         stop_stderr.abort();
     }
 }
 
-/// A pipe for one of a command's outputs: the end this process reads, and the
-/// end for the command to write to.
-///
-/// Not `Stdio::piped()`. tokio reads that on Windows with blocking reads on
-/// the handle the standard library opens for overlapped I/O. Such a read
-/// waits for the handle to be signalled, and when that wait ends with the
-/// read still pending, the standard library ends the whole process: "fatal
-/// runtime error: I/O error: operation failed to complete synchronously".
-/// 0.10.0 ended so in the middle of the scan, while DISM analysed the
-/// component store and wrote nothing (two minidumps of 2026-10-10). Both ends
-/// of a pipe from `std::io::pipe` are synchronous: a read waits in the kernel
-/// until it is done, and that abort cannot be reached.
+// Synchronous `std::io::pipe()` avoids tokio's overlapped-handle abort on Windows during silent waits.
 fn output_pipe() -> Result<(PipeReader, Stdio), String> {
     let (reader, writer) =
         std::io::pipe().map_err(|e| format!("The command's output could not be piped: {e}"))?;
     Ok((reader, writer.into()))
 }
 
-/// A command started by [`start`], and the ends of its output pipes.
 struct Started {
     child: tokio::process::Child,
     stdout: PipeReader,
     stderr: PipeReader,
-    /// The job the command runs in, `None` when Windows gave it none.
     job: Option<Job>,
-    /// Pinned handle to the verified admin-only `TEMP`/`TMP` directory, held
-    /// across the child's lifetime when running elevated.
     _pinned_tmp: Option<crate::utils::acl::PinnedDir>,
 }
 
-/// Start `program` without a window, its input empty and its output in two
-/// pipes of [`output_pipe`], in a [`Job`] of its own with a curated
-/// child-process environment.
 fn start(program: &str, args: &[&str]) -> Result<Started, String> {
     let path = system_program(program)?;
     let mut cmd = TokioCommand::new(&path);
     let child_env = curated_child_env(&path, ChildTempPolicy::Standard);
     child_env.apply_tokio(&mut cmd);
     cmd.args(args);
-    // No command reads its input. Inherited, a command run from the command
-    // line would read the terminal.
     cmd.stdin(Stdio::null());
     let (stdout, stdout_end) = output_pipe()?;
     let (stderr, stderr_end) = output_pipe()?;
     cmd.stdout(stdout_end);
     cmd.stderr(stderr_end);
-    // Dropping the future (e.g. when the user cancels a running scan) must take
-    // the child process with it, otherwise a DISM or chkdsk run keeps going.
-    // When WinMedic ends without dropping it, the job takes it.
     cmd.kill_on_drop(true);
-    // Without one the command runs as every command did before #223.
     let job = Job::new().ok();
 
     #[cfg(windows)]
@@ -1179,18 +976,14 @@ fn start(program: &str, args: &[&str]) -> Result<Started, String> {
     let child = cmd
         .spawn()
         .map_err(|e| describe_spawn_failure(program, &e))?;
-    // `cmd` still holds this process's copies of the ends the command writes
-    // to, and an output does not end while one of them is open: every read
-    // would wait out PIPE_DRAIN_LIMIT.
+    // Drop write ends in the parent immediately so EOF arrives when the child exits.
     drop(cmd);
     #[cfg(windows)]
     let job = match (job, child.raw_handle()) {
         (Some(job), Some(process)) => {
-            // SAFETY: the child's handle, which lives as long as `child`.
             let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
             match job.adopt(process) {
                 Ok(adopted) => adopted.then_some(job),
-                // Dropped, the suspended process is ended.
                 Err(e) => return Err(format!("'{program}' was started but could not run: {e}")),
             }
         }
@@ -1205,8 +998,6 @@ fn start(program: &str, args: &[&str]) -> Result<Started, String> {
     })
 }
 
-/// For a command that has ended by itself: what it left running, if anything,
-/// runs on (the icon cache repair starts Explorer so), once its job is closed.
 fn ended(job: &Option<Job>) {
     if let Some(job) = job {
         let _ = job.let_go();
@@ -1524,40 +1315,8 @@ pub async fn run_powershell(command_str: &str, timeout_dur: Duration) -> Result<
     .await
 }
 
-/// Quote a runtime value for embedding in a PowerShell script.
-///
-/// This is the **one supported way** to put a value WinMedic did not write
-/// itself — a path, a service name, a device id, a restore point description,
-/// anything read back from the system, a config file or the network — into a
-/// script handed to [`run_powershell`]. Interpolating such a value directly
-/// lets it end the surrounding string and continue as code, in a process that
-/// is very often running as Administrator.
-///
-/// The returned string *includes* its quotes, so a caller cannot forget them:
-///
-/// ```
-/// use winmedic::utils::cmd::ps_single_quoted;
-///
-/// let name = "My Service";
-/// let script = format!("Get-Service -Name {}", ps_single_quoted(name));
-/// assert_eq!(script, "Get-Service -Name 'My Service'");
-/// ```
-///
-/// PowerShell performs no interpolation inside single-quoted strings, so
-/// `$var`, `$(...)`, `@(...)` and backtick escapes are all inert there. That
-/// leaves the single quote as the only metacharacter, and it is escaped by
-/// doubling it — which is why this needs no allow-list.
-///
-/// PowerShell knows five single quotes, not one: besides `'` it ends a
-/// single-quoted string at `‘`, `’`, `‚` and `‛` as well (see
-/// [`is_ps_single_quote`]). A task called "Bob’s Backup", with the apostrophe
-/// Word and most keyboards on phones type, closed the literal early. All five
-/// are doubled, as PowerShell's own
-/// `CodeGeneration.EscapeSingleQuotedStringContent` does.
-///
-/// This protects a *value*. It does not make an arbitrary script safe: command
-/// names, parameter names and script structure must always be literals in the
-/// source, never assembled from external input.
+/// Quote a runtime value for embedding in a PowerShell single-quoted string.
+/// Doubles ASCII and typographic single quotes that PowerShell treats as delimiters.
 pub fn ps_single_quoted(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('\'');
@@ -1571,8 +1330,6 @@ pub fn ps_single_quoted(value: &str) -> String {
     quoted
 }
 
-/// Whether PowerShell's tokenizer treats `c` as a single quote: the ASCII
-/// apostrophe and the four typographic ones (`CharExtensions.IsSingleQuote`).
 pub fn is_ps_single_quote(c: char) -> bool {
     matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
 }

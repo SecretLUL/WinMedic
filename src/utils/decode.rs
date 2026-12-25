@@ -1,31 +1,8 @@
-//! Turning a child process's output bytes into text.
-//!
-//! Windows console tools do not agree on an encoding once their output goes
-//! into a pipe instead of a console window:
-//!
-//! - `dism.exe`, `chkdsk.exe`, `fsutil.exe` and most of the classic tools write
-//!   in the OEM code page — 850 on a German system, 437 on an English one — so
-//!   "Ausführen" arrives as `Ausf\x81hren`;
-//! - `wevtutil.exe` and `pnputil.exe` write in the ANSI code page — 1252 on
-//!   both — so "für" arrives as `f\xFCr`, which the OEM code page reads as
-//!   "f³r";
-//! - `sfc.exe` writes UTF-16LE;
-//! - `netsh.exe`, and PowerShell once [`crate::utils::cmd::run_powershell`] has
-//!   told it to, write UTF-8.
-//!
-//! Decoding all of it as UTF-8 turned every umlaut the first group printed into
-//! U+FFFD, so no German keyword containing one could ever match, and a line
-//! reader gave up at the first such line and dropped the rest of the output.
-//!
-//! The rule here: UTF-16LE when the bytes look like it, otherwise each line as
-//! UTF-8 when it is valid UTF-8 and in the tool's [`CodePage`] when it is not.
-//! Text in either code page with a byte above 0x7F is almost never valid
-//! UTF-8, so the two cannot be mistaken for each other in practice.
+//! Decode child-process output bytes (UTF-16LE, UTF-8, or OEM/ANSI code page).
 
 use super::progress::percent;
 
-/// The code page a tool writes into a pipe when its text is neither UTF-8
-/// nor UTF-16.
+/// Code page a console tool writes into a pipe when not UTF-8 or UTF-16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodePage {
     Oem,
@@ -33,7 +10,6 @@ pub enum CodePage {
 }
 
 impl CodePage {
-    /// The one `program` writes in, by its file name.
     pub fn of(program: &str) -> Self {
         let name = program.rsplit(['\\', '/']).next().unwrap_or(program);
         let stem = name.split('.').next().unwrap_or(name);
@@ -45,13 +21,12 @@ impl CodePage {
     }
 }
 
-/// Decode a complete output buffer, line endings included, from a tool that
-/// writes in the OEM code page.
+/// Decode a complete output buffer using the OEM code page for non-UTF-8 lines.
 pub fn decode_output(bytes: &[u8]) -> String {
     decode_output_in(bytes, CodePage::Oem)
 }
 
-/// Decode a complete output buffer, line endings included.
+/// Decode a complete output buffer using `page` for non-UTF-8, non-UTF-16 lines.
 pub fn decode_output_in(bytes: &[u8], page: CodePage) -> String {
     if looks_like_utf16le(bytes) {
         return decode_utf16le(bytes);
@@ -65,11 +40,7 @@ pub fn decode_output_in(bytes: &[u8], page: CodePage) -> String {
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// Splits a stream of output bytes into decoded lines as they arrive.
-///
-/// The encoding is settled once enough bytes arrive to distinguish UTF-16LE
-/// from a byte encoding, because a UTF-16 stream has to be split on the
-/// two-byte newline rather than on every `0x0A`.
+/// Splits a stream of output bytes into decoded lines, locking UTF-16LE once distinguishable.
 #[derive(Debug)]
 pub struct LineDecoder {
     utf16: Option<bool>,
@@ -88,7 +59,6 @@ impl LineDecoder {
         Self::default()
     }
 
-    /// Build a line decoder using `page` for non-UTF-8, non-UTF-16 byte lines.
     pub fn with_code_page(page: CodePage) -> Self {
         Self {
             utf16: None,
@@ -97,8 +67,6 @@ impl LineDecoder {
         }
     }
 
-    /// Feed the next chunk and take every line it completed, without its line
-    /// ending.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.pending.extend_from_slice(chunk);
         if self.utf16.is_none() {
@@ -132,7 +100,6 @@ impl LineDecoder {
         lines
     }
 
-    /// The last line, when the output did not end with a newline.
     pub fn finish(mut self) -> Option<String> {
         if self.pending.is_empty() {
             return None;
@@ -144,36 +111,23 @@ impl LineDecoder {
         Some(self.decode_line(&rest))
     }
 
-    /// The progress the line still being written shows right now.
-    ///
-    /// SFC draws its progress into one line, ending every update with a
-    /// carriage return and the line itself only at 100 %. Split on newlines
-    /// alone, none of it arrived before SFC had finished. This is the last
-    /// finished redraw that carries a percentage; what follows the last
-    /// carriage return can stop mid-word, where a 4 KB block of SFC's output
-    /// ended.
     pub fn progress(&self) -> Option<String> {
         let utf16 = self.utf16?;
         let mut start = self.pending.len().saturating_sub(PROGRESS_TAIL);
         if utf16 {
             start += start % 2;
-        } else if start > 0 {
-            // Advance past any UTF-8 continuation bytes so slicing into the
-            // middle of a multi-byte character never forces an OEM fallback.
-            while start < self.pending.len() && (self.pending[start] & 0xC0) == 0x80 {
+        } else {
+            while start > 0 && start < self.pending.len() && (self.pending[start] & 0xC0) == 0x80 {
                 start += 1;
             }
         }
-        let mut tail = &self.pending[start..];
+        let tail = &self.pending[start..];
         let text = if utf16 {
             decode_utf16le(tail)
         } else {
-            // Only complete redraws before the last `\r` are inspected; trim
-            // after the last `\r` so a partial UTF-8 character at the end of a
-            // pipe read does not invalidate UTF-8 decoding of earlier redraws.
+            // Trim after the last `\r` so a split UTF-8 char doesn't taint earlier redraws.
             let last_cr = tail.iter().rposition(|&b| b == b'\r')?;
-            tail = &tail[..=last_cr];
-            decode_byte_line(tail, self.page)
+            decode_byte_line(&tail[..=last_cr], self.page)
         };
         text.rsplit('\r')
             .skip(1)
@@ -192,12 +146,8 @@ impl LineDecoder {
     }
 }
 
-/// How much of an unfinished line [`LineDecoder::progress`] looks at: the
-/// newest few redraws, not the thousand before them.
 const PROGRESS_TAIL: usize = 1024;
 
-/// What a console shows of a line: the last thing written over it after a
-/// carriage return. A line DISM redrew a thousand times is its final bar.
 fn shown(text: &str) -> &str {
     let text = text.trim_end_matches('\r');
     text.rsplit('\r')
@@ -205,13 +155,8 @@ fn shown(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Streaming UTF-16LE classification: delays committing to `Some(false)`
-/// until enough evidence arrives (UTF-8 BOM, a NUL code unit, an unambiguous
-/// byte-encoded line break, or 256 buffered bytes) so small initial chunks of
-/// non-Latin UTF-16LE text (Cyrillic, Greek, CJK, Czech, Gurmukhi, Malayalam)
-/// without ASCII bytes do not lock in as byte-encoded — even when individual
-/// UTF-16LE code units contain `0x0A` or `0x0D` (e.g. CJK `'上'`/`'不'`,
-/// Czech `'č'`, Gurmukhi `U+0Axx`, Malayalam `U+0Dxx`).
+/// Delay committing to byte mode until enough evidence arrives so small
+/// non-Latin UTF-16LE chunks do not lock in as OEM/ANSI.
 fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return Some(true);
@@ -241,44 +186,24 @@ fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
     None
 }
 
-/// Whether a short (< 256-byte) buffer without any `[xx, 0x00]` UTF-16LE unit
-/// shows an unambiguous byte-encoded line break (`\r\n`, `\n`, or a `\r`
-/// progress redraw) rather than `0x0A`/`0x0D` bytes inside non-Latin UTF-16LE
-/// code units.
+/// True if a short buffer without `[xx, 0x00]` units shows an unambiguous byte-stream break.
 fn looks_like_byte_stream_break(bytes: &[u8], units: &[[u8; 2]]) -> bool {
-    // Genuine byte-encoded console output does not contain NUL or C0/DEL
-    // control bytes outside `\t`, `\n`, `\r`, whereas non-Latin UTF-16LE
-    // frequently does (e.g. Czech `'č'` = `[0x0D, 0x01]`, Cyrillic `0x04`,
-    // CJK `'一'` = `[0x00, 0x4E]`, Gurmukhi/Malayalam `U+0A01..U+0A1F` /
-    // `U+0D01..U+0D1F`).
     if bytes
         .iter()
         .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
     {
         return false;
     }
-
-    // Pure Gurmukhi/Gujarati (`U+0Axx`, high byte `0x0A`) or Malayalam/Sinhala
-    // (`U+0Dxx`, high byte `0x0D`) puts `0x0A`/`0x0D` in every odd byte.
-    // (`U+0A0D` is unassigned in Unicode, so `[0x0D, 0x0A]` is CRLF, not U+0A0D.)
+    // Exclude pure high-byte 0x0A/0x0D scripts (Gurmukhi/Gujarati/Malayalam/Sinhala);
+    // U+0A0D is unassigned so `[0x0D, 0x0A]` is genuine CRLF.
     let all_hi_lf = !units.is_empty() && units.iter().all(|u| u[1] == b'\n' && u[0] != b'\r');
     let all_hi_cr = !units.is_empty() && units.iter().all(|u| u[1] == b'\r');
     if all_hi_lf || all_hi_cr {
         return false;
     }
-
-    // 1. `\r\n` (CRLF): `[0x0D, 0x0A]` at an even offset is unassigned `U+0A0D`,
-    //    and pure Malayalam (`all_hi_cr`) was excluded above.
     if bytes.windows(2).any(|w| w == b"\r\n") {
         return true;
     }
-
-    // 2. LF-only line (`\n` without `\r\n`): require at least 2 bytes without
-    //    bare `\r` before `\n`. An odd-offset `\n` cannot be CJK `[0x0A, hi]`
-    //    and pure Gurmukhi (`all_hi_lf`) was excluded above; an even-offset
-    //    `\n` must look like genuine byte text (UTF-8 or predominantly ASCII
-    //    OEM/ANSI) and either terminate the buffer or close a long (>= 12 byte)
-    //    line so embedded CJK `[0x0A, 0x4E]` (`'上'`) does not lock byte mode.
     let mut start = 0;
     while let Some(rel) = bytes[start..].iter().position(|&b| b == b'\n') {
         let lf = start + rel;
@@ -293,30 +218,20 @@ fn looks_like_byte_stream_break(bytes: &[u8], units: &[[u8; 2]]) -> bool {
         }
         start = lf + 1;
     }
-
-    // 3. Bare `\r` (without `\n`): `LineDecoder::push` never emits lines on
-    //    `\r`; only `progress()` uses it, and only when a percentage precedes
-    //    `\r`. Requiring a percentage before `\r` avoids locking on CJK `'不'`
-    //    (`[0x0D, 0x4E]`, e.g. `"不能"`, `"找不到"`) or Malayalam (`U+0Dxx`).
+    // Require a percentage before bare `\r` to avoid locking on CJK `[0x0D, hi]`.
     if let Some(last_cr) = bytes.iter().rposition(|&b| b == b'\r')
         && last_cr >= 2
         && percent(&String::from_utf8_lossy(&bytes[..last_cr])).is_some()
     {
         return true;
     }
-
     false
 }
 
-/// Whether a single LF-delimited slice looks like genuine byte-encoded text
-/// (UTF-8 or single-byte OEM/ANSI) rather than raw UTF-16LE code units.
 fn looks_like_byte_line(line: &[u8]) -> bool {
     if std::str::from_utf8(line).is_ok() {
         return true;
     }
-    // Single-byte OEM/ANSI lines (CP850/CP437/CP1252) are predominantly
-    // printable ASCII with occasional high bytes (umlauts, etc.), unlike raw
-    // CJK UTF-16LE which mixes high bytes densely.
     let ascii_printable = line
         .iter()
         .filter(|&&b| (0x20..=0x7E).contains(&b) || b == b'\t')
@@ -324,16 +239,7 @@ fn looks_like_byte_line(line: &[u8]) -> bool {
     line.len() >= 4 && ascii_printable * 4 >= line.len() * 3
 }
 
-/// Whether `bytes` are UTF-16LE text: a byte order mark, or, among the first
-/// code units, one whose high byte is zero and whose low byte is not, which
-/// is what a line end, a space or a digit looks like in it. Text in a byte
-/// encoding has no NUL bytes at all.
-///
-/// Most of the units had to look so once. That holds for Latin text only:
-/// in Russian, Greek, Chinese, Japanese or Korean just the spaces, digits
-/// and line ends do, SFC's output was read as bytes, and its repair log
-/// showed empty lines and no percentage for as long as it ran (#277). A
-/// unit that is all zero is no text in either encoding.
+/// True for BOM or non-zero `[xx, 0x00]` units without any `[0x00, 0x00]` unit.
 fn looks_like_utf16le(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return true;
@@ -364,7 +270,6 @@ fn decode_byte_line(line: &[u8], page: CodePage) -> String {
     }
 }
 
-/// Decode bytes in the system's OEM or ANSI code page.
 #[cfg(windows)]
 fn code_page_to_string(bytes: &[u8], page: CodePage) -> String {
     use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, MultiByteToWideChar};
@@ -373,16 +278,13 @@ fn code_page_to_string(bytes: &[u8], page: CodePage) -> String {
         CodePage::Oem => CP_OEMCP,
         CodePage::Ansi => CP_ACP,
     };
-
     let Ok(len) = i32::try_from(bytes.len()) else {
         return String::from_utf8_lossy(bytes).into_owned();
     };
     if len == 0 {
         return String::new();
     }
-    // SAFETY: the input pointer and length describe `bytes`; the first call
-    // writes nothing and returns the number of UTF-16 units needed, the second
-    // writes at most that many into a buffer of exactly that size.
+    // SAFETY: first call queries required UTF-16 length; second writes into exact-sized buffer.
     unsafe {
         let needed =
             MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);

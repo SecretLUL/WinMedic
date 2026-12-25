@@ -1,38 +1,16 @@
 //! Windows service inspection, scoped stop/work/restart, verified re-enable,
 //! and ensure-running lifecycle management.
-//!
-//! `sc query` reports whether a service is running, never how it starts, so a
-//! check that looked for "disabled" in its output could not fire: a disabled
-//! Windows Update or VSS service went unreported on every machine. `sc qc`
-//! does report the start type, and as a number — its field names are the same
-//! in every display language and the number is the value Windows stores, so
-//! nothing here depends on the language.
-//!
-//! All service mutations go through three cohesive entry points so every module
-//! shares the same `auto_restart_services` policy enforcement, command
-//! timeouts, dependent handling, and read-back verification:
-//! - [`with_stopped_services`]: scoped stop-work-restart with synchronous
-//!   restart on both `Ok` and `Err` (and a drop safety net only for async
-//!   cancellation).
-//! - [`enable_service`]: `sc config` -> `sc qc` start-type read-back ->
-//!   conditional `net start` -> `sc query` state read-back.
-//! - [`ensure_running`]: `sc qc` check -> `sc query` check -> conditional
-//!   `net start` -> `sc query` read-back (with optional `START_PENDING`
-//!   polling).
+//! Uses numeric `sc qc` / `sc query` fields so checks are locale-independent.
 
 use crate::utils::cmd::{CmdOutput, CommandRunner};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `START_TYPE` 2: Windows starts the service at boot.
 pub const SERVICE_AUTO_START: u32 = 2;
-/// `START_TYPE` 3: Manual / on-demand start (`SERVICE_DEMAND_START`).
 pub const SERVICE_DEMAND_START: u32 = 3;
-/// `START_TYPE` 4: the service cannot be started, not even on demand.
 pub const SERVICE_DISABLED: u32 = 4;
 
-/// Start type configured via `sc.exe config <service> start= ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
     Auto,
@@ -49,8 +27,6 @@ impl StartMode {
         }
     }
 
-    /// The `Start` value Windows stores in the registry; a delayed start is 2
-    /// as well, with `DelayedAutostart` 1 beside it.
     pub fn start_value(self) -> u64 {
         match self {
             StartMode::Auto | StartMode::DelayedAuto => u64::from(SERVICE_AUTO_START),
@@ -67,57 +43,37 @@ impl StartMode {
     }
 }
 
-/// Timeout for fast `sc.exe` read-only queries (`query`, `qc`, `enumdepend`).
 const SC_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
-/// Timeout for `sc.exe config`.
 const SC_CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
-/// Timeout for `net.exe stop` and `net.exe start`.
 const NET_SERVICE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The `START_TYPE` number in `sc qc` output.
 pub fn parse_start_type(sc_qc_output: &str) -> Option<u32> {
     parse_numeric_field(sc_qc_output, "START_TYPE")
 }
 
-/// `STATE` numbers `sc query` prints, the same in every language.
 pub const SERVICE_STOPPED: u32 = 1;
 pub const SERVICE_START_PENDING: u32 = 2;
 pub const SERVICE_RUNNING: u32 = 4;
 
-/// Whether a numeric `sc query` `STATE` represents a running or starting
-/// service.
 pub fn is_running_state(state: u32) -> bool {
     matches!(state, SERVICE_RUNNING | SERVICE_START_PENDING)
 }
 
-/// The `STATE` number in `sc query` output.
 pub fn parse_state(sc_query_output: &str) -> Option<u32> {
     parse_numeric_field(sc_query_output, "STATE")
 }
 
-/// `TYPE` numbers `sc qc` prints, in hex: a kernel driver and a file system
-/// driver. Win32 services have 0x10 and up.
 pub const SERVICE_KERNEL_DRIVER: u32 = 0x1;
 pub const SERVICE_FILE_SYSTEM_DRIVER: u32 = 0x2;
-
-/// `WIN32_EXIT_CODE` 1077: not started since Windows started.
 pub const ERROR_SERVICE_NEVER_STARTED: u32 = 1077;
-/// `WIN32_EXIT_CODE` 1068: a service it depends on did not start. Windows
-/// sets it whether it started the service at boot or someone did by hand
-/// (seen in Windows Sandbox).
 pub const ERROR_SERVICE_DEPENDENCY_FAIL: u32 = 1068;
+pub const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
-/// What `sc qc` says about a service, its display name in the display
-/// language.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub service_type: u32,
-    /// `START_TYPE`, a number in every display language; `None` when `sc`
-    /// printed none.
     pub start_type: Option<u32>,
     pub display_name: String,
-    /// The services it depends on (`DependOnService`); groups, which `sc`
-    /// prints with a `+`, are left out.
     pub dependencies: Vec<String>,
 }
 
@@ -130,13 +86,10 @@ impl ServiceConfig {
     }
 }
 
-/// The fields of `sc` output: `KEY : value`, and the lines that continue a
-/// list as ` : value` under it, with an empty key.
 fn fields(output: &str) -> impl Iterator<Item = (&str, &str)> {
-    output.lines().filter_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        Some((key.trim(), value.trim()))
-    })
+    output
+        .lines()
+        .filter_map(|line| line.split_once(':').map(|(k, v)| (k.trim(), v.trim())))
 }
 
 fn parse_first_u32(value: &str) -> Option<u32> {
@@ -144,18 +97,11 @@ fn parse_first_u32(value: &str) -> Option<u32> {
 }
 
 fn parse_numeric_field(output: &str, field_name: &str) -> Option<u32> {
-    fields(output).find_map(|(key, value)| {
-        (key == field_name)
-            .then_some(value)
-            .and_then(parse_first_u32)
-    })
+    fields(output).find_map(|(k, v)| (k == field_name).then_some(v).and_then(parse_first_u32))
 }
 
-/// The configuration in `sc qc` output, or `None` when it holds none (the
-/// service is not installed, or `sc` was refused).
 pub fn parse_config(sc_qc_output: &str) -> Option<ServiceConfig> {
-    let mut service_type = None;
-    let mut start_type = None;
+    let (mut service_type, mut start_type) = (None, None);
     let mut display_name = String::new();
     let mut dependencies = Vec::new();
     let mut in_dependencies = false;
@@ -188,7 +134,6 @@ pub fn parse_config(sc_qc_output: &str) -> Option<ServiceConfig> {
     })
 }
 
-/// A service as `sc query type= service state= all` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceStatus {
     pub name: String,
@@ -197,7 +142,6 @@ pub struct ServiceStatus {
     pub exit_code: u32,
 }
 
-/// Every service in `sc query` output, which lists one or many.
 pub fn parse_status_list(sc_query_output: &str) -> Vec<ServiceStatus> {
     let mut services: Vec<ServiceStatus> = Vec::new();
     for (key, value) in fields(sc_query_output) {
@@ -223,8 +167,6 @@ pub fn parse_status_list(sc_query_output: &str) -> Vec<ServiceStatus> {
     services
 }
 
-/// Run `sc.exe <subcommand> <service>`, returning `Ok(None)` only when Windows
-/// reports exit code 1060 (`ERROR_SERVICE_DOES_NOT_EXIST`).
 async fn run_sc_query(
     runner: &dyn CommandRunner,
     subcommand: &str,
@@ -257,9 +199,6 @@ async fn run_sc_query(
     Ok(Some(out.stdout))
 }
 
-/// Whether the service runs, is stopped, ..., or `None` when `sc query` did
-/// not say. `net start` and `net stop` report in the display language, and
-/// `net stop` of a service that is not running fails with exit code 2.
 pub async fn state(runner: &dyn CommandRunner, service: &str) -> Result<Option<u32>, String> {
     let out = runner
         .run("sc.exe", &["query", service], SC_QUERY_TIMEOUT)
@@ -267,10 +206,6 @@ pub async fn state(runner: &dyn CommandRunner, service: &str) -> Result<Option<u
     Ok(parse_state(&out.stdout))
 }
 
-/// Query a single service's numeric state and `WIN32_EXIT_CODE` via
-/// `sc.exe query <service>`. Returns `Ok(None)` only when Windows reports that
-/// the service does not exist (exit code 1060). Any other non-zero exit code
-/// or a zero exit without a `STATE` field returns `Err`.
 pub async fn status(
     runner: &dyn CommandRunner,
     service: &str,
@@ -284,27 +219,18 @@ pub async fn status(
     {
         return Ok(Some(svc_status));
     }
-    if let Some(st) = parse_state(&stdout) {
-        return Ok(Some(ServiceStatus {
-            name: service.to_string(),
-            display_name: String::new(),
-            state: st,
-            exit_code: 0,
-        }));
-    }
-    Err(format!(
-        "sc query '{service}' succeeded but reported no STATE"
-    ))
+    parse_state(&stdout)
+        .map(|state| {
+            Some(ServiceStatus {
+                name: service.to_string(),
+                display_name: String::new(),
+                state,
+                exit_code: 0,
+            })
+        })
+        .ok_or_else(|| format!("sc query '{service}' succeeded but reported no STATE"))
 }
 
-/// `ERROR_SERVICE_DOES_NOT_EXIST` (1060): `sc qc` exit code when a service is
-/// not installed on this Windows edition.
-pub const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
-
-/// The service's start type, or `Ok(None)` when Windows reports that the
-/// service does not exist (`sc qc` exit code 1060). Any other non-zero exit
-/// code (such as 5 Access Denied or 1722 RPC server unavailable) or a zero
-/// exit without a `START_TYPE` field returns `Err`.
 pub async fn start_type(runner: &dyn CommandRunner, service: &str) -> Result<Option<u32>, String> {
     let Some(stdout) = run_sc_query(runner, "qc", service).await? else {
         return Ok(None);
@@ -314,13 +240,9 @@ pub async fn start_type(runner: &dyn CommandRunner, service: &str) -> Result<Opt
         .ok_or_else(|| format!("sc qc '{service}' succeeded but reported no START_TYPE"))
 }
 
-/// `sc enumdepend`'s buffer in bytes, room for any number of services: one
-/// too small fails with exit code 234 instead of listing them.
+// Large buffer prevents exit 234 (ERROR_MORE_DATA) on services with many dependents.
 const ENUMDEPEND_BUFFER: &str = "65536";
 
-/// The services that depend on `service`, directly or not, and are not
-/// stopped, in the order they have to be stopped: `sc enumdepend` lists the
-/// one that starts last first.
 pub async fn running_dependents(
     runner: &dyn CommandRunner,
     service: &str,
@@ -344,34 +266,20 @@ pub async fn running_dependents(
         .collect())
 }
 
-/// Policy options for [`with_stopped_services`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopedStopPolicy {
-    /// Setting "Restart services automatically". When `false`,
-    /// [`with_stopped_services`] refuses immediately without executing any
-    /// commands.
     pub auto_restart_services: bool,
-    /// When `true`, check `sc qc` before stopping and abort if any target
-    /// service is missing or disabled (`START_TYPE 4`).
     pub require_enabled: bool,
 }
 
-/// Outcome of synchronously restarting all services stopped during a scoped
-/// operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartOutcome {
-    /// Every stopped service returned to `SERVICE_RUNNING` or
-    /// `SERVICE_START_PENDING` (or no services had been stopped).
     AllRunning,
-    /// Restart ran, but these services were not running on `sc query`
-    /// read-back: `(service_name, state)`.
     NotRunning(Vec<(String, Option<u32>)>),
-    /// Restart ran for all stopped services, but state read-back failed.
     VerifyFailed(String),
 }
 
 impl RestartOutcome {
-    /// Format a list of `(service, state)` entries for user-facing messages.
     pub fn format_not_running(not_running: &[(String, Option<u32>)]) -> String {
         not_running
             .iter()
@@ -380,8 +288,6 @@ impl RestartOutcome {
             .join(", ")
     }
 
-    /// Format a truthful restart summary to append to an error returned after
-    /// stopping services.
     pub fn error_note(&self, restarted_ok: &str, restart_hint: &str, verify_hint: &str) -> String {
         match self {
             Self::AllRunning => restarted_ok.to_string(),
@@ -396,45 +302,34 @@ impl RestartOutcome {
     }
 }
 
-/// Output of [`with_stopped_services`] when the work closure succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedStopOutput<T> {
     pub value: T,
     pub restart: RestartOutcome,
 }
 
-/// Structured failure from [`with_stopped_services`].
-///
-/// Whenever at least one service was stopped before failure, `restart` has
-/// already been awaited synchronously inline (never detached on drop).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopedStopError<E> {
-    /// `auto_restart_services` was `false`; zero commands were executed.
     RestartDisallowed,
-    /// Pre-check (`require_enabled`) found that `service` is not installed.
     NotInstalled(String),
-    /// Pre-check (`require_enabled`) found that `service` is disabled.
     Disabled(String),
-    /// Pre-check (`sc qc`) failed before any service was stopped.
-    ConfigQueryFailed { service: String, error: String },
-    /// Stopping a service (or a running dependent) failed; all services
-    /// already stopped were synchronously restarted inline.
+    ConfigQueryFailed {
+        service: String,
+        error: String,
+    },
     StopFailed {
         error: String,
         restart: RestartOutcome,
     },
-    /// The caller's work closure returned `Err(error)`; all stopped services
-    /// were synchronously restarted inline.
-    WorkFailed { error: E, restart: RestartOutcome },
+    WorkFailed {
+        error: E,
+        restart: RestartOutcome,
+    },
 }
 
-/// Internal cancellation safety net held on the stack of
-/// [`with_stopped_services`]. Normal `Ok` and `Err` paths ALWAYS call
-/// [`Self::restart_sync`] inline and disarm the guard before returning; `Drop`
-/// only fires if the caller's future is cancelled mid-flight.
+// Normal Ok/Err paths call `restart_sync` inline; `Drop` only runs on async cancellation.
 struct StartAgain {
     runner: Arc<dyn CommandRunner>,
-    /// In the order they were stopped.
     stopped: Vec<String>,
     armed: bool,
 }
@@ -448,10 +343,7 @@ impl StartAgain {
         }
     }
 
-    /// `net stop` for `service` and a check that it stopped, after the same
-    /// for each service that depends on it and runs. Left to `net stop`,
-    /// those are asked about first (J/N), and with its input on NUL it reads
-    /// no answer and stops nothing.
+    // Stop dependents explicitly because `net stop` prompts (Y/N) on stdin, which is NUL.
     async fn stop(&mut self, service: &str) -> Result<(), String> {
         for dependent in running_dependents(&*self.runner, service).await? {
             let st = self.stop_one(&dependent.name).await?;
@@ -469,8 +361,6 @@ impl StartAgain {
         Ok(())
     }
 
-    /// `net stop`, then the state. Recorded first, so that a service that
-    /// stops only halfway is started again too.
     async fn stop_one(&mut self, service: &str) -> Result<Option<u32>, String> {
         self.stopped.push(service.to_string());
         let _ = self
@@ -480,11 +370,6 @@ impl StartAgain {
         state(&*self.runner, service).await
     }
 
-    /// Synchronously `net start` every stopped service in reverse stop order
-    /// (last stopped first) and verify each state via `sc query`. A service
-    /// leaves the list only once both are through, so that a cancellation in
-    /// the middle of its `net start` still has `Drop` start it again. Disarms
-    /// `Drop` unconditionally on completion.
     async fn restart_sync(mut self) -> RestartOutcome {
         let mut not_running = Vec::new();
         let mut verify_error: Option<String> = None;
@@ -496,16 +381,9 @@ impl StartAgain {
             let read_back = state(&*self.runner, &service).await;
             self.stopped.pop();
             match read_back {
-                Ok(st) => {
-                    if !st.is_some_and(is_running_state) {
-                        not_running.push((service, st));
-                    }
-                }
-                Err(err) => {
-                    if verify_error.is_none() {
-                        verify_error = Some(err);
-                    }
-                }
+                Ok(st) if !st.is_some_and(is_running_state) => not_running.push((service, st)),
+                Err(err) if verify_error.is_none() => verify_error = Some(err),
+                _ => {}
             }
         }
         self.armed = false;
@@ -542,24 +420,7 @@ impl Drop for StartAgain {
     }
 }
 
-/// Run `work` while `services` (and their running dependents) are stopped,
-/// then synchronously await restarting all stopped services on BOTH `Ok` and
-/// `Err` paths.
-///
-/// 1. Enforces `policy.auto_restart_services` before executing any command.
-/// 2. Optionally checks `sc qc` (`policy.require_enabled`) to reject missing
-///    or disabled services up front.
-/// 3. Stops each service in `services` (stopping its running dependents first
-///    in `sc enumdepend` order) and verifies `SERVICE_STOPPED` via `sc query`.
-///    On any stop failure, already-stopped services are synchronously restarted
-///    before returning [`ScopedStopError::StopFailed`].
-/// 4. Executes `work()`.
-/// 5. Synchronously restarts every stopped service in LIFO order and verifies
-///    running state via `sc query`, whether `work()` returned `Ok` or `Err`.
-///
-/// If the returned future is cancelled (dropped while awaiting), the internal
-/// guard hands recovery of any still-stopped services to the Tokio runtime so
-/// [`started_again`] can wait for them on shutdown.
+/// Stop `services` (and running dependents), run `work`, then synchronously restart them in LIFO order.
 pub async fn with_stopped_services<T, E, F, Fut>(
     runner: Arc<dyn CommandRunner>,
     services: &[&str],
@@ -573,7 +434,6 @@ where
     if !policy.auto_restart_services {
         return Err(ScopedStopError::RestartDisallowed);
     }
-
     if policy.require_enabled {
         for &svc in services {
             match start_type(&*runner, svc).await {
@@ -591,7 +451,6 @@ where
             }
         }
     }
-
     let mut guard = StartAgain::new(runner);
     for &svc in services {
         if let Err(error) = guard.stop(svc).await {
@@ -599,104 +458,66 @@ where
             return Err(ScopedStopError::StopFailed { error, restart });
         }
     }
-
     match work().await {
-        Ok(value) => {
-            let restart = guard.restart_sync().await;
-            Ok(ScopedStopOutput { value, restart })
-        }
-        Err(error) => {
-            let restart = guard.restart_sync().await;
-            Err(ScopedStopError::WorkFailed { error, restart })
-        }
+        Ok(value) => Ok(ScopedStopOutput {
+            value,
+            restart: guard.restart_sync().await,
+        }),
+        Err(error) => Err(ScopedStopError::WorkFailed {
+            error,
+            restart: guard.restart_sync().await,
+        }),
     }
 }
 
-/// The tasks in which a cancelled [`with_stopped_services`] starts its
-/// services again.
 static STARTING_AGAIN: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
     std::sync::Mutex::new(Vec::new());
-
-/// How long [`started_again`] is given where WinMedic is about to end: each
-/// `net start` gets 30 seconds, and the update repairs stop three services
-/// and the ones that depend on them.
 pub const START_AGAIN_LIMIT: Duration = Duration::from_secs(120);
 
-/// Wait, at most `limit`, until the services a repair left stopped when it
-/// was cancelled have been started again.
-///
-/// A cancelled repair can only hand that work to the runtime in `Drop`. When
-/// the program ends right after — Ctrl+C in a headless run, the window closing
-/// — the runtime is gone within milliseconds, the task is dropped with it and
-/// its `net.exe` ended: the update services or the print queue stayed stopped
-/// until Windows restarted. Whoever ends the program waits here first.
+/// Wait up to `limit` for restart tasks spawned by cancelled `with_stopped_services` calls.
 pub async fn started_again(limit: Duration) {
     let pending = STARTING_AGAIN
         .lock()
         .map(|mut pending| std::mem::take(&mut *pending))
         .unwrap_or_default();
-    let all = async {
+    let _ = tokio::time::timeout(limit, async {
         for task in pending {
             let _ = task.await;
         }
-    };
-    let _ = tokio::time::timeout(limit, all).await;
+    })
+    .await;
 }
 
-/// Whether [`enable_service`] should start the service after verifying its new
-/// start type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartAfterEnable {
-    /// Only re-enable the start type; do not start the service.
     Skip,
-    /// Start the service if `auto_restart_services` is `true`, otherwise skip
-    /// starting due to user policy.
     IfAllowed(bool),
 }
 
-/// Outcome of the conditional start step in [`enable_service`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnableStartOutcome {
-    /// Caller passed [`StartAfterEnable::Skip`].
     NotRequested,
-    /// Starting was skipped because `auto_restart_services` was `false`.
     SkippedByPolicy,
-    /// `net start` ran and `sc query` confirmed `SERVICE_RUNNING` or
-    /// `SERVICE_START_PENDING`.
     Running(u32),
-    /// `net start` ran, but `sc query` reported the service is not running.
     NotRunning(Option<u32>),
-    /// `net start` ran, but `sc query` failed.
     StateUnverified(String),
 }
 
-/// Verified outcome of [`enable_service`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnableOutcome {
-    /// Verified non-disabled `START_TYPE` read back via `sc qc`.
     pub start_type: u32,
-    /// Outcome of the conditional start + state read-back.
     pub start: EnableStartOutcome,
 }
 
-/// Failure during [`enable_service`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnableError {
-    /// `sc config` failed to execute or returned non-zero.
     ConfigFailed(String),
-    /// `sc qc` read-back failed (e.g. Access Denied, RPC error, or no
-    /// `START_TYPE` field).
     ReadbackFailed(String),
-    /// `sc qc` read-back reported exit 1060 (service not installed).
     ServiceMissing,
-    /// `sc config` succeeded, but `sc qc` still reports `SERVICE_DISABLED`.
     StillDisabled,
 }
 
-/// Re-enable a service with verified read-back before any start attempt:
-/// `sc config <service> start= <mode>` -> `sc qc <service>` start-type
-/// read-back -> conditional `net start <service>` -> `sc query <service>`
-/// state read-back.
+/// Re-enable a service: `sc config` -> `sc qc` read-back -> conditional `net start` -> `sc query` read-back.
 pub async fn enable_service(
     runner: &dyn CommandRunner,
     service: &str,
@@ -720,14 +541,12 @@ pub async fn enable_service(
             "sc config {service} failed: {detail}"
         )));
     }
-
     let verified_start_type = match start_type(runner, service).await {
         Ok(Some(SERVICE_DISABLED)) => return Err(EnableError::StillDisabled),
         Ok(Some(st)) => st,
         Ok(None) => return Err(EnableError::ServiceMissing),
         Err(err) => return Err(EnableError::ReadbackFailed(err)),
     };
-
     let start = match start_after {
         StartAfterEnable::Skip => EnableStartOutcome::NotRequested,
         StartAfterEnable::IfAllowed(false) => EnableStartOutcome::SkippedByPolicy,
@@ -742,96 +561,63 @@ pub async fn enable_service(
             }
         }
     };
-
     Ok(EnableOutcome {
         start_type: verified_start_type,
         start,
     })
 }
 
-/// How [`ensure_running`] enforces `auto_restart_services`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartPolicy {
-    /// Starting a stopped service is permitted (`auto_restart_services == true`).
     AllowStart,
-    /// Starting is disallowed (`auto_restart_services == false`); refuse
-    /// immediately before querying Windows.
     DisallowImmediate,
-    /// Starting is disallowed (`auto_restart_services == false`), but an
-    /// already-running service succeeds without calling `net start`.
     AllowOnlyIfAlreadyRunning,
 }
 
-/// Polling configuration when waiting for `SERVICE_START_PENDING` to settle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartPoll {
-    /// Maximum additional `sc query` polls while state is
-    /// `SERVICE_START_PENDING`. `0` accepts `SERVICE_START_PENDING` without
-    /// waiting.
     pub max_polls: usize,
-    /// Delay between polls.
     pub interval: Duration,
 }
 
 impl StartPoll {
-    /// Accept `SERVICE_RUNNING` or `SERVICE_START_PENDING` immediately.
     pub const IMMEDIATE: Self = Self {
         max_polls: 0,
         interval: Duration::ZERO,
     };
-
-    /// Poll up to 20 times every 500 ms (10 seconds max) until the service
-    /// leaves `SERVICE_START_PENDING`.
     pub const WAIT_RUNNING: Self = Self {
         max_polls: 20,
         interval: Duration::from_millis(500),
     };
 }
 
-/// Options for [`ensure_running`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnsureRunningOptions {
     pub policy: RestartPolicy,
     pub poll: StartPoll,
 }
 
-/// Successful outcome of [`ensure_running`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnsureRunningOutcome {
-    /// Service was already running (or settled to running from
-    /// `SERVICE_START_PENDING`); `net start` was not called.
     AlreadyRunning(ServiceStatus),
-    /// Service was started via `net start` and verified running via `sc query`.
     Started(ServiceStatus),
 }
 
-/// Failure during [`ensure_running`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnsureRunningError {
-    /// `auto_restart_services` is `false` and starting is required (or
-    /// disallowed up front).
     RestartDisallowed,
-    /// Service is not installed (`sc qc` / `sc query` exit 1060).
     NotInstalled,
-    /// Service is disabled (`START_TYPE 4`).
     Disabled,
-    /// Pre-start `sc qc` or `sc query` failed.
     QueryFailed(String),
-    /// Invoking `net.exe start` failed at the runner layer.
     StartCommandError(String),
-    /// Post-start `sc query` verification failed.
     VerifyFailed(String),
-    /// Service disappeared (exit 1060) on post-start `sc query`.
     Disappeared,
-    /// `net start` ran, but post-start `sc query` confirmed the service is not
-    /// running.
     DidNotStart {
         status: ServiceStatus,
         start_output: CmdOutput,
     },
 }
 
-/// Format optional failure detail from a `net.exe start` [`CmdOutput`].
 pub fn format_start_output_detail(start_output: &CmdOutput) -> String {
     if start_output.success {
         return String::new();
@@ -873,16 +659,7 @@ async fn poll_while_starting(
     current
 }
 
-/// Ensure a non-disabled Windows service is running:
-/// 1. Enforces `options.policy` (`DisallowImmediate` returns before any command).
-/// 2. Checks `sc qc` (`start_type`): rejects missing or `SERVICE_DISABLED`.
-/// 3. Checks `sc query` (`status`): if already running (settling
-///    `SERVICE_START_PENDING` when `options.poll.max_polls > 0`), returns
-///    [`EnsureRunningOutcome::AlreadyRunning`] without calling `net start`.
-/// 4. If stopped and `policy == AllowOnlyIfAlreadyRunning`, returns
-///    [`EnsureRunningError::RestartDisallowed`].
-/// 5. Starts via `net.exe start <service>`, reads back via `sc.exe query`, and
-///    polls while `SERVICE_START_PENDING` per `options.poll`.
+/// Ensure a non-disabled service is running, respecting `options.policy` and `options.poll`.
 pub async fn ensure_running(
     runner: &dyn CommandRunner,
     service: &str,
@@ -891,7 +668,6 @@ pub async fn ensure_running(
     if options.policy == RestartPolicy::DisallowImmediate {
         return Err(EnsureRunningError::RestartDisallowed);
     }
-
     let st = start_type(runner, service)
         .await
         .map_err(EnsureRunningError::QueryFailed)?
@@ -899,7 +675,6 @@ pub async fn ensure_running(
     if st == SERVICE_DISABLED {
         return Err(EnsureRunningError::Disabled);
     }
-
     let before = status(runner, service)
         .await
         .map_err(EnsureRunningError::QueryFailed)?
@@ -912,22 +687,18 @@ pub async fn ensure_running(
     if is_running_state(before.state) {
         return Ok(EnsureRunningOutcome::AlreadyRunning(before));
     }
-
     if options.policy == RestartPolicy::AllowOnlyIfAlreadyRunning {
         return Err(EnsureRunningError::RestartDisallowed);
     }
-
     let start_output = runner
         .run("net.exe", &["start", service], NET_SERVICE_TIMEOUT)
         .await
         .map_err(EnsureRunningError::StartCommandError)?;
-
     let after = status(runner, service)
         .await
         .map_err(EnsureRunningError::VerifyFailed)?
         .ok_or(EnsureRunningError::Disappeared)?;
     let after = poll_while_starting(runner, service, after, options.poll).await;
-
     if is_running_state(after.state) {
         Ok(EnsureRunningOutcome::Started(after))
     } else {

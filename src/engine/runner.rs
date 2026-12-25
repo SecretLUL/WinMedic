@@ -19,14 +19,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-/// Maximum time to wait for a progress-forwarding task to drain once all
-/// producer futures have finished. Normal runs close their senders and drain
-/// in under a millisecond; this bound prevents an infinite hang if a module or
-/// detached thread ever leaks a `Sender` clone.
+// Bounds drain wait if a module or detached thread ever leaks a `Sender` clone.
 const PROGRESS_DRAIN_LIMIT: Duration = Duration::from_millis(500);
-
-/// Maximum time to wait for a per-module progress flush barrier before
-/// emitting `ModuleFinished` / `ModuleFailed`.
 const SCAN_FLUSH_LIMIT: Duration = Duration::from_millis(250);
 
 async fn drain_forward_handle(mut handle: tokio::task::JoinHandle<()>, limit: Duration) {
@@ -186,31 +180,19 @@ pub enum RepairEvent {
     },
 }
 
-/// Boxed future returned by a [`PostRepairCleanup`] hook.
 pub type CleanupFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Post-repair cleanup seam executed by [`DiagnosticEngine::run_repairs`] after
-/// every live repair run — on normal completion, cancellation, and
-/// restore-point aborts.
-///
-/// Inert on every engine constructor so unit tests never touch host Windows
-/// services or mounted ISOs. Only live entry points
-/// ([`crate::app::RealDesktopHost`] via [`crate::app::DesktopHost::build_engine`]
-/// and [`crate::cli::run_headless_command`]) opt in via
-/// [`DiagnosticEngine::with_post_repair_cleanup`].
+/// Post-repair cleanup seam executed after every live repair run (inert by default).
 #[derive(Clone)]
 pub struct PostRepairCleanup {
     action: Option<Arc<dyn Fn() -> CleanupFuture + Send + Sync>>,
 }
 
 impl PostRepairCleanup {
-    /// Inert cleanup seam (default): performs zero OS work.
     pub fn inert() -> Self {
         Self { action: None }
     }
 
-    /// Live Windows cleanup: waits for any services stopped by a cancelled
-    /// repair to restart and for any mounted Windows ISOs to dismount.
     pub fn real() -> Self {
         Self::custom(|| {
             Box::pin(async {
@@ -222,7 +204,6 @@ impl PostRepairCleanup {
         })
     }
 
-    /// Custom cleanup hook for tests (zero OS side effects).
     pub fn custom<F>(hook: F) -> Self
     where
         F: Fn() -> CleanupFuture + Send + Sync + 'static,
@@ -232,7 +213,6 @@ impl PostRepairCleanup {
         }
     }
 
-    /// Whether this cleanup seam performs work when a live repair run ends.
     pub fn is_live(&self) -> bool {
         self.action.is_some()
     }
@@ -244,46 +224,28 @@ impl PostRepairCleanup {
     }
 }
 
-/// Final outcome category for a single selected issue in a repair run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueRepairDisposition {
-    /// Live repair changed the system and settled the issue.
     Fixed { message: String },
-    /// Live repair ran and found nothing Windows would remove.
     NothingToRemove { reason: String },
-    /// Live repair succeeded and requires a Windows restart to finalize.
     RebootPending { message: String },
-    /// Dry-run simulation produced a planned step summary (issue untouched).
     Simulated { message: String },
-    /// Repair failed with an error message.
     Failed { error: String },
-    /// Repair was cancelled while running (`was_started: true`) or never started
-    /// because the run was cancelled earlier (`was_started: false`).
     Cancelled { reason: String, was_started: bool },
-    /// Repair was not started because Windows created no restore point.
     SkippedVssMissing { reason: String },
 }
 
-/// Authoritative per-issue result produced by [`DiagnosticEngine::run_repairs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueRepairOutcome {
     pub issue_id: String,
     pub module_id: String,
     pub title: String,
     pub disposition: IssueRepairDisposition,
-    /// Final `is_fixed` value applied to the issue (`false` in dry-run).
     pub is_fixed: bool,
-    /// Final `is_reboot_pending` value applied to the issue.
     pub is_reboot_pending: bool,
-    /// Final `is_selected` value applied to the issue.
     pub is_selected: bool,
-    /// Final `fix_error` value of the engine's own copy of the issue. For
-    /// [`IssueRepairDisposition::SkippedVssMissing`] it is a note, not a failed
-    /// repair, and [`RepairRunOutcome::apply_to_issues`] leaves it out.
     pub fix_error: Option<String>,
-    /// Final `nothing_to_remove` note applied to the issue.
     pub nothing_to_remove: Option<String>,
-    /// Elapsed time spent executing this issue's repair step, if it ran.
     pub elapsed: Option<Duration>,
 }
 
@@ -308,23 +270,15 @@ impl IssueRepairOutcome {
     }
 }
 
-/// Outcome of the pre-repair Windows System Restore (VSS) checkpoint gate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VssRunOutcome {
-    /// Whether `restore_point.create(...)` was actually invoked.
     pub requested: bool,
-    /// Whether restore point creation succeeded (`Some(true)`), failed (`Some(false)`),
-    /// or did not complete (`None`).
     pub success: Option<bool>,
-    /// True when remaining repairs were aborted because no restore point could be created.
     pub missing_aborted: bool,
-    /// Status or failure message reported by VSS or its prerequisite check.
     pub message: Option<String>,
-    /// Elapsed time spent creating the restore point, when attempted.
     pub elapsed: Option<Duration>,
 }
 
-/// How the overall repair run terminated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairTermination {
     Completed,
@@ -332,34 +286,25 @@ pub enum RepairTermination {
     RestorePointMissing,
 }
 
-/// Complete structured outcome returned by [`DiagnosticEngine::run_repairs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepairRunOutcome {
     pub dry_run: bool,
     pub termination: RepairTermination,
     pub fixed_count: usize,
-    /// Total failed/unrepaired count (attempted failures plus unstarted issues
-    /// blocked by a missing restore point).
     pub failed_count: usize,
     pub vss: VssRunOutcome,
-    /// Per-issue outcomes in execution order (followed by any unstarted selected
-    /// issues in their planned phase order).
     pub issues: Vec<IssueRepairOutcome>,
 }
 
 impl RepairRunOutcome {
-    /// `(fixed_count, failed_count)` summary tuple.
     pub fn counts(&self) -> (usize, usize) {
         (self.fixed_count, self.failed_count)
     }
 
-    /// Whether the repair run terminated due to cancellation.
     pub fn is_cancelled(&self) -> bool {
         matches!(self.termination, RepairTermination::Cancelled { .. })
     }
 
-    /// Number of issues that actually ran and failed (excluding issues never
-    /// started because a restore point was missing).
     pub fn attempted_failed_count(&self) -> usize {
         self.issues
             .iter()
@@ -367,11 +312,7 @@ impl RepairRunOutcome {
             .count()
     }
 
-    /// Apply the authoritative final per-issue repair state to `target`.
-    ///
-    /// Dry-run outcomes leave `target` completely untouched. A repair that was
-    /// never started for want of a restore point has not failed, so it keeps
-    /// the `fix_error` it had.
+    /// Apply final per-issue state to `target` (no-op in dry-run; preserves `fix_error` on VSS skips).
     pub fn apply_to_issues(&self, target: &mut [Issue]) {
         if self.dry_run {
             return;
@@ -393,15 +334,10 @@ impl RepairRunOutcome {
     }
 }
 
-/// How a repair run should behave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairOptions {
-    /// Create a VSS restore point before touching anything, and repair
-    /// nothing when Windows creates none.
     pub create_vss: bool,
-    /// Report what each fix *would* do without executing it.
     pub dry_run: bool,
-    /// Output detailed debug logs during repairs.
     pub verbose_logging: bool,
 }
 
@@ -425,12 +361,6 @@ impl Default for RepairOptions {
     }
 }
 
-/// Verbose tracing for the repair loop itself.
-///
-/// The modules trace through [`crate::utils::debug_log::DebugTrace`], which
-/// writes into their own progress channel. The engine sits one level above that
-/// and owns the repair event channel instead, so it renders the same line
-/// format into [`RepairEvent::FixOutput`].
 struct RepairTrace<'a> {
     event_tx: &'a Sender<RepairEvent>,
     issue_id: String,
@@ -457,22 +387,19 @@ impl<'a> RepairTrace<'a> {
     }
 
     async fn emit(&self, tag: DebugTag, message: impl AsRef<str>) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.send(render_debug_line(tag, message.as_ref())).await;
         }
-        self.send(render_debug_line(tag, message.as_ref())).await;
     }
 
     async fn section(&self, title: &str) {
-        self.emit(DebugTag::Step, format!("--- {} ---", title))
-            .await;
+        self.emit(DebugTag::Step, format!("--- {title} ---")).await;
     }
 
     async fn kv(&self, key: &str, value: impl AsRef<str>) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.send(render_debug_kv(key, value.as_ref())).await;
         }
-        self.send(render_debug_kv(key, value.as_ref())).await;
     }
 
     async fn data(&self, message: impl AsRef<str>) {
@@ -491,37 +418,33 @@ impl<'a> RepairTrace<'a> {
         self.emit(DebugTag::Time, message).await;
     }
 
-    /// Spell out a failed repair: the message, and what it means if the failure
-    /// came from Windows refusing to start the tool rather than from the tool.
     async fn explain_failure(&self, error: &str) {
         if !self.enabled {
             return;
         }
-        self.warn(format!("repair reported: {}", error)).await;
-
+        self.warn(format!("repair reported: {error}")).await;
         if error.trim().is_empty() || error.trim().ends_with(':') {
             self.hint(
                 "the failure message is empty - the underlying command discarded its own error text before WinMedic could read it",
             )
             .await;
         }
-
         if let Some(code) = extract_os_error_code(error) {
             match describe_os_error(code) {
                 Some(desc) => {
                     if !error.contains(desc.name) {
                         self.hint(format!(
-                            "os error {} is {}: {}",
-                            code, desc.name, desc.meaning
+                            "os error {code} is {}: {}",
+                            desc.name, desc.meaning
                         ))
                         .await;
                     }
                     for cause in desc.likely_causes {
-                        self.hint(format!("  possible cause: {}", cause)).await;
+                        self.hint(format!("  possible cause: {cause}")).await;
                     }
                 }
                 None => {
-                    self.hint(format!("os error {} has no stored explanation", code))
+                    self.hint(format!("os error {code} has no stored explanation"))
                         .await;
                 }
             }
@@ -529,50 +452,36 @@ impl<'a> RepairTrace<'a> {
     }
 }
 
-/// Selects a subset of registered diagnostic modules by canonical module ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleFilter {
-    /// Run only the listed module IDs (in engine registration order).
     Only(Vec<String>),
-    /// Run every registered module except the listed module IDs.
     Skip(Vec<String>),
 }
 
 impl ModuleFilter {
-    /// Parse a comma-separated module ID list, trimming whitespace, ignoring
-    /// empty items, and deduplicating ASCII case-insensitively while
-    /// preserving the caller's spelling and first-seen order.
     pub fn parse_id_list(raw: &str) -> Vec<String> {
         let mut seen = HashSet::new();
-        let mut ids = Vec::new();
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if seen.insert(trimmed.to_ascii_lowercase()) {
-                ids.push(trimmed.to_string());
-            }
-        }
-        ids
+        raw.split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && seen.insert(t.to_ascii_lowercase()))
+            .map(str::to_string)
+            .collect()
     }
 }
 
-/// Validation failure when resolving a [`ModuleFilter`] against an engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleFilterError {
-    /// The flag was passed, but contained no module IDs after trimming empty items.
     Empty {
         flag: &'static str,
         valid_ids: Vec<&'static str>,
     },
-    /// One or more module IDs are not registered on the engine.
     Unknown {
         unknown_ids: Vec<String>,
         valid_ids: Vec<&'static str>,
     },
-    /// `--skip` excluded every registered module, leaving nothing to scan.
-    AllExcluded { valid_ids: Vec<&'static str> },
+    AllExcluded {
+        valid_ids: Vec<&'static str>,
+    },
 }
 
 impl std::fmt::Display for ModuleFilterError {
@@ -605,22 +514,9 @@ impl std::error::Error for ModuleFilterError {}
 
 pub struct DiagnosticEngine {
     modules: Vec<Arc<dyn DiagnosticModule>>,
-    /// Where scans and repairs are recorded. Inert on every constructor for
-    /// the same reason as `restore_point`; the entry points opt in through
-    /// [`DiagnosticEngine::with_audit_log`].
     audit_logger: AuditLogger,
     pub verbose_logging: bool,
-    /// Where the pre-repair restore point comes from.
-    ///
-    /// Inert on every constructor, so an engine built anywhere — a test, a
-    /// benchmark, a future tool — cannot run `Checkpoint-Computer` on the
-    /// machine it happens to be running on. The entry points opt in through
-    /// [`DiagnosticEngine::with_restore_points`].
     restore_point: RestorePointService,
-    /// Post-repair cleanup hook (restarting stopped services and dismounting
-    /// mounted ISOs) run deterministically at the end of every live repair run.
-    /// Inert on every constructor; live entry points opt in via
-    /// [`DiagnosticEngine::with_post_repair_cleanup`].
     post_repair_cleanup: PostRepairCleanup,
 }
 
@@ -649,55 +545,33 @@ impl DiagnosticEngine {
         }
     }
 
-    /// Choose where `run_repairs` gets its restore point from.
-    ///
-    /// Only the two entry points that repair a real machine pass
-    /// [`RestorePointService::real`] here — the desktop front end (through
-    /// [`crate::app::RealDesktopHost`]) and the headless CLI.
     pub fn with_restore_points(mut self, service: RestorePointService) -> Self {
         self.restore_point = service;
         self
     }
 
-    /// Whether a repair run on this engine would really ask Windows for a
-    /// checkpoint.
     pub fn creates_real_restore_points(&self) -> bool {
         self.restore_point.is_live()
     }
 
-    /// Choose where scans and repairs are recorded.
-    ///
-    /// Only the entry points that work on a real machine pass
-    /// [`AuditLogger::real`] here, the same two as for restore points.
     pub fn with_audit_log(mut self, logger: AuditLogger) -> Self {
         self.audit_logger = logger;
         self
     }
 
-    /// Whether scans and repairs on this engine are recorded anywhere.
     pub fn records_audit_log(&self) -> bool {
         self.audit_logger.is_live()
     }
 
-    /// Configure the post-repair cleanup seam run after live repair runs.
-    ///
-    /// Only the live entry points pass [`PostRepairCleanup::real`]; tests keep
-    /// the inert default or inject [`PostRepairCleanup::custom`].
     pub fn with_post_repair_cleanup(mut self, cleanup: PostRepairCleanup) -> Self {
         self.post_repair_cleanup = cleanup;
         self
     }
 
-    /// Whether this engine runs a post-repair cleanup hook after live repairs.
     pub fn runs_post_repair_cleanup(&self) -> bool {
         self.post_repair_cleanup.is_live()
     }
 
-    /// Build an engine over an explicit module list.
-    ///
-    /// Lets a caller substitute modules that are pointed somewhere other than
-    /// the live system — which is how tests exercise `run_repairs` end to end
-    /// without the file-deleting fixes reaching the real machine.
     pub fn with_modules(modules: Vec<Arc<dyn DiagnosticModule>>) -> Self {
         Self::from_modules(modules, false)
     }
@@ -771,13 +645,7 @@ impl DiagnosticEngine {
         score.clamp(0, 100) as u8
     }
 
-    /// Run full diagnostic scan across all modules concurrently.
-    ///
-    /// Modules are executed in parallel via a Tokio `JoinSet`. Cancelling
-    /// `cancel` aborts the running tasks and drops the active module futures,
-    /// which in turn drops child process handles — `kill_on_drop` then
-    /// terminates long-running tools such as DISM or SFC. Issues collected by
-    /// already finished modules are kept and returned.
+    /// Run all modules concurrently; cancelling drops active futures (`kill_on_drop`).
     pub async fn run_scan(
         &self,
         event_tx: Sender<ScanEvent>,
@@ -786,8 +654,6 @@ impl DiagnosticEngine {
         self.run_scan_modules(&self.modules, event_tx, cancel).await
     }
 
-    /// Run a diagnostic scan filtered by [`ModuleFilter`], keeping this
-    /// engine's audit logger, verbose setting, and restore point service.
     pub async fn run_scan_filtered(
         &self,
         filter: &ModuleFilter,
@@ -798,7 +664,6 @@ impl DiagnosticEngine {
         Ok(self.run_scan_modules(&selected, event_tx, cancel).await)
     }
 
-    /// Run a diagnostic scan across an explicit slice of modules concurrently.
     pub async fn run_scan_modules(
         &self,
         modules: &[Arc<dyn DiagnosticModule>],
@@ -1009,11 +874,7 @@ impl DiagnosticEngine {
                 }
             }
             Err(join_err) => {
-                // A check that panicked; the release build unwinds
-                // too (#224). The module's findings are missing
-                // just as when its check is refused, so it is
-                // reported the same way: logged here, it left the
-                // run looking complete.
+                // Report panicking checks as failed so the scan never looks silently complete.
                 let Some((mod_id, mod_name)) = module_of_task.remove(&join_err.id()) else {
                     eprintln!("Scan task was aborted or failed: {}", join_err);
                     return;
@@ -1211,11 +1072,6 @@ impl DiagnosticEngine {
                 ),
             );
         } else if pending == 0 {
-            // The restore point comes before the first repair, and there is
-            // none. `--auto-fix` on a PC with nothing ticked switched System
-            // Protection on and created a point on every run, pushing older
-            // ones out, and reported "Nothing was repaired" when Windows
-            // created none (#264).
             run_trace
                 .hint("nothing is selected, so no restore point is created")
                 .await;
@@ -1362,12 +1218,7 @@ impl DiagnosticEngine {
         }
 
         let fix_started = Instant::now();
-        // In a task of its own, so that a repair that panics is reported
-        // as failed, as a check that panics is, and the run goes on to the
-        // next one (#224). The module receives the cancellation token via
-        // `repair_cancellable` so a repair that already completed its main
-        // work (such as WinSxS during post-cleanup verification) can stop
-        // its verification tool and still report success.
+        // Run in its own task so a panic is reported as failure without aborting remaining repairs.
         let repair = {
             let module = Arc::clone(module);
             let issue_id = issue.id.clone();
@@ -1726,12 +1577,7 @@ impl<'a> RepairRun<'a> {
             return Err(self.into_cancelled_with_audit(issues, &[&order], &details));
         }
 
-        // Special case: if the Volume Shadow Copy (VSS) service itself is
-        // disabled or VSS shadow storage is cramped and selected for repair
-        // in this run, repair them first (in phase order: VSS service
-        // before shadow storage resize) so Windows can actually create the
-        // restore point. Never silently bypass restore-point protection if
-        // a prerequisite fails.
+        // Repair selected VSS/shadow-storage prerequisites first so checkpoint creation can succeed.
         let (vss_indices, remaining_order): (Vec<usize>, Vec<usize>) = order
             .into_iter()
             .partition(|&idx| is_vss_prerequisite_repair(&issues[idx]));
@@ -1916,13 +1762,7 @@ enum SingleRepairOutcome {
     Cancelled,
 }
 
-/// Indices of selected, repairable issues sorted stably by [`RepairPhase`]
-/// and intra-phase dependency rank.
-///
-/// Sorting indices rather than mutating the caller's slice preserves display
-/// order for UI/tests while executing every repair in dependency-phase order.
-///
-/// [`RepairPhase`]: crate::engine::issue::RepairPhase
+/// Selected, repairable issue indices sorted stably by phase and intra-phase rank.
 pub(crate) fn repair_order(issues: &[Issue]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..issues.len())
         .filter(|&idx| issues[idx].will_repair())
@@ -1935,9 +1775,6 @@ pub(crate) fn repair_order(issues: &[Issue]) -> Vec<usize> {
     order
 }
 
-/// Whether `issue` prepares Volume Shadow Copy (`VSS`) or its shadow storage
-/// allocation, which Windows System Restore depends on to create a pre-repair
-/// checkpoint.
 fn is_vss_prerequisite_repair(issue: &Issue) -> bool {
     issue.id.eq_ignore_ascii_case("sys_vss_disabled")
         || issue.id.eq_ignore_ascii_case("tweak_svc_disabled_vss")
@@ -1946,10 +1783,6 @@ fn is_vss_prerequisite_repair(issue: &Issue) -> bool {
             .eq_ignore_ascii_case("storage_vss_shadowstorage_low")
 }
 
-/// The last line of a simulated repair: how many of its steps the repair
-/// takes, and how many are left to the user ([`BY_HAND`]).
-///
-/// [`BY_HAND`]: crate::engine::issue::BY_HAND
 fn simulation_summary(steps: &[String]) -> String {
     let by_hand = steps
         .iter()

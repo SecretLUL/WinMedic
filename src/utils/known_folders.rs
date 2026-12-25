@@ -1,10 +1,4 @@
-//! Safe Windows Known Folder lookups and `%TEMP%` validation.
-//!
-//! Environment variables (`%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`,
-//! `%TEMP%`) can be modified by unprivileged processes or misconfigured to
-//! point at system roots. These helpers query Windows' Known Folder API
-//! (`SHGetKnownFolderPath`) directly and validate temporary directories
-//! before elevated cleanup or file writes touch them.
+//! Windows Known Folder lookups via `SHGetKnownFolderPath` and `%TEMP%` validation.
 
 use crate::utils::acl::{self, DirAccess, PinnedAppDir};
 use crate::utils::fs_stats;
@@ -24,12 +18,11 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
             std::slice::from_raw_parts(path, len)
         }))
     });
-    // Freed even after a failure, as the Win32 documentation requires.
+    // Win32 requires CoTaskMemFree even on failure.
     unsafe { CoTaskMemFree(path as *const std::ffi::c_void) };
     found
 }
 
-/// `%LOCALAPPDATA%` (`FOLDERID_LocalAppData`), asked directly from Windows.
 pub fn local_app_data() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -41,7 +34,6 @@ pub fn local_app_data() -> Option<PathBuf> {
     }
 }
 
-/// `%APPDATA%` (`FOLDERID_RoamingAppData`), asked directly from Windows.
 pub fn roaming_app_data() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -53,14 +45,11 @@ pub fn roaming_app_data() -> Option<PathBuf> {
     }
 }
 
-/// `%APPDATA%\WinMedic` of the account WinMedic runs as, where versions before
-/// 1.1 kept settings and logs. Nothing reads it any more; removing WinMedic
-/// deletes it.
+/// Legacy `%APPDATA%\WinMedic` path, kept only for uninstall cleanup.
 pub fn legacy_app_data_dir() -> Option<PathBuf> {
     roaming_app_data().map(|dir| dir.join("WinMedic"))
 }
 
-/// `%USERPROFILE%` (`FOLDERID_Profile`), asked directly from Windows.
 pub fn user_profile() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -72,7 +61,6 @@ pub fn user_profile() -> Option<PathBuf> {
     }
 }
 
-/// `%ProgramData%` (`FOLDERID_ProgramData`), asked directly from Windows.
 pub fn program_data() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -84,57 +72,37 @@ pub fn program_data() -> Option<PathBuf> {
     }
 }
 
-/// WinMedic's central runtime data folder: `%ProgramData%\WinMedic`.
-///
-/// Resolved directly via `FOLDERID_ProgramData` (`SHGetKnownFolderPath`) so an
-/// unelevated process cannot redirect WinMedic through `%ProgramData%` or
-/// `%APPDATA%`. Computing this path touches nothing on disk; callers create or
-/// verify the directory through the central gatekeeper ([`open_app_dir`],
-/// [`open_app_tmp_dir`], [`open_app_logs_dir`], [`open_app_reports_dir`], or
-/// `fs_stats::open_pinned_dir`).
+/// Central runtime data directory (`%ProgramData%\WinMedic`), resolved via Known Folder API.
 pub fn app_data_dir() -> PathBuf {
     program_data()
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
         .join("WinMedic")
 }
 
-/// WinMedic's log folder: `%ProgramData%\WinMedic\logs`.
 pub fn app_logs_dir() -> PathBuf {
     app_data_dir().join("logs")
 }
 
-/// WinMedic's exported reports folder: `%ProgramData%\WinMedic\reports`.
 pub fn app_reports_dir() -> PathBuf {
     app_data_dir().join("reports")
 }
 
-/// WinMedic's private elevated scratch folder: `%ProgramData%\WinMedic\tmp`.
 pub fn app_tmp_dir() -> PathBuf {
     app_data_dir().join("tmp")
 }
 
-/// Classification of a directory path relative to WinMedic's real
-/// `%ProgramData%\WinMedic` root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppDirMatch {
-    /// Outside `%ProgramData%\WinMedic` (e.g. a temp directory in tests).
     Outside,
-    /// `%ProgramData%\WinMedic` itself.
     Root(PathBuf),
-    /// An immediate subdirectory of `%ProgramData%\WinMedic` (e.g. `logs`,
-    /// `reports`, `tmp`, `backups`, `staging`) with its required creation ACL.
     Subdir {
         root: PathBuf,
         sub: String,
         access: DirAccess,
     },
-    /// Nested deeper than one level beneath `%ProgramData%\WinMedic` — not a
-    /// supported WinMedic data directory layout.
     NestedDisallowed,
 }
 
-/// Classify `dir` relative to the real `%ProgramData%\WinMedic` root without
-/// following reparse points.
 pub(crate) fn classify_app_dir(dir: &Path) -> AppDirMatch {
     classify_app_dir_against(dir, &app_data_dir())
 }
@@ -157,7 +125,6 @@ fn classify_app_dir_against(dir: &Path, app_root: &Path) -> AppDirMatch {
     if rest.contains('\\') {
         return AppDirMatch::NestedDisallowed;
     }
-    // Preserve the caller's original leaf casing when creating the subdir.
     let sub = dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -175,14 +142,10 @@ fn classify_app_dir_against(dir: &Path, app_root: &Path) -> AppDirMatch {
     }
 }
 
-/// Open (and optionally create) `%ProgramData%\WinMedic` through the central
-/// admin-only gatekeeper.
 pub fn open_app_dir(create: bool) -> std::io::Result<PinnedAppDir> {
     acl::open_app_dir_at(&app_data_dir(), None, DirAccess::AdminOnly, create, true)
 }
 
-/// Open (creating if needed) `%ProgramData%\WinMedic\tmp` through the central
-/// admin-only gatekeeper (`SYSTEM` + `Administrators` Full Control only).
 pub fn open_app_tmp_dir() -> std::io::Result<PinnedAppDir> {
     acl::open_app_dir_at(
         &app_data_dir(),
@@ -193,9 +156,6 @@ pub fn open_app_tmp_dir() -> std::io::Result<PinnedAppDir> {
     )
 }
 
-/// Open (and optionally create) `%ProgramData%\WinMedic\logs` through the
-/// central gatekeeper (`SYSTEM` + `Administrators` Full Control, `Users`
-/// Read-Only).
 pub fn open_app_logs_dir(create: bool) -> std::io::Result<PinnedAppDir> {
     acl::open_app_dir_at(
         &app_data_dir(),
@@ -206,9 +166,6 @@ pub fn open_app_logs_dir(create: bool) -> std::io::Result<PinnedAppDir> {
     )
 }
 
-/// Open (and optionally create) `%ProgramData%\WinMedic\reports` through the
-/// central gatekeeper (`SYSTEM` + `Administrators` Full Control, `Users`
-/// Read-Only).
 pub fn open_app_reports_dir(create: bool) -> std::io::Result<PinnedAppDir> {
     acl::open_app_dir_at(
         &app_data_dir(),
@@ -219,21 +176,11 @@ pub fn open_app_reports_dir(create: bool) -> std::io::Result<PinnedAppDir> {
     )
 }
 
-/// Return the current temporary directory only if it passes safety checks
-/// against system roots, profile roots, and reparse points.
 pub fn validated_temp_dir() -> Option<PathBuf> {
-    let candidate = std::env::temp_dir();
-    validate_temp_dir(&candidate)
+    validate_temp_dir(&std::env::temp_dir())
 }
 
-/// Validate that `path` is safe to treat as a temp directory for scanning or
-/// cleanup: absolute, no `..` or `.` components, not a drive root, not a
-/// Windows system directory/subtree or user profile root/other-user subtree,
-/// and not reached through a symlink or directory junction.
-///
-/// Canonicalizes the directory (resolving `/` vs `\`, duplicate separators, and
-/// 8.3 short names such as `PROGRA~1`) before checking forbidden subtrees,
-/// failing closed if the path cannot be canonicalized.
+/// Validates that `path` is safe to use as a temp directory (no system/other-user roots or links).
 pub fn validate_temp_dir(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     let elevated = crate::utils::admin::is_admin();
@@ -247,23 +194,18 @@ fn validate_temp_dir_with(
     elevated: bool,
     is_admin_only_dir: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    if !path.is_absolute() {
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
         return None;
     }
-    if path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    }) {
-        return None;
-    }
-    // Drive roots (e.g. `C:\`) have no parent.
     let parent = path.parent()?;
-    if parent == path {
-        return None;
-    }
-    if !fs_stats::reached_without_link(path) {
+    if parent == path || !fs_stats::reached_without_link(path) {
         return None;
     }
     // Canonicalize to eliminate `/`, `\\`, and 8.3 short names (`PROGRA~1`).
@@ -290,7 +232,6 @@ fn validate_temp_dir_with(
         if normalized == profile {
             return None;
         }
-        // Block other users' profile trees (`<drive>:\users\<other>`).
         if let Some((users_root, _)) = profile.rsplit_once('\\')
             && is_under_dir(&normalized, users_root)
             && !is_under_dir(&normalized, &profile)
@@ -298,11 +239,7 @@ fn validate_temp_dir_with(
             return None;
         }
     }
-    // When running elevated, a user's `%TEMP%` must never point to an
-    // admin-only folder (`C:\Windows\Temp` is added separately). Inspect the
-    // directory itself rather than `acl::admin_only_problem` (which treats the
-    // immediate parent as `Part::Store` and would fail open for top-level
-    // admin-only dirs under `C:\` or nested dirs under user-appendable parents).
+    // Reject admin-only dirs directly so elevated cleanup cannot touch redirected system folders.
     #[cfg(windows)]
     if elevated && !is_windows_temp(&normalized) && is_admin_only_dir(&canonical) {
         return None;
@@ -353,12 +290,10 @@ fn is_windows_temp(normalized_lower: &str) -> bool {
     let Some((_, rest)) = normalized_lower.split_once(':') else {
         return false;
     };
-    let rest = rest.trim_start_matches('\\');
-    is_under_dir(rest, r"windows\temp")
+    is_under_dir(rest.trim_start_matches('\\'), r"windows\temp")
 }
 
 fn is_forbidden_path(normalized_lower: &str) -> bool {
-    // Drive root like `c:` after trimming trailing backslash.
     if normalized_lower.len() <= 2 && normalized_lower.ends_with(':') {
         return true;
     }
@@ -366,11 +301,7 @@ fn is_forbidden_path(normalized_lower: &str) -> bool {
         return true;
     };
     let rest = rest.trim_start_matches('\\');
-    if rest.is_empty() {
-        return true;
-    }
-    // Block all of `Windows\*` except `Windows\Temp` (and its children).
-    if is_under_dir(rest, "windows") && !is_under_dir(rest, r"windows\temp") {
+    if rest.is_empty() || (is_under_dir(rest, "windows") && !is_under_dir(rest, r"windows\temp")) {
         return true;
     }
     is_under_dir(rest, "program files")

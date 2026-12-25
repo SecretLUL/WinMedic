@@ -2,26 +2,19 @@ use crate::modules::Repaired;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-/// How a step starts that the repair does not take: it is the user's to do,
-/// such as a BIOS setting or a look inside the case. The steps of a finding
-/// are shown as its "Recommended fix" and listed by a simulation, which
-/// counted every one of them among the steps that "would run".
+/// Prefix for manual user steps that repairs do not execute automatically.
 pub const BY_HAND: &str = "By hand: ";
-
-/// Longest finding ID the command line accepts (`--show`, `--fix`,
-/// `--archive`, `--unarchive`), and so the longest a module may make.
+/// Maximum finding ID length accepted by the CLI (`--show`, `--fix`, `--archive`, `--unarchive`).
 pub const MAX_ISSUE_ID_LEN: usize = 256;
 
-/// `{prefix}{slug}_{hash}`, the ASCII `slug` cut so that the ID stays within
-/// [`MAX_ISSUE_ID_LEN`]. The hash of the full name keeps a cut ID unique.
+/// Format `{prefix}{slug}_{hash}`, truncating `slug` to stay within [`MAX_ISSUE_ID_LEN`].
 pub fn hashed_issue_id(prefix: &str, slug: &str, hash: &str) -> String {
     let room = MAX_ISSUE_ID_LEN.saturating_sub(prefix.len() + 1 + hash.len());
     let slug: String = slug.chars().take(room).collect();
     format!("{prefix}{slug}_{hash}")
 }
 
-/// Ordered from highest to lowest severity (`Critical < Warning < Info`);
-/// callers rely on derived `Ord` for sorting.
+/// Ordered highest to lowest (`Critical < Warning < Info`); derived `Ord` is relied on for sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     Critical,
@@ -38,10 +31,6 @@ impl Severity {
         }
     }
 
-    /// The severity on its own, for surfaces that draw their own mark.
-    ///
-    /// [`Self::badge`] is the same thing for surfaces that cannot: a report
-    /// file or a terminal has no way to paint an octagon.
     pub fn name(&self) -> &'static str {
         match self {
             Severity::Critical => "CRITICAL",
@@ -50,7 +39,6 @@ impl Severity {
         }
     }
 
-    /// Count `(critical, warning, info)` findings in `issues` in a single pass.
     pub fn counts<'a>(issues: impl IntoIterator<Item = &'a Issue>) -> (usize, usize, usize) {
         let (mut crit, mut warn, mut info) = (0, 0, 0);
         for issue in issues {
@@ -66,9 +54,9 @@ impl Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RiskScore {
-    Low,    // Safe to auto-fix, zero disruption
-    Medium, // Safe with backup, may restart a service
-    High,   // Advanced fix, requires reboot or user verification
+    Low,
+    Medium,
+    High,
 }
 
 impl RiskScore {
@@ -81,8 +69,6 @@ impl RiskScore {
     }
 }
 
-/// One kind of user-visible improvement a repair brings, in the order Easy
-/// mode lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RepairBenefit {
     Updates,
@@ -118,14 +104,10 @@ impl RepairBenefit {
     }
 }
 
-/// About how long a repair takes, slowest last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RepairPace {
-    /// A restore point and repairs of a few seconds each.
     Quick,
-    /// The component store cleanup.
     Minutes,
-    /// DISM's repair, SFC or chkdsk.
     Long,
 }
 
@@ -139,87 +121,41 @@ impl RepairPace {
     }
 }
 
-/// Dependency phase in which a repair runs during
-/// [`crate::engine::runner::DiagnosticEngine::run_repairs`].
-///
-/// Repairs execute in ascending phase order (preserving original scan order
-/// within each phase) so prerequisites — system time, network access,
-/// policies, unlocked tools, core services, and disk space — are restored
-/// before servicing tools (`DISM`, `SFC`) and reboot-requiring fixes run.
+/// Ascending execution order so prerequisites run before DISM, SFC, and rebooting fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RepairPhase {
-    /// Phase 1: System clock & network connectivity (adapters, DHCP, DNS,
-    /// NRPT, Proxy/PAC/WinHTTP, hosts file, NCSI).
     NetworkAndTime,
-    /// Phase 2: Policies, unlocked tools/Shell/IFEO, BCD traps, TLS/cert
-    /// fixes, disabled core/update/VSS/WLAN/BT services, devices, startup,
-    /// and scheduled tasks.
     PoliciesAndServices,
-    /// Phase 3: Storage & cache cleanup (`system_cleaner`, `storage` SSD
-    /// TRIM/cleanup, `page_file`, Windows Update cache).
     StorageAndCleanup,
-    /// Phase 4: Component store repair (`DISM /RestoreHealth`).
     ComponentStore,
-    /// Phase 5: Protected system file repair (`SFC /scannow`).
     SystemFiles,
-    /// Phase 6: Reboot-requiring fixes (unless an earlier phase is explicitly
-    /// needed) and remaining repairs.
     RebootAndRemaining,
 }
 
-/// Non-rebooting prerequisite services required by Phase 1 network and clock
-/// repairs (`Dhcp`, `nsi`, `Wcmsvc`, `WlanSvc`, `W32Time`).
-const NETWORK_TIME_SERVICE_IDS: &[&str] = &[
-    "tweak_svc_dhcp",
-    "tweak_svc_nsi",
-    "tweak_svc_wcmsvc",
-    "tweak_svc_wlansvc",
-    "tweak_svc_w32time",
-];
+const NETWORK_TIME_SERVICE_IDS: &str =
+    "tweak_svc_dhcp tweak_svc_nsi tweak_svc_wcmsvc tweak_svc_wlansvc tweak_svc_w32time";
+const COMPONENT_STORE_IDS: &str = "sys_dism_corrupt offline_dism_corrupt offline_pending_updates";
+const SYSTEM_FILES_IDS: &str = "sys_sfc_corrupt offline_sfc_corrupt";
+const NETWORK_PHASE_SUBSTRINGS: &str = "nrpt autoconfig pac_proxy ncsi";
+const POLICIES_PREFIXES: &str = "\
+wu_svc_ tweak_svc_ tweak_policy tweak_bcd tweak_hypervisor_ tweak_ifeo tweak_tls tweak_authroot \
+tweak_winlogon tweak_shell tweak_firewall_ tweak_file_assoc_ tweak_appinit_ tweak_msi_ \
+tweak_system_path_ net_capi2_ audio_svc_ dev_vulkan_ search_index_ shell_folder_";
+const POLICIES_SUBSTRINGS: &str = "_bcd_ ifeo winlogon authroot tls_ _tls wlansvc bthserv policy";
+const STORAGE_CLEANUP_IDS: &str = "wu_cache_bloat crash_stale_dumps";
+const CRASH_POLICIES_SUBSTRINGS: &str = "throttle cpu power";
 
-const COMPONENT_STORE_IDS: &[&str] = &[
-    "sys_dism_corrupt",
-    "offline_dism_corrupt",
-    "offline_pending_updates",
-];
-
-const SYSTEM_FILES_IDS: &[&str] = &["sys_sfc_corrupt", "offline_sfc_corrupt"];
-
-const NETWORK_PHASE_SUBSTRINGS: &[&str] = &["nrpt", "autoconfig", "pac_proxy", "ncsi"];
-
-const POLICIES_PREFIXES: &[&str] = &[
-    "wu_svc_",
-    "tweak_svc_",
-    "tweak_policy",
-    "tweak_bcd",
-    "tweak_hypervisor_",
-    "tweak_ifeo",
-    "tweak_tls",
-    "tweak_authroot",
-    "tweak_winlogon",
-    "tweak_shell",
-    "tweak_firewall_",
-    "tweak_file_assoc_",
-    "tweak_appinit_",
-    "tweak_msi_",
-    "tweak_system_path_",
-    "net_capi2_",
-    "audio_svc_",
-    "dev_vulkan_",
-    "search_index_",
-    "shell_folder_",
-];
-
-const POLICIES_SUBSTRINGS: &[&str] = &[
-    "_bcd_", "ifeo", "winlogon", "authroot", "tls_", "_tls", "wlansvc", "bthserv", "policy",
-];
-
-const STORAGE_CLEANUP_IDS: &[&str] = &["wu_cache_bloat", "crash_stale_dumps"];
-
-const CRASH_POLICIES_SUBSTRINGS: &[&str] = &["throttle", "cpu", "power"];
+fn has_word(list: &str, needle: &str) -> bool {
+    list.split_ascii_whitespace().any(|w| w == needle)
+}
+fn any_prefix(list: &str, s: &str) -> bool {
+    list.split_ascii_whitespace().any(|p| s.starts_with(p))
+}
+fn any_substr(list: &str, s: &str) -> bool {
+    list.split_ascii_whitespace().any(|sub| s.contains(sub))
+}
 
 impl RepairPhase {
-    /// Human-readable phase label for logs and diagnostics.
     pub fn label(self) -> &'static str {
         match self {
             Self::NetworkAndTime => "Phase 1: System Time & Network",
@@ -231,105 +167,67 @@ impl RepairPhase {
         }
     }
 
-    /// Determine the execution phase of `issue`.
-    ///
-    /// An explicit [`Issue::repair_phase`] always takes precedence. Otherwise
-    /// classification uses `issue.id`, `issue.module_id`, and
-    /// `issue.requires_reboot` so both existing and future module findings land
-    /// in the right dependency phase.
     pub fn classify(issue: &Issue) -> Self {
         if let Some(explicit) = issue.repair_phase {
             return explicit;
         }
-
         let id = issue.id.to_ascii_lowercase();
         let module = issue.module_id.as_str();
 
-        // Phase 4 & Phase 5: DISM (and offline pending update revert) must always precede SFC.
-        if COMPONENT_STORE_IDS.contains(&id.as_str())
+        // DISM (and offline pending update revert) must always precede SFC.
+        if has_word(COMPONENT_STORE_IDS, &id)
             || (matches!(module, "system_integrity" | "offline") && id.contains("dism"))
         {
             return Self::ComponentStore;
         }
-        if SYSTEM_FILES_IDS.contains(&id.as_str())
+        if has_word(SYSTEM_FILES_IDS, &id)
             || (matches!(module, "system_integrity" | "offline") && id.contains("sfc"))
         {
             return Self::SystemFiles;
         }
-
-        // Phase 1: Non-rebooting network/time prerequisite services, hosts file
-        // blocks, clock offset, and non-rebooting network fixes (adapters,
-        // DHCP, DNS, NRPT, Proxy/PAC/WinHTTP, NCSI).
-        if !issue.requires_reboot && is_network_or_time_service_id(&id) {
-            return Self::NetworkAndTime;
-        }
-        if id.starts_with("tweak_hosts") || id == "clock_offset" {
+        if (!issue.requires_reboot && is_network_or_time_service_id(&id))
+            || id.starts_with("tweak_hosts")
+            || id == "clock_offset"
+        {
             return Self::NetworkAndTime;
         }
         if !issue.requires_reboot
             && !id.starts_with("net_capi2_")
             && (module == "network"
                 || id.starts_with("net_")
-                || NETWORK_PHASE_SUBSTRINGS.iter().any(|s| id.contains(s)))
+                || any_substr(NETWORK_PHASE_SUBSTRINGS, &id))
         {
             return Self::NetworkAndTime;
         }
-
-        // Phase 2 explicit overrides (even when requires_reboot = true):
-        // BCD traps, IFEO/Winlogon\Shell/tool unlocks, TLS/Cert/AuthRoot/CAPI2,
-        // policies, firewall profiles, file associations, shell folders, and
-        // disabled core/update/VSS/BT/audio services (plus any reboot-requiring
-        // network services such as Dnscache).
         if id == "sys_vss_disabled"
-            || POLICIES_PREFIXES.iter().any(|p| id.starts_with(p))
-            || POLICIES_SUBSTRINGS.iter().any(|s| id.contains(s))
+            || any_prefix(POLICIES_PREFIXES, &id)
+            || any_substr(POLICIES_SUBSTRINGS, &id)
         {
             return Self::PoliciesAndServices;
         }
-
-        // Phase 3 explicit overrides (cache cleanup inside windows_updates,
-        // stale crash dumps, VSS shadow storage expansion).
-        if STORAGE_CLEANUP_IDS.contains(&id.as_str()) || id.starts_with("storage_vss_") {
+        if has_word(STORAGE_CLEANUP_IDS, &id) || id.starts_with("storage_vss_") {
             return Self::StorageAndCleanup;
         }
-
-        // Phase 6: Reboot-requiring fixes that do not need an earlier phase
-        // (e.g. chkdsk dirty bit, Fast Startup, Winsock reset, svchost split
-        // threshold, pagefile reboot changes, OpenGL driver).
         if issue.requires_reboot {
             return Self::RebootAndRemaining;
         }
-
-        // Remaining non-rebooting issues classified by module / topic.
         match module {
             "clock_restart" | "network" => Self::NetworkAndTime,
             "tweaks" | "devices" | "windows_updates" | "registry_startup" | "scheduled_tasks"
             | "system_integrity" | "search_index" | "shell_folders" => Self::PoliciesAndServices,
             "system_cleaner" | "storage" | "page_file" => Self::StorageAndCleanup,
-            "crash_analysis" if CRASH_POLICIES_SUBSTRINGS.iter().any(|s| id.contains(s)) => {
+            "crash_analysis" if any_substr(CRASH_POLICIES_SUBSTRINGS, &id) => {
                 Self::PoliciesAndServices
             }
             _ => Self::RebootAndRemaining,
         }
     }
 
-    /// Deterministic sub-ordering within `self` when the caller has already
-    /// computed [`Issue::effective_repair_phase`].
-    ///
-    /// Within Phase 1 (`NetworkAndTime`), concurrent scan completion order must
-    /// not let `clock_offset` or network repairs run before their prerequisite
-    /// services:
-    /// - `0`: non-rebooting network/time services (`Dhcp`, `nsi`, `Wcmsvc`,
-    ///   `WlanSvc`, `W32Time`)
-    /// - `1`: hosts file and network/DNS/NRPT/proxy/NCSI fixes
-    /// - `2`: `clock_offset` (NTP resync requires `W32Time` and working network)
-    ///
-    /// Other phases return `0` to preserve stable relative order.
+    // Within NetworkAndTime: prerequisite services (0) -> network fixes (1) -> clock_offset (2).
     pub(crate) fn intra_phase_rank_for(self, issue: &Issue) -> u8 {
         if self != Self::NetworkAndTime {
-            return 0;
-        }
-        if is_network_or_time_service_id(&issue.id) {
+            0
+        } else if is_network_or_time_service_id(&issue.id) {
             0
         } else if issue.id.eq_ignore_ascii_case("clock_offset") {
             2
@@ -338,17 +236,14 @@ impl RepairPhase {
         }
     }
 
-    /// Deterministic sub-ordering within a [`RepairPhase`].
     pub(crate) fn intra_phase_rank(issue: &Issue) -> u8 {
         issue.effective_repair_phase().intra_phase_rank_for(issue)
     }
 }
 
-/// Non-rebooting prerequisite services required by Phase 1 network and clock
-/// repairs (`Dhcp`, `nsi`, `Wcmsvc`, `WlanSvc`, `W32Time`).
 pub(crate) fn is_network_or_time_service_id(id: &str) -> bool {
     NETWORK_TIME_SERVICE_IDS
-        .iter()
+        .split_ascii_whitespace()
         .any(|svc| id.eq_ignore_ascii_case(svc))
 }
 
@@ -372,50 +267,27 @@ pub struct Issue {
     pub is_reboot_pending: bool,
     pub fix_error: Option<String>,
     pub timestamp: String,
-    /// What the repair would free on disk, for a cleanup the scan measured.
-    ///
-    /// A number rather than something read back out of the title, so Easy
-    /// mode can add the findings up. `None` for everything that frees nothing
-    /// and for cleanups whose size is not known before they run.
     #[serde(default)]
     pub reclaimable_bytes: Option<u64>,
-    /// WinMedic has nothing to run for this finding; it tells the user what
-    /// to do. It can never be ticked, so a repair run neither touches it nor
-    /// counts it as fixed, and it keeps weighing on the health score.
     #[serde(default)]
     pub advice_only: bool,
-    /// The repair ran, but Windows had nothing it would remove: why. That
-    /// settles the finding like a repair (`is_fixed`), but the window says
-    /// what happened instead of "Fixed".
     #[serde(default)]
     pub nothing_to_remove: Option<String>,
-    /// What user-visible improvement repairing this finding brings, if any.
     #[serde(default)]
     pub benefit: Option<RepairBenefit>,
-    /// Estimated runtime category for this repair, when slower than [`RepairPace::Quick`].
     #[serde(default)]
     pub pace: Option<RepairPace>,
-    /// Whether this repair frees disk space whose size cannot be measured beforehand.
     #[serde(default)]
     pub frees_unmeasured: bool,
-    /// Whether this repair deletes files (which a System Restore point cannot recover).
     #[serde(default)]
     pub deletes_files: bool,
-    /// Optional explicit dependency phase overriding automatic phase classification.
     #[serde(default)]
     pub repair_phase: Option<RepairPhase>,
-    /// Untick this finding automatically when a repair fails, so retrying
-    /// without an external change (hardware, driver install, reboot) does not
-    /// loop in Easy mode or repeated repair runs (#369).
     #[serde(default)]
     pub deselect_on_failure: bool,
 }
 
 impl Issue {
-    // Every parameter maps to one required field of a fully-described finding.
-    // Bundling them into a builder is worthwhile, but it touches every module's
-    // scan path, so it is tracked separately rather than hidden behind a
-    // crate-wide lint allow.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(test, track_caller)]
     pub fn new(
@@ -463,9 +335,6 @@ impl Issue {
         }
     }
 
-    /// Record how a repair of this finding ended. A repair that needs a
-    /// restart leaves it pending, and out of the next run; one that found
-    /// nothing to remove changed nothing a restart could finish.
     pub fn record_repair(&mut self, result: &Result<Repaired, String>) {
         match result {
             Ok(Repaired::Changed(_)) if self.requires_reboot => {
@@ -492,26 +361,20 @@ impl Issue {
         };
     }
 
-    /// Mark the finding as advice only. It starts unticked, like every finding
-    /// the user has to act on.
     pub fn with_advice_only(mut self) -> Self {
         self.advice_only = true;
         self.is_selected = false;
         self
     }
 
-    /// Whether a repair run could still do something for this finding.
     pub fn is_repairable(&self) -> bool {
         !self.advice_only && !self.is_fixed && !self.is_reboot_pending
     }
 
-    /// Whether the next repair run works on this finding.
     pub fn will_repair(&self) -> bool {
         self.is_selected && self.is_repairable()
     }
 
-    /// Mark whether this repair requires a restart. Rebooting repairs start
-    /// unselected so unattended runs never force unexpected restarts.
     pub fn with_requires_reboot(mut self, requires_reboot: bool) -> Self {
         self.requires_reboot = requires_reboot;
         if requires_reboot {
@@ -545,38 +408,26 @@ impl Issue {
         self
     }
 
-    /// Set whether this finding starts selected for repair. Opt-in findings
-    /// (such as emptying the Recycle Bin) can start unselected without needing
-    /// [`RiskScore::High`]. Advice-only findings always remain unselected.
     pub fn with_selected(mut self, is_selected: bool) -> Self {
         self.is_selected = is_selected && !self.advice_only;
         self
     }
 
-    /// Pin this finding to a specific [`RepairPhase`] during repair runs.
     pub fn with_repair_phase(mut self, phase: RepairPhase) -> Self {
         self.repair_phase = Some(phase);
         self
     }
 
-    /// Untick this finding automatically if a repair attempt fails.
     pub fn with_deselect_on_failure(mut self, deselect: bool) -> Self {
         self.deselect_on_failure = deselect;
         self
     }
 
-    /// The dependency phase this finding executes in during a repair run.
     pub fn effective_repair_phase(&self) -> RepairPhase {
         RepairPhase::classify(self)
     }
 }
 
-/// Fails the test of a check that makes a finding
-/// [`crate::utils::usage_data::fix_kind`] does not know: its repairs would be
-/// counted as `other`, and nothing else would say so (#428).
-///
-/// Only for findings made in `src/modules`; other tests make up their IDs.
-/// The offline checks are left out, they never report usage data.
 #[cfg(test)]
 fn assert_has_a_kind(id: &str, module_id: &str, made_in: &str) {
     let by_a_check = made_in.replace('\\', "/").contains("src/modules/");
