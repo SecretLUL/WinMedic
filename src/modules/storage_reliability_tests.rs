@@ -71,7 +71,7 @@ fn assert_advice_only(issue: &Issue) {
 #[test]
 fn parses_and_evaluates_reliability_constructed_fixture() {
     let text = decode_output_in(RELIABILITY_FIXTURE, CodePage::of("powershell"));
-    let snapshot = parse_storage_reliability_json(&text).expect("valid fixture JSON");
+    let snapshot: ReliabilitySnapshot = parse_ps_json(&text).expect("valid fixture JSON");
     assert!(snapshot.ok);
     assert_eq!(snapshot.disks.len(), 4);
 
@@ -278,7 +278,7 @@ fn reliability_duplicate_and_empty_serials_produce_unique_ids() {
 #[test]
 fn parses_and_evaluates_bitlocker_constructed_fixtures() {
     let text = decode_output_in(BITLOCKER_FIXTURE, CodePage::of("powershell"));
-    let snapshot = parse_bitlocker_status_json(&text).expect("valid BitLocker fixture JSON");
+    let snapshot: BitLockerSnapshot = parse_ps_json(&text).expect("valid BitLocker fixture JSON");
     let res = evaluate_bitlocker_status("storage", &snapshot);
     assert!(res.not_checked.is_empty(), "{:?}", res.not_checked);
     assert_eq!(res.issues.len(), 2, "{:?}", res.issues);
@@ -303,7 +303,8 @@ fn parses_and_evaluates_bitlocker_constructed_fixtures() {
 
     // Unsupported fixture (Windows edition / VM missing WMI class) skips cleanly.
     let unsup_text = decode_output_in(BITLOCKER_UNSUPPORTED_FIXTURE, CodePage::of("powershell"));
-    let unsup_snap = parse_bitlocker_status_json(&unsup_text).expect("valid unsupported fixture");
+    let unsup_snap: BitLockerSnapshot =
+        parse_ps_json(&unsup_text).expect("valid unsupported fixture");
     let unsup_res = evaluate_bitlocker_status("storage", &unsup_snap);
     assert!(unsup_res.issues.is_empty());
     assert!(unsup_res.not_checked.is_empty());
