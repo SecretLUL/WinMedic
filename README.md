@@ -117,7 +117,7 @@ only for this:
   confirm the first-start modal, and controllable anytime under
   **Settings → General** with *Check for updates automatically* and *Search for
   pre-releases*, which defaults to on in pre-release builds and off in stable
-  releases) and downloads it only when you click *Update now*. GitHub's
+  releases) and opens the GitHub release page in your browser only when you choose to download an update. GitHub's
   [privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
   applies to both.
 - **Scan:** it tests your internet connection by looking up `dns.google` and
@@ -192,11 +192,7 @@ an incomplete scan; without `--json` the console names each failed module
 
 ## Uninstall
 
-Click *Settings → General → Remove WinMedic from this PC*. WinMedic asks once, closes
-and deletes itself with everything it keeps: your settings, logs and reports,
-the registry backups, and WinGet's or Chocolatey's entry if you installed it
-with one of them. Nothing is left to
-do by hand. Windows' restore points stay.
+Click *Settings → General → Remove WinMedic*. WinMedic asks once, closes, and removes its data folder (settings, logs, reports, and registry backups) along with legacy registrations. Delete the `.exe` yourself, or run `winget uninstall` / `choco uninstall winmedic` if you installed it with a package manager. Windows restore points stay.
 
 For scripts, `winmedic --uninstall --purge` deletes the data, and
 `winmedic --uninstall` only what a version up to 1.1 registered with Windows; see
