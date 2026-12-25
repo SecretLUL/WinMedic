@@ -445,12 +445,7 @@ impl ScanHarness {
             }
         }
         if self.healthy_extras {
-            mock.add_response("Get-NetTCPSetting", CmdOutput::ok("3|Normal\r\n"));
-            mock.add_response(
-                "Get-NetRoute",
-                CmdOutput::ok(r#"{"adapters":[],"interfaces":[],"routes":[]}"#),
-            );
-            mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+            mock.add_healthy_network_extras();
         }
 
         let probed = Arc::new(std::sync::Mutex::new(Vec::new()));

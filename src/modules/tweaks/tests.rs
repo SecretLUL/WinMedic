@@ -85,77 +85,6 @@ fn backing_up(mock: MockCommandRunner, dir: &Path) -> TweaksModule {
     )
 }
 
-fn add_standalone_membership(mock: &MockCommandRunner) {
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "dsregcmd.exe",
-        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
-    );
-}
-
-fn add_healthy_reg_checks(mock: &MockCommandRunner) {
-    mock.add_response(
-        r"Session Manager\Environment",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\r\n",
-        ),
-    );
-    mock.add_response(
-        r"HKLM\SOFTWARE\Classes\exefile\shell\open\command",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n",
-        ),
-    );
-    mock.add_response(
-        "/v Userinit",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
-        ),
-    );
-}
-
-fn add_healthy_ps_checks(mock: &MockCommandRunner) {
-    mock.add_response(
-        "Get-NetFirewallProfile",
-        CmdOutput::ok(
-            r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Private","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Public","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#,
-        ),
-    );
-    mock.add_response(
-        "Confirm-SecureBootUEFI",
-        CmdOutput::ok(r#"{"ok":true,"firmware":"UEFI","secure_boot":true}"#),
-    );
-    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-}
-
-pub(super) fn add_healthy_extra_checks(mock: &MockCommandRunner) {
-    add_healthy_ps_checks(mock);
-    mock.add_response(
-        r"SecureBoot\Servicing",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    Updated\r\n    WindowsUEFICA2023Capable    REG_DWORD    0x2\r\n",
-        ),
-    );
-    add_healthy_reg_checks(mock);
-}
-
-/// Every service enabled, no policy, standalone PC, clean BCD, Defender,
-/// Firewall, Secure Boot, HVCI, Path, file associations, and Winlogon.
-fn healthy(mock: &MockCommandRunner) {
-    add_standalone_membership(mock);
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    add_healthy_extra_checks(mock);
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-}
-
 fn services_listed(mock: &MockCommandRunner) {
     mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
 }
@@ -393,10 +322,11 @@ async fn notes_after(name: &str, mock: MockCommandRunner) -> Vec<String> {
 #[tokio::test]
 async fn healthy_pc_raises_no_issues_and_clears_previous_not_checked_notes() {
     let dir = sandbox("healthy");
-    let mock = MockCommandRunner::new();
-    services_listed(&mock);
-    healthy(&mock);
-    let m = module(mock, dir.path(), b"127.0.0.1 localhost\r\n");
+    let m = module(
+        MockCommandRunner::healthy_pc(),
+        dir.path(),
+        b"127.0.0.1 localhost\r\n",
+    );
     m.not_checked.push("From the scan before.");
     let issues = m.scan(None).await.unwrap();
     assert!(issues.is_empty(), "{issues:?}");
@@ -437,7 +367,7 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     // 2. Standalone PC whose policies and registry keys cannot be read.
     let mock = MockCommandRunner::new();
     services_listed(&mock);
-    add_standalone_membership(&mock);
+    mock.add_standalone_membership();
     mock.add_response(
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
@@ -446,7 +376,7 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
-    add_healthy_ps_checks(&mock);
+    mock.add_healthy_tweaks_ps_checks();
     mock.add_response("reg.exe", refused());
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     assert_eq!(
@@ -465,19 +395,17 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     );
 
     // 3. Defender policy set, neither Defender nor AV product list answers.
-    let mock = MockCommandRunner::new();
-    services_listed(&mock);
-    mock.add_response(
-        format!("query {DEFENDER_POLICY_KEY}"),
-        CmdOutput::ok(defender_switched_off()),
-    );
-    mock.add_response(
-        "Get-MpComputerStatus",
-        CmdOutput::ok(
-            "MP|FAILED|HRESULT 0x80041010,Get-MpComputerStatus\r\nAV|FAILED|HRESULT 0x8004100e,Get-CimInstance\r\n",
-        ),
-    );
-    healthy(&mock);
+    let mock = MockCommandRunner::healthy_pc()
+        .with_override(
+            format!("query {DEFENDER_POLICY_KEY}"),
+            CmdOutput::ok(defender_switched_off()),
+        )
+        .with_override(
+            "Get-MpComputerStatus",
+            CmdOutput::ok(
+                "MP|FAILED|HRESULT 0x80041010,Get-MpComputerStatus\r\nAV|FAILED|HRESULT 0x8004100e,Get-CimInstance\r\n",
+            ),
+        );
     assert_eq!(
         notes_after("defender_unknown", mock).await,
         [DEFENDER_POLICY_NOT_CHECKED]
@@ -489,12 +417,12 @@ async fn silent_skips_in_services_defender_and_hosts_report_not_checked() {
     let dir = sandbox("m14_not_checked");
     let mock = MockCommandRunner::new();
     services_listed(&mock);
-    add_standalone_membership(&mock);
+    mock.add_standalone_membership();
     mock.add_response(
         format!("query {DEFENDER_POLICY_KEY}"),
         CmdOutput::ok(defender_switched_off()),
     );
-    add_healthy_reg_checks(&mock);
+    mock.add_healthy_tweaks_reg_checks();
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     // No mock for `sc.exe qc` or `Get-MpComputerStatus`; hosts file missing.
     let m = TweaksModule::with_paths(
@@ -524,10 +452,9 @@ async fn silent_skips_in_services_defender_and_hosts_report_not_checked() {
 #[tokio::test]
 async fn core_service_scan_sets_selection_benefit_and_restart_steps() {
     let dir = sandbox("svc_scan");
-    let mock = MockCommandRunner::new();
-    mock.add_response("qc Dhcp", CmdOutput::ok(sc_qc_output("Dhcp", 4)));
-    mock.add_response("qc WSearch", CmdOutput::ok(sc_qc_output("WSearch", 4)));
-    healthy(&mock);
+    let mock = MockCommandRunner::healthy_pc()
+        .with_override("qc Dhcp", CmdOutput::ok(sc_qc_output("Dhcp", 4)))
+        .with_override("qc WSearch", CmdOutput::ok(sc_qc_output("WSearch", 4)));
     let issues = module(mock, dir.path(), b"").scan(None).await.unwrap();
     assert_eq!(issues.len(), 2, "{issues:?}");
 
@@ -543,9 +470,8 @@ async fn core_service_scan_sets_selection_benefit_and_restart_steps() {
     assert!(search.fix_steps.iter().any(|s| s == "net start WSearch"));
 
     // auto_restart_services = false omits `net start`.
-    let mock_no_restart = MockCommandRunner::new();
-    mock_no_restart.add_response("qc Dhcp", CmdOutput::ok(sc_qc_output("Dhcp", 4)));
-    healthy(&mock_no_restart);
+    let mock_no_restart = MockCommandRunner::healthy_pc()
+        .with_override("qc Dhcp", CmdOutput::ok(sc_qc_output("Dhcp", 4)));
     let issues = module_with_config(
         mock_no_restart,
         dir.path(),
@@ -687,10 +613,7 @@ async fn service_scan_flags_access_denied_as_not_checked_but_ignores_1060() {
         ),
     ] {
         let dir = sandbox(svc);
-        let mock = MockCommandRunner::new();
-        services_listed(&mock);
-        mock.add_response(format!("qc {svc}"), qc_out);
-        healthy(&mock);
+        let mock = MockCommandRunner::healthy_pc().with_override(format!("qc {svc}"), qc_out);
         let m = module(mock, dir.path(), b"");
         assert!(m.scan(None).await.unwrap().is_empty(), "{label}");
         assert_eq!(
@@ -750,10 +673,9 @@ fn start_output(service: &str, start: u32) -> CmdOutput {
 #[tokio::test]
 async fn a_service_sc_config_may_not_change_is_offered_unticked_until_a_restart() {
     let dir = sandbox("svc_registry_scan");
-    let mock = MockCommandRunner::new();
-    mock.add_response("qc Dnscache", CmdOutput::ok(sc_qc_output("Dnscache", 4)));
-    mock.add_response("qc msiserver", CmdOutput::ok(sc_qc_output("msiserver", 4)));
-    healthy(&mock);
+    let mock = MockCommandRunner::healthy_pc()
+        .with_override("qc Dnscache", CmdOutput::ok(sc_qc_output("Dnscache", 4)))
+        .with_override("qc msiserver", CmdOutput::ok(sc_qc_output("msiserver", 4)));
     let issues = backing_up(mock, dir.path()).scan(None).await.unwrap();
     assert_eq!(
         issue_ids(&issues),
@@ -1022,18 +944,17 @@ fn real_wu_policy_fixture_raises_nothing_and_driver_exclusion_tracks_value() {
 #[tokio::test]
 async fn the_check_for_updates_hint_is_cleared_by_removing_its_value() {
     let dir = sandbox("wu_check_hidden");
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        format!("query {WU_POLICY_KEY}"),
-        CmdOutput::ok(wu_policy_with(&["SetDisableUXWUAccess"], &[])),
-    );
+    let mock = MockCommandRunner::healthy_pc()
+        .with_override(
+            format!("query {WU_POLICY_KEY}"),
+            CmdOutput::ok(wu_policy_with(&["SetDisableUXWUAccess"], &[])),
+        )
+        .with_override("reg.exe delete", CmdOutput::ok(""));
     mock.add_response_after(
         "reg.exe delete",
         format!("query {WU_POLICY_KEY}"),
         CmdOutput::ok(decode_output(WU_POLICY)),
     );
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    healthy(&mock);
     let m = module(mock.clone(), dir.path(), b"");
 
     let issues = m.scan(None).await.unwrap();
@@ -1165,15 +1086,13 @@ async fn store_policy_scan_depends_on_windows_edition() {
         ),
     ] {
         let dir = sandbox(label);
-        let mock = MockCommandRunner::new();
-        mock.add_response(
+        let mock = MockCommandRunner::healthy_pc().with_override(
             format!("query {STORE_POLICY_KEY}"),
             CmdOutput::ok(store_policy(false)),
         );
         if let Some(edition) = edition {
-            mock.add_response("/v EditionID", edition_output(edition));
+            mock.override_response("/v EditionID", edition_output(edition));
         }
-        healthy(&mock);
         let issues = module(mock.clone(), dir.path(), b"")
             .scan(None)
             .await
@@ -1334,7 +1253,7 @@ async fn domain_and_entra_membership_gate_policy_findings() {
                 "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\r\n    WUServer    REG_SZ    http://wsus.corp:8530\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\r\n    UseWUServer    REG_DWORD    0x1",
             ),
         );
-        add_healthy_extra_checks(&mock);
+        mock.add_healthy_tweaks_extra_checks();
         mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
         mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -1505,7 +1424,7 @@ async fn policy_repair_with_backup_exports_before_delete_and_aborts_on_backup_fa
         format!("query {WU_POLICY_KEY}"),
         CmdOutput::ok(decode_output(WU_POLICY)),
     );
-    add_standalone_membership(&mock);
+    mock.add_standalone_membership();
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
     let mod_backup = backing_up(mock.clone(), dir.path());
@@ -1807,13 +1726,12 @@ async fn defender_policy_scan_depends_on_protection_status() {
         ("defender_other_av_active", other_av, None),
     ] {
         let dir = sandbox(label);
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            format!("query {DEFENDER_POLICY_KEY}"),
-            CmdOutput::ok(defender_switched_off()),
-        );
-        mock.add_response("Get-MpComputerStatus", CmdOutput::ok(status));
-        healthy(&mock);
+        let mock = MockCommandRunner::healthy_pc()
+            .with_override(
+                format!("query {DEFENDER_POLICY_KEY}"),
+                CmdOutput::ok(defender_switched_off()),
+            )
+            .with_override("Get-MpComputerStatus", CmdOutput::ok(status));
 
         let issues = module(mock, dir.path(), b"").scan(None).await.unwrap();
         match expected_severity {
@@ -2008,8 +1926,7 @@ fn core_device_table_invariants_and_disabled_problem_gate() {
 
 async fn scan_devices(devices: Vec<PnpDevice>) -> Vec<Issue> {
     let dir = sandbox("devices_scan");
-    let mock = MockCommandRunner::new();
-    healthy(&mock);
+    let mock = MockCommandRunner::healthy_pc();
     mock.set_devices(devices);
     module(mock, dir.path(), b"").scan(None).await.unwrap()
 }
@@ -2301,9 +2218,8 @@ async fn split_threshold_scan_respects_ram_and_threshold_values() {
         ),
     ] {
         let dir = sandbox("split_scan");
-        let mock = MockCommandRunner::new();
-        mock.add_response("/v SvcHostSplitThresholdInKB", answer);
-        healthy(&mock);
+        let mock =
+            MockCommandRunner::healthy_pc().with_override("/v SvcHostSplitThresholdInKB", answer);
         let m = module(mock.clone(), dir.path(), b"").with_ram(Arc::new(move || ram_bytes));
         let issues = m.scan(None).await.unwrap();
         if expect_finding {
@@ -2444,7 +2360,9 @@ fn with_camera(problem: u32) -> Vec<PnpDevice> {
 
 async fn scan_chains(services: MockCommandRunner, devices: Vec<PnpDevice>) -> Vec<Issue> {
     let dir = sandbox("chain_scan");
-    healthy(&services);
+    services.add_healthy_tweaks_checks();
+    services.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+    services.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     services.set_devices(devices);
     module(services, dir.path(), b"").scan(None).await.unwrap()
 }

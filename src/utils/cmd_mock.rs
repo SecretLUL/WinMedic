@@ -273,9 +273,163 @@ impl CommandRunner for MockCommandRunner {
 }
 
 #[cfg(test)]
+impl MockCommandRunner {
+    fn add_ok_all(&self, entries: &[(&str, &str)]) {
+        for &(pat, out) in entries {
+            self.add_response(pat, CmdOutput::ok(out));
+        }
+    }
+
+    /// Insert a response ahead of static patterns to override baseline defaults.
+    pub fn override_response(&self, pat: impl Into<String>, output: CmdOutput) {
+        self.responses
+            .lock()
+            .unwrap()
+            .insert(0, (pat.into(), Ok(output)));
+    }
+
+    /// Insert a transport/spawn error ahead of static patterns.
+    pub fn override_error(&self, pat: impl Into<String>, error: impl Into<String>) {
+        self.responses
+            .lock()
+            .unwrap()
+            .insert(0, (pat.into(), Err(error.into())));
+    }
+
+    /// Insert a timeout error ahead of static patterns.
+    pub fn override_timeout(&self, pat: impl Into<String>, prog: impl Into<String>, d: Duration) {
+        self.override_error(pat, timed_out(&prog.into(), d));
+    }
+
+    /// Chainable override returning `self` for inline mock setup.
+    pub fn with_override(self, pat: impl Into<String>, output: CmdOutput) -> Self {
+        self.override_response(pat, output);
+        self
+    }
+
+    /// Baseline "healthy PC" mock covering cleaner, tweaks, and network defaults.
+    pub fn healthy_pc() -> Self {
+        use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
+        let mock = Self::new();
+        mock.add_healthy_driver_store();
+        mock.add_healthy_tweaks_checks();
+        mock.add_healthy_network_extras();
+        let dism_ok =
+            "Number of Reclaimable Packages : 0\nComponent Store Cleanup Recommended : No\n";
+        mock.add_ok_all(&[
+            ("AnalyzeComponentStore", dism_ok),
+            (
+                "StartComponentCleanup",
+                "The operation completed successfully.",
+            ),
+            ("query type=", &sc_query_output("x", 4)),
+            ("sc.exe", &sc_qc_output("x", 3)),
+        ]);
+        mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+        mock
+    }
+
+    /// Populate a healthy signed driver store (`pnputil.exe` + `Win32_PnPSignedDriver`).
+    pub fn add_healthy_driver_store(&self) {
+        let pnp = "Published Name:     oem1.inf\r\nOriginal Name:      demo.inf\r\nProvider Name:      Contoso\r\nClass Name:         System\r\nClass GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}\r\nDriver Version:     01/01/2026 1.0.0.0\r\nSigner Name:        Microsoft Windows Hardware Compatibility Publisher\r\n";
+        let drv =
+            "oem1.inf|Contoso|{4d36e97d-e325-11ce-bfc1-08002be10318}|1.0.0.0|ROOT\\DEMO\\0000\r\n";
+        self.add_ok_all(&[("pnputil.exe", pnp), ("Win32_PnPSignedDriver", drv)]);
+    }
+
+    /// Populate standalone workgroup/Entra membership responses.
+    pub fn add_standalone_membership(&self) {
+        let dsreg = include_bytes!("../../tests/fixtures/console/dsregcmd_status.bin");
+        let dsreg = crate::utils::decode::decode_output(dsreg);
+        self.add_ok_all(&[("PartOfDomain", "False\r\n"), ("dsregcmd.exe", &dsreg)]);
+    }
+
+    /// Populate healthy tweaks registry checks (`Path`, `exefile`, `Userinit`).
+    pub fn add_healthy_tweaks_reg_checks(&self) {
+        self.add_ok_all(&[
+            (r"Session Manager\Environment", "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\r\n"),
+            (r"HKLM\SOFTWARE\Classes\exefile\shell\open\command", "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n"),
+            ("/v Userinit", "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n"),
+        ]);
+    }
+
+    /// Populate healthy tweaks PowerShell checks (firewall, Secure Boot, event log).
+    pub fn add_healthy_tweaks_ps_checks(&self) {
+        let fw = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Private","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Public","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#;
+        let sb = r#"{"ok":true,"firmware":"UEFI","secure_boot":true}"#;
+        self.add_ok_all(&[
+            ("Get-NetFirewallProfile", fw),
+            ("Confirm-SecureBootUEFI", sb),
+            ("wevtutil.exe", ""),
+        ]);
+    }
+
+    /// Populate healthy tweaks extra checks (PS checks, Secure Boot CA, reg checks).
+    pub fn add_healthy_tweaks_extra_checks(&self) {
+        self.add_healthy_tweaks_ps_checks();
+        let sb_ca = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    Updated\r\n    WindowsUEFICA2023Capable    REG_DWORD    0x2\r\n";
+        self.add_response(r"SecureBoot\Servicing", CmdOutput::ok(sb_ca));
+        self.add_healthy_tweaks_reg_checks();
+    }
+
+    /// Populate membership, BCD, Defender prefs, and tweaks extra checks.
+    pub fn add_healthy_tweaks_checks(&self) {
+        self.add_standalone_membership();
+        self.add_ok_all(&[
+            ("BcdStore", r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
+            (
+                "Get-MpPreference",
+                r#"{"ok":true,"paths":[],"extensions":[]}"#,
+            ),
+        ]);
+        self.add_healthy_tweaks_extra_checks();
+    }
+
+    /// Populate healthy network baseline checks (TCP setting, routes, event log, ping).
+    pub fn add_healthy_network_extras(&self) {
+        self.add_ok_all(&[
+            ("Get-NetTCPSetting", "3|Normal\r\n"),
+            (
+                "Get-NetRoute",
+                r#"{"adapters":[],"interfaces":[],"routes":[]}"#,
+            ),
+            ("wevtutil.exe", ""),
+            ("ping.exe", "Antwort von 1.1.1.1: Bytes=32 Zeit=7ms TTL=57"),
+        ]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::cmd::is_timeout;
+
+    #[tokio::test]
+    async fn healthy_pc_supports_overrides_over_baseline_defaults() {
+        let mock =
+            MockCommandRunner::healthy_pc().with_override("reg.exe", CmdOutput::ok("OVERRIDDEN"));
+        mock.override_error("broken.exe", "boom");
+        mock.override_timeout("slow.exe", "slow.exe", Duration::from_secs(3));
+        assert_eq!(
+            mock.run("reg.exe", &["query"], Duration::from_secs(1))
+                .await
+                .unwrap()
+                .stdout,
+            "OVERRIDDEN"
+        );
+        assert_eq!(
+            mock.run("broken.exe", &[], Duration::from_secs(1))
+                .await
+                .unwrap_err(),
+            "boom"
+        );
+        assert!(is_timeout(
+            &mock
+                .run("slow.exe", &[], Duration::from_secs(1))
+                .await
+                .unwrap_err()
+        ));
+    }
 
     #[tokio::test]
     async fn mock_supports_sequences_errors_timeouts_and_hooks() {
