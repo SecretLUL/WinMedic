@@ -1,9 +1,4 @@
-//! WinMedic running as another account than the one signed in (#423).
-//!
-//! A standard user who types an administrator's password gets a WinMedic that
-//! runs as that administrator: `HKCU` and the profile folders are the
-//! administrator's, not those of the person at the PC. Here the per-user parts
-//! of the checks are taken out, and each check says what it left out.
+//! Guards per-user checks when WinMedic runs under a different account than the signed-in user.
 
 use super::{DiagnosticModule, FixProgress, ModuleProgress, Repaired};
 use crate::engine::issue::Issue;
@@ -16,81 +11,73 @@ use tokio::sync::mpsc::Sender;
 
 const REFUSED: &str = "WinMedic runs as a different account than the one signed in, so this would change the wrong account. Nothing was changed.";
 
-/// What one check leaves out.
-struct PerUser {
-    module_id: &'static str,
-    /// Completes "..., so {parts} were not checked."
-    parts: &'static str,
-    /// The IDs (or their prefixes) of findings that are only about the
-    /// account. A saved scan can still hold one from another session.
-    findings: &'static [&'static str],
-}
-
-const PER_USER: [PerUser; 6] = [
-    PerUser {
-        module_id: "network",
-        parts: "the proxy settings of the signed-in user",
-        findings: &["net_proxy_active", "net_autoconfig_url"],
-    },
-    PerUser {
-        module_id: "registry_startup",
-        parts: "the autostart entries of the signed-in user",
-        findings: &["reg_orphaned_hkcu_"],
-    },
-    PerUser {
-        module_id: "shell_folders",
-        parts: "the personal folders of the signed-in user",
-        findings: &["shell_folder_"],
-    },
-    PerUser {
-        module_id: "tweaks",
-        parts: "the policies and file associations of the signed-in user",
-        findings: &["tweak_file_assoc_lnk_userchoice"],
-    },
-    PerUser {
-        module_id: "system_cleaner",
-        parts: "the browser caches, other caches and Recycle Bin of the signed-in user",
-        findings: &[
+/// `(module_id, omitted parts label, finding ID prefixes)`
+const PER_USER: [(&str, &str, &[&str]); 6] = [
+    (
+        "network",
+        "the proxy settings of the signed-in user",
+        &["net_proxy_active", "net_autoconfig_url"],
+    ),
+    (
+        "registry_startup",
+        "the autostart entries of the signed-in user",
+        &["reg_orphaned_hkcu_"],
+    ),
+    (
+        "shell_folders",
+        "the personal folders of the signed-in user",
+        &["shell_folder_"],
+    ),
+    (
+        "tweaks",
+        "the policies and file associations of the signed-in user",
+        &["tweak_file_assoc_lnk_userchoice"],
+    ),
+    (
+        "system_cleaner",
+        "the browser caches, other caches and Recycle Bin of the signed-in user",
+        &[
             "sys_clean_browser_cache",
             "sys_clean_shader_certs",
             "sys_clean_recycle_bin",
         ],
-    },
-    PerUser {
-        module_id: "storage",
-        parts: "the temp folder and icon cache of the signed-in user",
-        findings: &["storage_icon_cache_bloated"],
-    },
+    ),
+    (
+        "storage",
+        "the temp folder and icon cache of the signed-in user",
+        &["storage_icon_cache_bloated"],
+    ),
 ];
 
-/// Wrap every check that has a per-user part; the others stay as they are.
 pub(super) fn leaving_out_the_account(
     modules: Vec<Arc<dyn DiagnosticModule>>,
 ) -> Vec<Arc<dyn DiagnosticModule>> {
     modules
         .into_iter()
-        .map(|inner| -> Arc<dyn DiagnosticModule> {
-            match PER_USER.iter().find(|p| p.module_id == inner.id()) {
-                Some(per_user) => Arc::new(MachineOnly { inner, per_user }),
+        .map(
+            |inner| match PER_USER.iter().find(|(id, _, _)| *id == inner.id()) {
+                Some(&(_, parts, findings)) => Arc::new(MachineOnly {
+                    inner,
+                    parts,
+                    findings,
+                }) as Arc<dyn DiagnosticModule>,
                 None => inner,
-            }
-        })
+            },
+        )
         .collect()
 }
 
-/// A check without its per-user part: says so, and refuses the repairs of it.
 struct MachineOnly {
     inner: Arc<dyn DiagnosticModule>,
-    per_user: &'static PerUser,
+    parts: &'static str,
+    findings: &'static [&'static str],
 }
 
 impl MachineOnly {
     fn repairable(&self, issue_id: &str) -> Result<(), String> {
-        let findings = self.per_user.findings;
-        if findings.iter().any(|id| issue_id.starts_with(id)) {
-            return Err(REFUSED.to_string());
-        }
-        Ok(())
+        (!self.findings.iter().any(|id| issue_id.starts_with(id)))
+            .then_some(())
+            .ok_or_else(|| REFUSED.into())
     }
 }
 
@@ -99,77 +86,56 @@ impl DiagnosticModule for MachineOnly {
     fn id(&self) -> &'static str {
         self.inner.id()
     }
-
     fn name(&self) -> &'static str {
         self.inner.name()
     }
-
     fn description(&self) -> &'static str {
         self.inner.description()
     }
-
     fn icon(&self) -> &'static str {
         self.inner.icon()
     }
-
     fn scan_weight(&self) -> u32 {
         self.inner.scan_weight()
     }
 
-    async fn scan(
-        &self,
-        progress_tx: Option<Sender<ModuleProgress>>,
-    ) -> Result<Vec<Issue>, String> {
-        self.inner.scan(progress_tx).await
+    async fn scan(&self, tx: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+        self.inner.scan(tx).await
     }
 
     fn not_checked(&self) -> Vec<String> {
         let mut notes = self.inner.not_checked();
         notes.push(format!(
             "WinMedic runs as a different account than the one signed in, so {} were not checked.",
-            self.per_user.parts
+            self.parts
         ));
         notes
     }
 
-    async fn fix(
-        &self,
-        issue_id: &str,
-        progress_tx: Option<Sender<FixProgress>>,
-    ) -> Result<String, String> {
-        self.repairable(issue_id)?;
-        self.inner.fix(issue_id, progress_tx).await
+    async fn fix(&self, id: &str, tx: Option<Sender<FixProgress>>) -> Result<String, String> {
+        self.repairable(id)?;
+        self.inner.fix(id, tx).await
     }
 
-    async fn repair(
-        &self,
-        issue_id: &str,
-        progress_tx: Option<Sender<FixProgress>>,
-    ) -> Result<Repaired, String> {
-        self.repairable(issue_id)?;
-        self.inner.repair(issue_id, progress_tx).await
+    async fn repair(&self, id: &str, tx: Option<Sender<FixProgress>>) -> Result<Repaired, String> {
+        self.repairable(id)?;
+        self.inner.repair(id, tx).await
     }
 
     async fn repair_cancellable(
         &self,
-        issue_id: &str,
-        progress_tx: Option<Sender<FixProgress>>,
+        id: &str,
+        tx: Option<Sender<FixProgress>>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Option<Result<Repaired, String>> {
-        if let Err(refused) = self.repairable(issue_id) {
-            return Some(Err(refused));
+        if let Err(e) = self.repairable(id) {
+            return Some(Err(e));
         }
-        self.inner
-            .repair_cancellable(issue_id, progress_tx, cancel)
-            .await
+        self.inner.repair_cancellable(id, tx, cancel).await
     }
 }
 
-/// A registry whose `HKCU` reads as empty and cannot be changed.
-///
-/// Empty rather than an error: a check that reads the same setting from
-/// `HKLM` and `HKCU` would give up on both. That the account's half is
-/// missing is said by [`MachineOnly`].
+/// Registry wrapper where `HKCU` reads empty (so `HKLM` checks proceed) and writes fail.
 pub(super) struct WithoutHkcu(pub(super) Arc<dyn RegistryStore>);
 
 fn is_hkcu(key: &str) -> bool {
@@ -178,10 +144,7 @@ fn is_hkcu(key: &str) -> bool {
 }
 
 fn writable(key: &str) -> Result<(), String> {
-    if is_hkcu(key) {
-        return Err(REFUSED.to_string());
-    }
-    Ok(())
+    (!is_hkcu(key)).then_some(()).ok_or_else(|| REFUSED.into())
 }
 
 #[async_trait::async_trait]
@@ -197,7 +160,6 @@ impl RegistryStore for WithoutHkcu {
         }
         self.0.query_key(key, view, recursive).await
     }
-
     async fn read_value(
         &self,
         key: &str,
@@ -209,7 +171,6 @@ impl RegistryStore for WithoutHkcu {
         }
         self.0.read_value(key, target, view).await
     }
-
     async fn read_default_value_state(
         &self,
         key: &str,
@@ -220,14 +181,12 @@ impl RegistryStore for WithoutHkcu {
         }
         self.0.read_default_value_state(key, view).await
     }
-
     async fn read_string_values(&self, key: &str, view: RegView) -> Result<Vec<RegValue>, String> {
         if is_hkcu(key) {
             return Ok(Vec::new());
         }
         self.0.read_string_values(key, view).await
     }
-
     async fn set_value(
         &self,
         key: &str,
@@ -238,7 +197,6 @@ impl RegistryStore for WithoutHkcu {
         writable(key)?;
         self.0.set_value(key, target, data, view).await
     }
-
     async fn delete_value(
         &self,
         key: &str,
@@ -248,12 +206,10 @@ impl RegistryStore for WithoutHkcu {
         writable(key)?;
         self.0.delete_value(key, target, view).await
     }
-
     async fn delete_key(&self, key: &str, view: RegView) -> Result<bool, String> {
         writable(key)?;
         self.0.delete_key(key, view).await
     }
-
     async fn export_key_to_file(
         &self,
         key: &str,
@@ -263,16 +219,10 @@ impl RegistryStore for WithoutHkcu {
         writable(key)?;
         self.0.export_key_to_file(key, dest_file, view).await
     }
-
-    /// Still answers for both hives: it only names the CLSIDs of a DLL
-    /// Explorer already crashed in, and those are blocked under `HKLM`.
-    async fn find_clsid_inproc_servers(
-        &self,
-        dll_name: &str,
-    ) -> Result<Vec<(String, String)>, String> {
-        self.0.find_clsid_inproc_servers(dll_name).await
+    /// Reads both hives: only names CLSIDs of crashing DLLs, which are blocked under `HKLM`.
+    async fn find_clsid_inproc_servers(&self, dll: &str) -> Result<Vec<(String, String)>, String> {
+        self.0.find_clsid_inproc_servers(dll).await
     }
-
     fn is_live_host(&self) -> bool {
         self.0.is_live_host()
     }
@@ -363,11 +313,11 @@ mod tests {
             &ModuleConfig::default(),
             Arc::new(MockCommandRunner::new()),
         );
-        for per_user in &PER_USER {
+        for (module_id, _, _) in &PER_USER {
             assert!(
-                modules.iter().any(|m| m.id() == per_user.module_id),
+                modules.iter().any(|m| m.id() == *module_id),
                 "{}",
-                per_user.module_id
+                module_id
             );
         }
     }
