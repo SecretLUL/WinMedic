@@ -1,27 +1,4 @@
-//! Expired `Windows.old` detection and opt-in safe removal.
-//!
-//! After a Windows feature update or in-place upgrade, Windows moves the
-//! previous OS installation into `<SystemDrive>\Windows.old` so the user can
-//! roll back within Windows' recovery window: 10 days, or up to 60 where
-//! `DISM /Set-OSUninstallWindow` set it. Sometimes Windows fails to remove
-//! the folder automatically after that window expires, leaving tens of
-//! gigabytes behind.
-//!
-//! Safety invariants enforced here:
-//! - Path is derived exclusively from an injectable seam (`CleanerPaths::sys_root`
-//!   or explicit [`WindowsOldConfig`]); an empty/inert `sys_root` never touches
-//!   `C:\Windows.old`.
-//! - Only flags `Windows.old` when its age is **strictly greater than 60 days**
-//!   (past the longest rollback window; future or unreadable timestamps fail safe)
-//!   AND its size meets or exceeds [`WINDOWS_OLD_MIN_BYTES`] (500 MiB).
-//! - Finding is `RiskScore::High` (starts unticked), `RepairPhase::StorageAndCleanup`,
-//!   `deletes_files = true`, and clearly warns that rolling back to the previous
-//!   Windows version will no longer be possible.
-//! - Removal uses `safe_fs` handle-based traversal (`FILE_OPEN_REPARSE_POINT`,
-//!   no `FILE_SHARE_DELETE`) so NTFS junctions or symlinks inside `Windows.old`
-//!   (such as legacy `Users\All Users` or `Documents and Settings` links) are
-//!   never followed into host directories, followed by mandatory read-back
-//!   verification.
+//! Expired `Windows.old` detection and opt-in handle-based removal.
 
 use crate::engine::issue::{Issue, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::modules::Repaired;
@@ -37,47 +14,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
-/// Finding ID for an expired `<SystemDrive>\Windows.old` directory.
 pub const ISSUE_ID: &str = "sys_clean_windows_old";
-
-/// The longest rollback window ("Go back" in Recovery settings) Windows can be
-/// set to, in days. The default is 10, but `DISM /Set-OSUninstallWindow` takes
-/// up to 60, and a folder still inside its window must not be offered for
-/// deletion.
+/// Longest rollback window Windows allows via `DISM /Set-OSUninstallWindow`.
 pub const WINDOWS_OLD_MIN_AGE_DAYS: u64 = 60;
-
-/// Strict minimum age before `Windows.old` may be flagged or removed.
-pub const WINDOWS_OLD_MIN_AGE: Duration =
-    Duration::from_secs(WINDOWS_OLD_MIN_AGE_DAYS * 24 * 60 * 60);
-
-/// Minimum size floor before raising a finding for expired `Windows.old`.
+pub const WINDOWS_OLD_MIN_AGE: Duration = Duration::from_secs(WINDOWS_OLD_MIN_AGE_DAYS * 86_400);
 pub const WINDOWS_OLD_MIN_BYTES: u64 = 500 * 1024 * 1024;
-
-/// Shown in `not_checked` when `Windows.old` could not be opened safely or the
-/// blocking inspection task did not complete.
 pub const NOT_CHECKED_WINDOWS_OLD: &str =
     "Expired Windows.old folder was not checked: the directory could not be safely inspected.";
-
-/// Shown in `not_checked` when `Windows.old` (or an ancestor) is a symlink or
-/// NTFS junction and was deliberately refused.
 pub const NOT_CHECKED_WINDOWS_OLD_LINK: &str =
     "Windows.old was not checked: the path is a symlink or NTFS junction, or lies behind one.";
 
-/// Result of [`scan_windows_old`] / [`scan_windows_old_with_config`].
 #[derive(Debug, Clone, Default)]
 pub struct WindowsOldScanResult {
     pub issue: Option<Issue>,
     pub not_checked: Vec<String>,
 }
 
-/// Number of 100-nanosecond ticks between 1601-01-01 and 1970-01-01 UTC.
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 
-/// Derive `<SystemDrive>\Windows.old` from `sys_root` (e.g. `C:\Windows` ->
-/// `C:\Windows.old`, or `<temp>\Windows` -> `<temp>\Windows.old`).
-///
-/// Returns `None` when `sys_root` is empty (as in [`super::CleanerPaths::inert`])
-/// so tests never fall back to host `C:\Windows.old`.
+/// Derive `<SystemDrive>\Windows.old` from `sys_root`; empty roots return `None`.
 pub fn discover_windows_old_dir(sys_root: &Path) -> Option<PathBuf> {
     if sys_root.as_os_str().is_empty() {
         return None;
@@ -85,58 +40,37 @@ pub fn discover_windows_old_dir(sys_root: &Path) -> Option<PathBuf> {
     sys_root.parent().map(|root| root.join("Windows.old"))
 }
 
-/// Configuration and test seam for `Windows.old` detection and removal.
 #[derive(Debug, Clone)]
 pub struct WindowsOldConfig {
-    /// Target `Windows.old` directory; `None` is inert and touches nothing.
     pub dir: Option<PathBuf>,
-    /// Strict minimum age (`age > min_age`) required before flagging/removing.
     pub min_age: Duration,
-    /// Minimum byte size required before flagging.
     pub min_bytes: u64,
-    /// Optional clock override for deterministic age checks in tests.
     pub now: Option<SystemTime>,
-    /// Optional modification-time override for deterministic tests.
     pub mtime_override: Option<SystemTime>,
 }
 
 impl WindowsOldConfig {
-    /// Production configuration derived from `CleanerPaths::sys_root`.
+    fn with_dir(dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            min_age: WINDOWS_OLD_MIN_AGE,
+            min_bytes: WINDOWS_OLD_MIN_BYTES,
+            now: None,
+            mtime_override: None,
+        }
+    }
+
     pub fn from_sys_root(sys_root: &Path) -> Self {
-        Self {
-            dir: discover_windows_old_dir(sys_root),
-            min_age: WINDOWS_OLD_MIN_AGE,
-            min_bytes: WINDOWS_OLD_MIN_BYTES,
-            now: None,
-            mtime_override: None,
-        }
+        Self::with_dir(discover_windows_old_dir(sys_root))
     }
-
-    /// Inert configuration that never inspects or touches any path.
     pub fn inert() -> Self {
-        Self {
-            dir: None,
-            min_age: WINDOWS_OLD_MIN_AGE,
-            min_bytes: WINDOWS_OLD_MIN_BYTES,
-            now: None,
-            mtime_override: None,
-        }
+        Self::with_dir(None)
     }
-
-    /// Explicit directory configuration for tests.
     pub fn at_dir(dir: PathBuf) -> Self {
-        Self {
-            dir: Some(dir),
-            min_age: WINDOWS_OLD_MIN_AGE,
-            min_bytes: WINDOWS_OLD_MIN_BYTES,
-            now: None,
-            mtime_override: None,
-        }
+        Self::with_dir(Some(dir))
     }
 }
 
-/// Result of inspecting the configured `Windows.old` directory without
-/// following any reparse point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsOldInspect {
     Absent,
@@ -148,55 +82,43 @@ pub enum WindowsOldInspect {
     },
 }
 
-/// Convert a signed Windows 100-ns FILETIME value to [`SystemTime`].
 fn filetime_to_system_time(ft: i64) -> Option<SystemTime> {
     if ft <= 0 {
         return None;
     }
-    if ft >= WINDOWS_TO_UNIX_EPOCH_100NS {
-        let ticks = (ft - WINDOWS_TO_UNIX_EPOCH_100NS) as u64;
-        let secs = ticks / 10_000_000;
-        let nanos = ((ticks % 10_000_000) * 100) as u32;
-        UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+    let (diff, add) = if ft >= WINDOWS_TO_UNIX_EPOCH_100NS {
+        ((ft - WINDOWS_TO_UNIX_EPOCH_100NS) as u64, true)
     } else {
-        let ticks = (WINDOWS_TO_UNIX_EPOCH_100NS - ft) as u64;
-        let secs = ticks / 10_000_000;
-        let nanos = ((ticks % 10_000_000) * 100) as u32;
-        UNIX_EPOCH.checked_sub(Duration::new(secs, nanos))
+        ((WINDOWS_TO_UNIX_EPOCH_100NS - ft) as u64, false)
+    };
+    let delta = Duration::new(diff / 10_000_000, ((diff % 10_000_000) * 100) as u32);
+    if add {
+        UNIX_EPOCH.checked_add(delta)
+    } else {
+        UNIX_EPOCH.checked_sub(delta)
     }
 }
 
-/// Whether `age` is strictly past the rollback window (`age > min_age`).
-///
-/// Missing or future timestamps (`None`) fail safe and return `false`.
+/// Strictly past `min_age`; missing or future timestamps fail safe (`false`).
 pub fn is_past_rollback_window(age: Option<Duration>, min_age: Duration) -> bool {
     age.is_some_and(|elapsed| elapsed > min_age)
 }
 
-/// Synchronously inspect `Windows.old` via `safe_fs::open_dir_no_follow` so
-/// symlinks and junctions are never followed.
-///
-/// Checks [`is_past_rollback_window`] before measuring directory size so an
-/// active `Windows.old` within Windows' rollback window (or with an unreadable/
-/// future timestamp) skips the expensive recursive `dir_stats_recursive` walk
-/// completely and returns [`DirStats::default()`].
+/// Inspect `Windows.old` without following links; skips sizing when inside rollback window.
 pub fn inspect_windows_old_blocking(cfg: &WindowsOldConfig) -> WindowsOldInspect {
     let Some(dir) = cfg.dir.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
         return WindowsOldInspect::Absent;
     };
-
     let handle = match safe_fs::open_dir_no_follow(dir, false) {
         Ok(h) => h,
         Err(OpenDirError::NotFound) => return WindowsOldInspect::Absent,
         Err(OpenDirError::LinkOrReparse) => return WindowsOldInspect::RefusedLink,
         Err(OpenDirError::Other) => return WindowsOldInspect::Unreadable,
     };
-
     let mtime = cfg.mtime_override.or_else(|| {
         let info = safe_fs::file_info(handle.as_raw())?;
-        let last_write = safe_fs::filetime_to_i64(info.ftLastWriteTime);
-        let creation = safe_fs::filetime_to_i64(info.ftCreationTime);
-        filetime_to_system_time(last_write).or_else(|| filetime_to_system_time(creation))
+        filetime_to_system_time(safe_fs::filetime_to_i64(info.ftLastWriteTime))
+            .or_else(|| filetime_to_system_time(safe_fs::filetime_to_i64(info.ftCreationTime)))
     });
     drop(handle);
 
@@ -207,12 +129,9 @@ pub fn inspect_windows_old_blocking(cfg: &WindowsOldConfig) -> WindowsOldInspect
     } else {
         DirStats::default()
     };
-
     WindowsOldInspect::Present { age, stats }
 }
 
-/// Build the opt-in [`Issue`] when `Windows.old` is strictly past the rollback
-/// window and at least `min_bytes` in size.
 pub fn windows_old_finding(
     module_id: &str,
     dir: &Path,
@@ -224,10 +143,9 @@ pub fn windows_old_finding(
     if !is_past_rollback_window(age, min_age) || stats.bytes < min_bytes {
         return None;
     }
-    let age_days = age.map(|d| d.as_secs() / (24 * 60 * 60)).unwrap_or(0);
+    let age_days = age.map_or(0, |d| d.as_secs() / 86_400);
     let size_fmt = format_bytes(stats.bytes);
-    let min_age_days = min_age.as_secs() / (24 * 60 * 60);
-
+    let min_age_days = min_age.as_secs() / 86_400;
     Some(
         Issue::new(
             ISSUE_ID,
@@ -242,22 +160,12 @@ pub fn windows_old_finding(
             ),
             format!(
                 "Path: {}\nSize: {} across {} file(s)\nAge: {} day(s) (minimum required: > {} days)",
-                dir.display(),
-                size_fmt,
-                stats.files,
-                age_days,
-                min_age_days,
+                dir.display(), size_fmt, stats.files, age_days, min_age_days
             ),
             "Permanently remove the expired Windows.old directory (rolling back to the previous Windows version will no longer be possible)",
             vec![
-                format!(
-                    "Verify '{}' is not a symlink/junction and is older than {min_age_days} days",
-                    dir.display()
-                ),
-                format!(
-                    "Safely delete '{}' contents without following junctions or symlinks (WARNING: rolling back to the previous Windows version will no longer be possible)",
-                    dir.display()
-                ),
+                format!("Verify '{}' is not a symlink/junction and is older than {min_age_days} days", dir.display()),
+                format!("Safely delete '{}' contents without following junctions or symlinks (WARNING: rolling back to the previous Windows version will no longer be possible)", dir.display()),
                 format!("Verify '{}' has been removed or reclaimed", dir.display()),
             ],
         )
@@ -268,24 +176,18 @@ pub fn windows_old_finding(
     )
 }
 
-/// Remove an empty real directory without following any symlink or junction on
-/// either its parent chain or the directory entry itself.
 fn remove_empty_dir_no_follow(dir: &Path) -> bool {
-    let Some(parent) = dir.parent() else {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return false;
     };
-    let Some(name) = dir.file_name() else {
-        return false;
-    };
-    let Ok(parent_handle) = safe_fs::open_dir_no_follow(parent, false) else {
+    let Ok(parent_h) = safe_fs::open_dir_no_follow(parent, false) else {
         return false;
     };
     let name_utf16: Vec<u16> = OsString::from(name).encode_wide().collect();
-    let Ok(child_handle) = safe_fs::open_child_for_delete(parent_handle.as_raw(), &name_utf16)
-    else {
+    let Ok(child_h) = safe_fs::open_child_for_delete(parent_h.as_raw(), &name_utf16) else {
         return false;
     };
-    let Some(info) = safe_fs::file_info(child_handle.as_raw()) else {
+    let Some(info) = safe_fs::file_info(child_h.as_raw()) else {
         return false;
     };
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -293,20 +195,13 @@ fn remove_empty_dir_no_follow(dir: &Path) -> bool {
     {
         return false;
     }
-    safe_fs::delete_by_handle(child_handle.as_raw(), info.dwFileAttributes)
+    safe_fs::delete_by_handle(child_h.as_raw(), info.dwFileAttributes)
 }
 
-/// Scan `<SystemDrive>\Windows.old` derived from `sys_root` on a blocking
-/// thread. Returns an empty [`WindowsOldScanResult`] when `sys_root` is empty
-/// (`CleanerPaths::inert()`).
 pub async fn scan_windows_old(module_id: &str, sys_root: &Path) -> WindowsOldScanResult {
-    let cfg = WindowsOldConfig::from_sys_root(sys_root);
-    scan_windows_old_with_config(module_id, &cfg).await
+    scan_windows_old_with_config(module_id, &WindowsOldConfig::from_sys_root(sys_root)).await
 }
 
-/// Scan with an explicit [`WindowsOldConfig`] seam, recording `not_checked`
-/// notes whenever the directory is unreadable, refused as a reparse point, or
-/// the blocking inspection task fails.
 pub async fn scan_windows_old_with_config(
     module_id: &str,
     cfg: &WindowsOldConfig,
@@ -316,48 +211,37 @@ pub async fn scan_windows_old_with_config(
         return result;
     };
     let cfg_owned = cfg.clone();
-    let inspected =
-        match tokio::task::spawn_blocking(move || inspect_windows_old_blocking(&cfg_owned)).await {
-            Ok(val) => val,
-            Err(_) => {
-                result.not_checked.push(NOT_CHECKED_WINDOWS_OLD.to_string());
-                return result;
-            }
-        };
+    let Ok(inspected) =
+        tokio::task::spawn_blocking(move || inspect_windows_old_blocking(&cfg_owned)).await
+    else {
+        result.not_checked.push(NOT_CHECKED_WINDOWS_OLD.to_string());
+        return result;
+    };
     match inspected {
         WindowsOldInspect::Present { age, stats } => {
             result.issue =
                 windows_old_finding(module_id, &dir, age, stats, cfg.min_age, cfg.min_bytes);
         }
         WindowsOldInspect::Absent => {}
-        WindowsOldInspect::RefusedLink => {
-            result
-                .not_checked
-                .push(NOT_CHECKED_WINDOWS_OLD_LINK.to_string());
-        }
+        WindowsOldInspect::RefusedLink => result
+            .not_checked
+            .push(NOT_CHECKED_WINDOWS_OLD_LINK.to_string()),
         WindowsOldInspect::Unreadable => {
-            result.not_checked.push(NOT_CHECKED_WINDOWS_OLD.to_string());
+            result.not_checked.push(NOT_CHECKED_WINDOWS_OLD.to_string())
         }
     }
     result
 }
 
-/// Safely remove expired `<SystemDrive>\Windows.old` derived from `sys_root`
-/// with read-back verification.
 pub async fn fix_windows_old(sys_root: &Path, dbg: &DebugTrace) -> Result<Repaired, String> {
-    let cfg = WindowsOldConfig::from_sys_root(sys_root);
-    fix_windows_old_with_config(&cfg, dbg).await
+    fix_windows_old_with_config(&WindowsOldConfig::from_sys_root(sys_root), dbg).await
 }
 
-/// Safely remove expired `Windows.old` using an explicit [`WindowsOldConfig`]
-/// seam, re-verifying symlink/junction safety and the > 60-day rollback window
-/// before deleting, then reading back disk state after removal.
 pub async fn fix_windows_old_with_config(
     cfg: &WindowsOldConfig,
     dbg: &DebugTrace,
 ) -> Result<Repaired, String> {
     dbg.section("removing expired Windows.old").await;
-
     let Some(dir) = cfg.dir.clone().filter(|p| !p.as_os_str().is_empty()) else {
         return Err("Windows.old path is not configured (inert paths).".to_string());
     };
@@ -389,7 +273,7 @@ pub async fn fix_windows_old_with_config(
         }
         WindowsOldInspect::Present { age, stats } => {
             if !is_past_rollback_window(age, cfg.min_age) {
-                let min_days = cfg.min_age.as_secs() / (24 * 60 * 60);
+                let min_days = cfg.min_age.as_secs() / 86_400;
                 return Err(format!(
                     "Refused to remove '{}': folder is still within Windows' {min_days}-day rollback window (or its timestamp could not be verified).",
                     dir.display()
@@ -400,23 +284,22 @@ pub async fn fix_windows_old_with_config(
     };
 
     let sweep_target = dir.clone();
-    let sweep_stats = sweep_blocking(move || {
-        let stats = clean_path_contents(&sweep_target);
-        let removed_root = remove_empty_dir_no_follow(&sweep_target);
-        (stats, removed_root)
+    let (clean_stats, _) = sweep_blocking(move || {
+        (
+            clean_path_contents(&sweep_target),
+            remove_empty_dir_no_follow(&sweep_target),
+        )
     })
     .await
     .ok_or_else(|| "Windows.old cleanup stopped before completing.".to_string())?;
-    let (clean_stats, _removed_root) = sweep_stats;
 
-    // Mandatory read-back verification: confirm the directory is gone or space
-    // dropped below the reportable floor.
+    // Mandatory read-back verification after removal.
     let verify_dir = dir.clone();
     let readback = tokio::task::spawn_blocking(move || {
         match safe_fs::open_dir_no_follow(&verify_dir, false) {
             Err(OpenDirError::NotFound) => Ok(None),
-            Ok(handle) => {
-                drop(handle);
+            Ok(h) => {
+                drop(h);
                 Ok(Some(dir_stats_recursive(&verify_dir)))
             }
             Err(OpenDirError::LinkOrReparse) => Err(format!(
@@ -433,15 +316,12 @@ pub async fn fix_windows_old_with_config(
     .map_err(|err| format!("Read-back verification task failed for Windows.old: {err}"))??;
 
     match readback {
-        None => {
-            let freed = before_stats.bytes.max(clean_stats.freed_bytes);
-            Ok(Repaired::Changed(format!(
-                "Removed expired '{}' ({} freed, {} file(s) deleted) — verified removed.",
-                dir.display(),
-                format_bytes(freed),
-                clean_stats.deleted_files
-            )))
-        }
+        None => Ok(Repaired::Changed(format!(
+            "Removed expired '{}' ({} freed, {} file(s) deleted) — verified removed.",
+            dir.display(),
+            format_bytes(before_stats.bytes.max(clean_stats.freed_bytes)),
+            clean_stats.deleted_files
+        ))),
         Some(after_stats) => {
             let verified_freed = before_stats.bytes.saturating_sub(after_stats.bytes);
             if verified_freed == 0 && clean_stats.deleted_files == 0 {

@@ -1,76 +1,43 @@
-//! Windows features whose installation Windows rolled back, from the ends
-//! of CBS.log and the CbsPersist logs before it.
-//!
-//! A feature that needs a restart is finished by "advanced installers" while
-//! Windows starts. When one of them fails, servicing rolls the whole
-//! installation back, restarts once more, and the feature is simply off:
-//! Windows Sandbox on the development PC, twice on 2026-10-08, with nothing
-//! but 0x800f0922 to show for it. Which installer failed, and with what, is
-//! in the CBS logs only, in English on every system.
+//! Rolled-back Windows feature installations parsed from CBS and CbsPersist logs.
 
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// How much of the end of each CBS log is read first. The advanced
-/// installers run while Windows starts, and on the development PC the run
-/// that failed and the one that installed were each within half a megabyte
-/// of the end of their log - the second after the Container Installer had
-/// logged 40 MB.
+/// Tail window checked first before streaming whole logs for matching rollbacks.
 pub const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// An advanced installer, and the service it waits for.
 pub struct FeatureInstaller {
-    /// Its GUID as CBS logs it, in lower case.
     pub guid: &'static str,
-    /// What it installs, for the finding.
     pub features: &'static str,
     pub service: &'static str,
 }
 
-pub const INSTALLERS: &[FeatureInstaller] = &[
-    // containerai.dll, which loads cmclient.dll, the Container Manager's
-    // client. On the development PC it failed creating the container base
-    // layer with 0x800706D9 (EPT_S_NOT_REGISTERED: nothing listened at the
-    // Container Manager's endpoint) while CmService could not start (events
-    // 7001 at the same starts), and went through once CmService ran.
-    FeatureInstaller {
-        guid: "{9edf0f01-ef44-4c87-ac5a-8aad730137ab}",
-        features: "Windows Sandbox or another container feature",
-        service: "CmService",
-    },
-];
+pub const INSTALLERS: &[FeatureInstaller] = &[FeatureInstaller {
+    // containerai.dll loads cmclient.dll and fails with 0x800706D9 when CmService is down.
+    guid: "{9edf0f01-ef44-4c87-ac5a-8aad730137ab}",
+    features: "Windows Sandbox or another container feature",
+    service: "CmService",
+}];
 
-/// The table's entry for the installer with `guid`.
 pub fn installer(guid: &str) -> Option<&'static FeatureInstaller> {
     INSTALLERS
         .iter()
-        .find(|entry| entry.guid.eq_ignore_ascii_case(guid))
+        .find(|e| e.guid.eq_ignore_ascii_case(guid))
 }
 
-/// An installation Windows rolled back because an advanced installer
-/// failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rollback {
-    /// The installer as the log names it: `Container Installer`.
     pub installer: String,
-    /// `{9edf0f01-…}`, in lower case.
     pub guid: String,
-    /// What it failed with, as the log writes it:
-    /// `HRESULT_FROM_WIN32(1753)`.
     pub hresult: String,
-    /// When: `2026-10-08 21:19:36`.
     pub at: String,
-    /// What it was installing:
-    /// `Microsoft-Windows-Containers-DisposableClientVM 10.0.26100.9549`.
     pub components: Vec<String>,
 }
 
 const FAILED_ITEM: &str = "Failed execution of queue item Installer: ";
 
-/// The installer failure on `line`, if it is one that is not ignored.
 fn failure(line: &str) -> Option<Rollback> {
     let (head, rest) = line.split_once(FAILED_ITEM)?;
-    // "Failure will not be ignored: A rollback will be initiated ..."
     if rest.contains("Failure will be ignored") {
         return None;
     }
@@ -86,16 +53,15 @@ fn failure(line: &str) -> Option<Rollback> {
     })
 }
 
-/// `Microsoft-Windows-Containers-DisposableClientVM 10.0.26100.9549` from
-/// the component in a `CSIPERF:AIDONE` line; `None` for `(null)`.
 fn component(text: &str) -> Option<String> {
     let (name, rest) = text.split_once(", version ")?;
-    let version = rest.split(',').next()?.trim();
-    Some(format!("{} {version}", name.trim()))
+    Some(format!(
+        "{} {}",
+        name.trim(),
+        rest.split(',').next()?.trim()
+    ))
 }
 
-/// The rollbacks in `log` - CBS log text, oldest first - that no later
-/// servicing run made good, the newest of each installer.
 pub fn unresolved_rollbacks(log: &str) -> Vec<Rollback> {
     let mut reader = RollbackReader::default();
     for line in log.lines() {
@@ -104,8 +70,7 @@ pub fn unresolved_rollbacks(log: &str) -> Vec<Rollback> {
     reader.rollbacks()
 }
 
-/// [`unresolved_rollbacks`], fed a line at a time, for logs too large to
-/// hold at once.
+/// Line-by-line rollback parser for large CBS logs.
 #[derive(Debug, Default)]
 pub struct RollbackReader {
     rolled_back: Vec<Rollback>,
@@ -123,10 +88,10 @@ impl RollbackReader {
                 return;
             };
             let guid = guid.to_ascii_lowercase();
-            if let Some(component) = rest.rsplit_once(';').and_then(|(c, _)| component(c))
-                && !self.worked_on.contains(&(guid.clone(), component.clone()))
+            if let Some(comp) = rest.rsplit_once(';').and_then(|(c, _)| component(c))
+                && !self.worked_on.contains(&(guid.clone(), comp.clone()))
             {
-                self.worked_on.push((guid.clone(), component));
+                self.worked_on.push((guid.clone(), comp));
             }
             self.finishing = Some(guid);
         } else if let Some(status) = line.trim_start().strip_prefix("Completion status:") {
@@ -142,22 +107,20 @@ impl RollbackReader {
                 .worked_on
                 .iter()
                 .filter(|(guid, _)| *guid == failure.guid)
-                .map(|(_, component)| component.clone())
+                .map(|(_, c)| c.clone())
                 .collect();
             self.failed.push(failure);
         } else if line.contains("Failed to process advanced operation queue")
             && line.contains("CBS_E_INSTALLERS_FAILED")
         {
             for failure in self.failed.drain(..) {
-                self.rolled_back
-                    .retain(|earlier| earlier.guid != failure.guid);
+                self.rolled_back.retain(|e| e.guid != failure.guid);
                 self.rolled_back.push(failure);
             }
         } else if line.contains("Processing complete.") && line.contains("[HRESULT = ") {
             if line.contains("[HRESULT = 0x00000000 - S_OK]") {
-                let completed = &self.completed;
                 self.rolled_back
-                    .retain(|rollback| !completed.contains(&rollback.guid));
+                    .retain(|r| !self.completed.contains(&r.guid));
             }
             self.failed.clear();
             self.completed.clear();
@@ -166,29 +129,29 @@ impl RollbackReader {
         }
     }
 
-    /// The rollbacks no later run made good, the newest of each installer.
     pub fn rollbacks(self) -> Vec<Rollback> {
         self.rolled_back
     }
 }
 
-/// Stream the last `max_bytes` of `path` (from the first whole line when
-/// seeking past byte 0) directly into `reader` without buffering the whole
-/// tail in memory.
-fn feed_tail(reader: &mut RollbackReader, path: &Path, max_bytes: u64, raw: &mut Vec<u8>) {
+fn feed_file(reader: &mut RollbackReader, path: &Path, max_bytes: Option<u64>, raw: &mut Vec<u8>) {
     let Ok(mut file) = std::fs::File::open(path) else {
         return;
     };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return;
-    };
-    let start = len.saturating_sub(max_bytes);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return;
+    let mut skip_partial = false;
+    if let Some(max) = max_bytes {
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return;
+        };
+        let start = len.saturating_sub(max);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        skip_partial = start > 0;
     }
     let mut buf = BufReader::new(file);
     raw.clear();
-    if start > 0 {
+    if skip_partial {
         if buf.read_until(b'\n', raw).is_err() {
             return;
         }
@@ -206,40 +169,12 @@ fn feed_tail(reader: &mut RollbackReader, path: &Path, max_bytes: u64, raw: &mut
     }
 }
 
-/// Stream every line of `path` directly into `reader`.
-fn feed_whole(reader: &mut RollbackReader, path: &Path, raw: &mut Vec<u8>) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return;
-    };
-    let mut buf = BufReader::new(file);
-    raw.clear();
-    while let Ok(n) = buf.read_until(b'\n', raw) {
-        if n == 0 {
-            break;
-        }
-        if raw.ends_with(b"\n") {
-            raw.pop();
-        }
-        reader.line(&String::from_utf8_lossy(raw));
-        raw.clear();
-    }
-}
-
-/// The rollbacks in `logs`, oldest first, that no later installation made
-/// good.
-///
-/// The last `tail_bytes` of each log are streamed first: that is where a
-/// start's installers are logged. A rollback found there is then checked
-/// against the logs as a whole, streamed a line at a time, since the
-/// installation that made it good (or an even newer unresolved rollback of
-/// the same installer) can lie further back in a newer log than the part
-/// read. A rollback only further back than the ends is older than what they
-/// hold, and is left alone.
+/// Find rollbacks in the log tails that no later full-log run resolved.
 pub fn rollbacks_in(logs: &[PathBuf], tail_bytes: u64) -> Vec<Rollback> {
     let mut raw = Vec::new();
     let mut tail_reader = RollbackReader::default();
     for log in logs {
-        feed_tail(&mut tail_reader, log, tail_bytes, &mut raw);
+        feed_file(&mut tail_reader, log, Some(tail_bytes), &mut raw);
     }
     let found = tail_reader.rollbacks();
     if found.is_empty() {
@@ -247,23 +182,21 @@ pub fn rollbacks_in(logs: &[PathBuf], tail_bytes: u64) -> Vec<Rollback> {
     }
     let mut whole = RollbackReader::default();
     for log in logs {
-        feed_whole(&mut whole, log, &mut raw);
+        feed_file(&mut whole, log, None, &mut raw);
     }
     let whole = whole.rollbacks();
     found
         .into_iter()
-        .filter_map(|rollback| {
+        .filter_map(|r| {
             whole
                 .iter()
-                .find(|still| still.guid == rollback.guid && still.at >= rollback.at)
+                .find(|s| s.guid == r.guid && s.at >= r.at)
                 .cloned()
         })
         .collect()
 }
 
-/// The logs to read for `cbs_log`: the `CbsPersist_<time>.log` files beside
-/// it, oldest first - their names sort by the time - then CBS.log itself.
-/// The `.cab` archives of older ones are left alone.
+/// List `CbsPersist_*.log` (oldest first) followed by `cbs_log`; ignores `.cab` archives.
 pub fn cbs_logs(cbs_log: &Path) -> Vec<PathBuf> {
     let mut persisted: Vec<PathBuf> = cbs_log
         .parent()
@@ -271,14 +204,12 @@ pub fn cbs_logs(cbs_log: &Path) -> Vec<PathBuf> {
         .map(|entries| {
             entries
                 .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            let name = name.to_ascii_lowercase();
-                            name.starts_with("cbspersist_") && name.ends_with(".log")
-                        })
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        let n = n.to_ascii_lowercase();
+                        n.starts_with("cbspersist_") && n.ends_with(".log")
+                    })
                 })
                 .collect()
         })
