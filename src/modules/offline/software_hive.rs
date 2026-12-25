@@ -11,11 +11,12 @@ use super::winlogon::{
     offline_winlogon_userinit_issue,
 };
 use crate::engine::issue::{Issue, RiskScore, Severity};
-use crate::modules::windows_rules::policies::{OFFLINE_POLICY_SPECS, matches_offline_policy};
+use crate::modules::windows_rules::policies::OFFLINE_POLICY_RULES;
 use crate::modules::windows_rules::profiles::{
     PROFILE_LIST_SUBKEY, find_temp_profile_any_mount, find_temp_profile_under,
 };
 use crate::modules::windows_rules::winlogon::WINLOGON_SUBKEY;
+use crate::modules::windows_rules::{RuleTarget, evaluate_reg_rule};
 use crate::modules::{DiagnosticModule, ModuleProgress, send_progress};
 use crate::utils::registry::{self, RegKeyValues};
 use tokio::sync::mpsc::Sender;
@@ -78,46 +79,32 @@ impl OfflineModule {
     async fn inspect_software_hive_mounted(&self, mount_key: &str) -> Vec<Issue> {
         let mut issues = Vec::new();
 
-        // 1. Harmful machine policies (shared trigger rules — catches DisableRegistryTools = 1 & 2)
-        for spec in OFFLINE_POLICY_SPECS {
+        // 1. Harmful machine policies (shared RegRule definitions — catches DisableRegistryTools = 1 & 2)
+        let target = RuleTarget::OfflineHive(&*self.runner, mount_key, None);
+        for rule in OFFLINE_POLICY_RULES {
             if self.cancel.is_cancelled() {
                 return issues;
             }
-            let key = format!(r"{mount_key}\{}", spec.rule.subkey);
-            match registry::query_value(&*self.runner, &key, spec.rule.value_name).await {
-                Ok(Some(val)) if matches_offline_policy(spec, &val) => {
-                    issues.push(
-                        Issue::new(
-                            spec.issue_id,
-                            self.id(),
-                            spec.title,
-                            "Offline Policies",
-                            spec.severity,
-                            RiskScore::Medium,
-                            spec.description,
-                            format!(
-                                r"HKLM\SOFTWARE\{}\{} = {}",
-                                spec.rule.subkey, spec.rule.value_name, val.data
-                            ),
-                            format!(
-                                "Remove or reset '{}' in the offline SOFTWARE hive after backing up the key",
-                                spec.rule.value_name
-                            ),
-                            vec![
-                                format!(
-                                    "Load {} into HKLM\\OfflineSoft in WinRE",
-                                    self.target.software_hive().display()
-                                ),
-                                format!(
-                                    r"Delete value '{}' under HKLM\OfflineSoft\{} and unload the hive",
-                                    spec.rule.value_name, spec.rule.subkey
-                                ),
-                            ],
-                        )
-                        .with_advice_only(),
+            match evaluate_reg_rule(&target, rule).await {
+                Ok(Some(hit)) => {
+                    let subkey = hit.matched[0].0.subkey;
+                    let value_name = hit.matched[0].0.value;
+                    let mut issue = hit.to_issue(self.id(), false);
+                    issue.recommended_fix = format!(
+                        "Remove or reset '{value_name}' in the offline SOFTWARE hive after backing up the key"
                     );
+                    issue.fix_steps = vec![
+                        format!(
+                            "Load {} into HKLM\\OfflineSoft in WinRE",
+                            self.target.software_hive().display()
+                        ),
+                        format!(
+                            r"Delete value '{value_name}' under HKLM\OfflineSoft\{subkey} and unload the hive"
+                        ),
+                    ];
+                    issues.push(issue);
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(_) => {
                     self.not_checked.push(
                         "One or more offline policies could not be read from the SOFTWARE hive."

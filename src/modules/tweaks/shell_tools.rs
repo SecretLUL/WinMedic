@@ -10,10 +10,6 @@ use crate::modules::registry_startup::{
     all_candidates_missing, is_executable_gone, parse_command_candidates,
 };
 use crate::modules::windows_rules::expand_system_root;
-pub(super) use crate::modules::windows_rules::policies::{
-    APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
-    HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY, disable_regedit_policy_hit,
-};
 pub use crate::modules::windows_rules::policies::{
     POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
     POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, tool_and_privacy_policy_hits,

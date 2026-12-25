@@ -4,8 +4,12 @@
 use super::OfflineModule;
 use super::target::OfflineTarget;
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
+use crate::modules::windows_rules::{
+    RuleTarget, ServiceRule, ServiceTarget, evaluate_service_rule,
+};
 use crate::modules::{DiagnosticModule, ModuleProgress, send_progress};
 use crate::utils::registry::{self, RegKeyValues};
+use crate::utils::service::StartMode;
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,83 +101,75 @@ const INBOX_BOOT_DRIVERS: &[&str] = &[
 ];
 
 /// Critical Windows services checked in the offline `SYSTEM` hive (`Start == 4`).
-struct CriticalOfflineService {
-    name: &'static str,
-    display: &'static str,
-    severity: Severity,
-    default_start: &'static str,
-    impact: &'static str,
-}
-
-const CRITICAL_OFFLINE_SERVICES: &[CriticalOfflineService] = &[
-    CriticalOfflineService {
+const CRITICAL_OFFLINE_SERVICES: &[ServiceRule] = &[
+    ServiceRule {
         name: "RpcSs",
         display: "Remote Procedure Call (RPC)",
+        restore: StartMode::Auto,
         severity: Severity::Critical,
-        default_start: "2 (Automatic)",
         impact: "Core Windows components and boot/logon subsystems depend on RPC; disabling it prevents Windows from functioning.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "EventLog",
         display: "Windows Event Log",
+        restore: StartMode::Auto,
         severity: Severity::Warning,
-        default_start: "2 (Automatic)",
         impact: "Windows cannot record crash, boot, or service failures while EventLog is disabled.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "TrustedInstaller",
         display: "Windows Modules Installer",
+        restore: StartMode::Demand,
         severity: Severity::Warning,
-        default_start: "3 (Manual)",
         impact: "DISM, SFC, and Windows Update servicing operations cannot repair or install components.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "wuauserv",
         display: "Windows Update",
+        restore: StartMode::Demand,
         severity: Severity::Warning,
-        default_start: "3 (Manual)",
         impact: "Security updates, driver downloads, and online DISM repairs cannot run.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "VSS",
         display: "Volume Shadow Copy",
+        restore: StartMode::Demand,
         severity: Severity::Warning,
-        default_start: "3 (Manual)",
         impact: "System Restore points and shadow-copy backups cannot be created.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "Dhcp",
         display: "DHCP Client",
+        restore: StartMode::Auto,
         severity: Severity::Warning,
-        default_start: "2 (Automatic)",
         impact: "Network adapters cannot obtain IP addresses automatically from a router.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "Dnscache",
         display: "DNS Client",
+        restore: StartMode::Auto,
         severity: Severity::Warning,
-        default_start: "2 (Automatic)",
         impact: "Domain name resolution fails across Windows and applications.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "WinDefend",
         display: "Microsoft Defender Antivirus",
+        restore: StartMode::Auto,
         severity: Severity::Warning,
-        default_start: "2 (Automatic)",
         impact: "Built-in antivirus protection is disabled in the offline installation.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "BFE",
         display: "Base Filtering Engine",
+        restore: StartMode::Auto,
         severity: Severity::Warning,
-        default_start: "2 (Automatic)",
         impact: "Windows Firewall and IPsec networking depend on BFE.",
     },
-    CriticalOfflineService {
+    ServiceRule {
         name: "CryptSvc",
         display: "Cryptographic Services",
+        restore: StartMode::Auto,
         severity: Severity::Warning,
-        default_start: "2 (Automatic)",
         impact: "Signature verification, Windows Update, and TLS certificate validation fail.",
     },
 ];
@@ -576,13 +572,16 @@ impl OfflineModule {
         let mut issues = Vec::new();
         let control_set = self.resolve_control_set(mount_key).await;
 
+        let reg_target = RuleTarget::OfflineHive(&*self.runner, mount_key, Some(&control_set));
+        let svc_target = ServiceTarget::Registry(&reg_target);
         for svc in CRITICAL_OFFLINE_SERVICES {
             if self.cancel.is_cancelled() {
                 break;
             }
-            let key = format!(r"{mount_key}\{control_set}\Services\{}", svc.name);
-            match registry::query_value(&*self.runner, &key, "Start").await {
-                Ok(Some(val)) if val.number() == Some(4) => {
+            match evaluate_service_rule(&svc_target, svc).await {
+                Ok(true) => {
+                    let default_start =
+                        format!("{} ({})", svc.restore.start_value(), svc.restore.label());
                     issues.push(
                         Issue::new(
                             format!("offline_svc_disabled_{}", svc.name.to_ascii_lowercase()),
@@ -603,8 +602,7 @@ impl OfflineModule {
                                 svc.name
                             ),
                             format!(
-                                "Restore Start to {} in the offline SYSTEM hive or after booting into Safe Mode",
-                                svc.default_start
+                                "Restore Start to {default_start} in the offline SYSTEM hive or after booting into Safe Mode"
                             ),
                             vec![
                                 format!(
@@ -612,15 +610,15 @@ impl OfflineModule {
                                     self.target.system_hive().display()
                                 ),
                                 format!(
-                                    r"Set HKLM\OfflineSys\{control_set}\Services\{}\Start to {} and unload the hive",
-                                    svc.name, svc.default_start
+                                    r"Set HKLM\OfflineSys\{control_set}\Services\{}\Start to {default_start} and unload the hive",
+                                    svc.name
                                 ),
                             ],
                         )
                         .with_advice_only(),
                     );
                 }
-                Ok(_) => {}
+                Ok(false) => {}
                 Err(_) => {
                     self.not_checked.push(
                         "One or more offline services could not be read from the SYSTEM hive."
