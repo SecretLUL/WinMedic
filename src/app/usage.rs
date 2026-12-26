@@ -30,6 +30,14 @@ impl App {
     pub fn offers_usage_data(&self) -> bool {
         self.usage.receiver.is_some()
     }
+    pub fn shares_usage_data(&self) -> bool {
+        self.config
+            .shares_usage_data_for(self.usage.account_sid.as_deref())
+    }
+    pub fn set_share_usage_data(&mut self, share: bool) -> bool {
+        self.config
+            .set_usage_data_for(self.usage.account_sid.as_deref(), share)
+    }
     pub fn usage_consent(&self) -> Option<&UsageConsentState> {
         self.modals.usage_consent.as_ref()
     }
@@ -53,11 +61,22 @@ impl App {
     }
 
     pub fn open_usage_question(&mut self) {
-        if self.offers_usage_data() {
+        if self.offers_usage_data() && self.usage.account_sid.is_some() {
             self.modals.usage_consent = Some(UsageConsentState {
                 is_first_start: false,
                 updates_checked: true,
                 consent_checked: true,
+            });
+        }
+    }
+
+    // Startup consent prompt for a second account or legacy config always starts unchecked.
+    pub fn open_account_usage_prompt(&mut self) {
+        if self.offers_usage_data() && self.usage.account_sid.is_some() {
+            self.modals.usage_consent = Some(UsageConsentState {
+                is_first_start: false,
+                updates_checked: true,
+                consent_checked: false,
             });
         }
     }
@@ -91,12 +110,13 @@ impl App {
             return;
         };
         self.modals.usage_preview = None;
-        self.config.share_usage_data = share && self.offers_usage_data();
+        self.set_share_usage_data(share && self.offers_usage_data());
         if consent.is_first_start {
             self.config.check_for_updates = check_updates;
         }
+        let sharing = self.shares_usage_data();
         let said = if consent.is_first_start {
-            match (self.config.check_for_updates, self.config.share_usage_data) {
+            match (self.config.check_for_updates, sharing) {
                 (true, true) => {
                     "Update checks and anonymous usage data are on. Settings > General changes these anytime."
                 }
@@ -110,10 +130,10 @@ impl App {
                     "Update checks and usage data are off. Settings > General can switch them on."
                 }
             }
-        } else if self.config.share_usage_data {
-            "Anonymous usage data is on. Settings > General switches it off."
+        } else if sharing {
+            "Anonymous usage data is on for this Windows account. Settings > General switches it off."
         } else {
-            "No usage data is sent. Settings > General can switch it on."
+            "No usage data is sent for this Windows account. Settings > General can switch it on."
         };
         self.status_message = Some(match self.persist_config() {
             None => said.to_string(),
@@ -212,7 +232,7 @@ impl App {
     }
 
     pub(super) fn report_usage(&mut self, report: Report) {
-        if !self.config.share_usage_data {
+        if !self.shares_usage_data() {
             return;
         }
         let Some(receiver) = self.usage.receiver else {
@@ -246,37 +266,46 @@ pub(crate) mod tests {
 
     #[test]
     fn first_start_and_usage_consent_gates() {
-        let mut app = App::opening(
+        let sid_a = Some("S-1-5-21-1-1-1-1001".to_string());
+        let sid_b = Some("S-1-5-21-1-1-1-1002".to_string());
+
+        let mut app = App::opening_for_account(
             AppConfig::default(),
             ConfigStatus::Missing,
             None,
             Arc::new(InertDesktopHost),
+            sid_a.clone(),
         );
         app.usage.receiver = Some(RECEIVER);
-        assert!(app.is_first_start_modal_open() && !app.config.share_usage_data);
+        assert!(app.is_first_start_modal_open() && !app.shares_usage_data());
         app.start_update_check();
         app.start_crash_check();
         assert!(app.update.deferred_startup_check && app.overlays.deferred_crash_check);
 
         // Continue untouched leaves usage sharing off; Esc turns both off.
-        let mut esc = App::opening(
+        let mut esc = App::opening_for_account(
             AppConfig::default(),
             ConfigStatus::Missing,
             None,
             Arc::new(InertDesktopHost),
+            sid_a.clone(),
         );
         esc.start_update_check();
         crate::app::handle_key(&mut esc, crate::app::Key::Esc);
         assert!(
             !esc.config.check_for_updates
-                && !esc.config.share_usage_data
+                && !esc.shares_usage_data()
                 && !esc.update.deferred_startup_check
         );
 
         app.confirm_usage_question();
-        assert!(app.config.check_for_updates && !app.config.share_usage_data);
+        assert!(app.config.check_for_updates && !app.shares_usage_data());
+        assert_eq!(
+            app.config.usage_data_consent_for(sid_a.as_deref()),
+            Some(false)
+        );
 
-        // Non-first-start openings never trigger modal.
+        // Non-first-start openings with no prior consent records never trigger modal.
         let scan = ScanState::new(0, Vec::new(), Vec::new(), None);
         for (status, saved) in [
             (ConfigStatus::Missing, Some(scan.clone())),
@@ -289,37 +318,92 @@ pub(crate) mod tests {
                 None,
             ),
         ] {
-            let a = App::opening(
+            let a = App::opening_for_account(
                 AppConfig::default(),
                 status,
                 saved,
                 Arc::new(InertDesktopHost),
+                sid_a.clone(),
             );
-            assert!(a.usage_consent().is_none() && !a.config.share_usage_data);
+            assert!(a.usage_consent().is_none() && !a.shares_usage_data());
         }
+
+        // Account A opting in must not opt in Account B; Account B gets an unchecked prompt.
+        let mut shared_cfg = AppConfig::default();
+        shared_cfg.set_usage_data_for(sid_a.as_deref(), true);
+        let mut acct_b = App::opening_for_account(
+            shared_cfg,
+            ConfigStatus::Loaded,
+            None,
+            Arc::new(InertDesktopHost),
+            sid_b.clone(),
+        );
+        assert!(
+            !acct_b.shares_usage_data()
+                && acct_b
+                    .usage_consent()
+                    .is_some_and(|c| !c.is_first_start && !c.consent_checked)
+        );
+        acct_b.confirm_usage_question();
+        assert!(!acct_b.shares_usage_data());
+        assert!(acct_b.config.shares_usage_data_for(sid_a.as_deref()));
+        assert_eq!(
+            acct_b.config.usage_data_consent_for(sid_b.as_deref()),
+            Some(false)
+        );
+
+        // Legacy PC-wide `share_usage_data: true` stays off until this account confirms.
+        let legacy_cfg = AppConfig {
+            share_usage_data: true,
+            ..AppConfig::default()
+        };
+        let mut migrated = App::opening_for_account(
+            legacy_cfg,
+            ConfigStatus::Loaded,
+            None,
+            Arc::new(InertDesktopHost),
+            sid_a.clone(),
+        );
+        assert!(
+            !migrated.shares_usage_data()
+                && migrated
+                    .usage_consent()
+                    .is_some_and(|c| !c.is_first_start && !c.consent_checked)
+        );
+        migrated.set_usage_consent_checked(true);
+        migrated.confirm_usage_question();
+        assert!(migrated.shares_usage_data() && !migrated.config.share_usage_data);
+
+        // Missing SID fails closed and never opens consent or enables sharing.
+        let mut no_sid = App::new();
+        no_sid.usage.receiver = Some(RECEIVER);
+        no_sid.usage.account_sid = None;
+        no_sid.open_usage_question();
+        assert!(no_sid.usage_consent().is_none() && !no_sid.shares_usage_data());
 
         // Settings consent modal: Esc declines without touching updates; Continue persists.
         let mut s = App::new();
         s.usage.receiver = Some(RECEIVER);
+        s.usage.account_sid = sid_a;
         s.config.check_for_updates = true;
         s.open_usage_question();
         crate::app::handle_key(&mut s, crate::app::Key::Esc);
-        assert!(!s.config.share_usage_data && s.config.check_for_updates);
+        assert!(!s.shares_usage_data() && s.config.check_for_updates);
         s.open_usage_question();
         s.confirm_usage_question();
-        assert!(s.config.share_usage_data);
+        assert!(s.shares_usage_data());
         // Without an active modal, answer_usage_question is ignored.
         let mut idle = App::new();
         idle.usage.receiver = Some(RECEIVER);
         idle.answer_usage_question(true);
-        assert!(!idle.config.share_usage_data);
+        assert!(!idle.shares_usage_data());
     }
 
     #[test]
     fn receiver_consent_redaction_and_session_rotation() {
         let mut no_recv = App::new();
         no_recv.usage.receiver = None;
-        no_recv.config.share_usage_data = true;
+        no_recv.set_share_usage_data(true);
         let r = no_recv.scan_usage_report();
         no_recv.report_usage(r);
         assert_eq!(no_recv.usage.last_report, None);
@@ -330,7 +414,7 @@ pub(crate) mod tests {
         app.report_usage(r);
         assert_eq!(app.usage.last_report, None);
 
-        app.config.share_usage_data = true;
+        app.set_share_usage_data(true);
         let mut pii = test_issue(r"dev_USB\VID_046D", r"C:\Users\Bob", Severity::Warning);
         pii.title = "Logitech Bob".into();
         app.issues = vec![pii, test_issue("dns", "network", Severity::Info)];

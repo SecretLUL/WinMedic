@@ -31,11 +31,15 @@ impl SettingsPage {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::Repairs => "What WinMedic does before and while it repairs.",
+            Self::Repairs => {
+                "What WinMedic does before and while it repairs. Applies to all accounts on this PC."
+            }
             Self::Undo => "Take back what a repair changed.",
-            Self::Scans => "What a scan reports.",
-            Self::Logs => "What WinMedic did on this PC.",
-            Self::General => "Appearance, updates, and removing WinMedic.",
+            Self::Scans => "What a scan reports. Applies to all accounts on this PC.",
+            Self::Logs => "What WinMedic did on this PC. Applies to all accounts on this PC.",
+            Self::General => {
+                "Appearance, updates, and removing WinMedic. Applies to all accounts on this PC."
+            }
         }
     }
 
@@ -144,10 +148,10 @@ impl App {
         self.select_setting(order[(at + by) % order.len()]);
     }
 
-    // Usage reporting turns on only after confirming the consent modal.
+    // Usage reporting turns on only after confirming the consent modal for this account.
     fn asks_before_sharing(&mut self) -> bool {
         let asks =
-            self.selected_setting() == SettingId::ShareUsageData && !self.config.share_usage_data;
+            self.selected_setting() == SettingId::ShareUsageData && !self.shares_usage_data();
         if asks && self.offers_usage_data() {
             self.open_usage_question();
         }
@@ -156,7 +160,7 @@ impl App {
 
     pub fn settings_summary(&self, page: SettingsPage) -> &'static str {
         if page == SettingsPage::General && self.offers_usage_data() {
-            "Appearance, updates, usage data, and removing WinMedic."
+            "Appearance and updates apply to all accounts on this PC; usage-data consent applies to this Windows account only."
         } else {
             page.summary()
         }
@@ -179,7 +183,9 @@ impl App {
             return;
         }
         let id = self.selected_setting();
-        let changed = if id.is_numeric() {
+        let changed = if id == SettingId::ShareUsageData {
+            self.set_share_usage_data(false)
+        } else if id.is_numeric() {
             self.config.adjust_id(id, true)
         } else {
             self.config.toggle_id(id)
@@ -193,7 +199,13 @@ impl App {
         if self.asks_before_sharing() {
             return;
         }
-        if self.config.adjust_id(self.selected_setting(), increase) {
+        let id = self.selected_setting();
+        let changed = if id == SettingId::ShareUsageData {
+            self.set_share_usage_data(false)
+        } else {
+            self.config.adjust_id(id, increase)
+        };
+        if changed {
             self.apply_config_change();
         }
     }

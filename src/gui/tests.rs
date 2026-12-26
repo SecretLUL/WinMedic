@@ -272,7 +272,7 @@ fn first_start_and_usage_consent_ui_safety_barrier() {
     h.key(&char::from(SlintKey::Return).to_string());
     assert!(
         h.runtime.borrow().app.usage_consent().is_some()
-            && !h.runtime.borrow().app.config.share_usage_data
+            && !h.runtime.borrow().app.shares_usage_data()
     );
     h.window.invoke_open_usage_preview();
     h.key(&char::from(SlintKey::Escape).to_string());
@@ -282,7 +282,7 @@ fn first_start_and_usage_consent_ui_safety_barrier() {
     );
     h.key(&char::from(SlintKey::Escape).to_string());
     assert!(
-        !h.runtime.borrow().app.config.share_usage_data
+        !h.runtime.borrow().app.shares_usage_data()
             && h.window.get_modals().active_modal == modals::MODAL_NONE
     );
 
@@ -293,11 +293,10 @@ fn first_start_and_usage_consent_ui_safety_barrier() {
     hs.window
         .invoke_toggle_setting(SettingId::ShareUsageData.index() as i32);
     assert!(
-        !hs.runtime.borrow().app.config.share_usage_data
-            && hs.window.get_modals().usage_from_settings
+        !hs.runtime.borrow().app.shares_usage_data() && hs.window.get_modals().usage_from_settings
     );
     hs.window.invoke_usage_consent_continue();
-    assert!(hs.runtime.borrow().app.config.share_usage_data);
+    assert!(hs.runtime.borrow().app.shares_usage_data());
 }
 
 #[test]
