@@ -178,3 +178,41 @@ fn no_test_in_the_tree_launches_a_browser() {
     let bad = crate::utils::test_guard::integration_test_lines_mentioning("launch_browser(");
     assert!(bad.is_empty(), "{bad:?}");
 }
+
+#[test]
+fn sweep_legacy_update_leftovers_removes_only_plain_old_and_new_files() {
+    let dir = crate::utils::test_tmp::TempDir::new("legacy_sweep");
+    let exe = dir.join("winmedic.exe");
+    let old = dir.join("winmedic.exe.old-v0.19.0");
+    let new = dir.join("winmedic.exe.new-v0.20.0");
+    let empty_suffix = dir.join("winmedic.exe.old-");
+    let other = dir.join("notes.txt");
+    for p in [&exe, &old, &new, &empty_suffix, &other] {
+        std::fs::write(p, b"x").unwrap();
+    }
+    assert_eq!(sweep_legacy_update_leftovers(&exe), 2);
+    assert!(exe.exists() && empty_suffix.exists() && other.exists());
+    assert!(!old.exists() && !new.exists());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let victim_file = victim.join("keep.txt");
+        std::fs::write(&victim_file, b"keep").unwrap();
+        let junction = dir.join("winmedic.exe.old-v1.0.0");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert_eq!(sweep_legacy_update_leftovers(&exe), 0);
+        assert!(junction.symlink_metadata().is_ok() && victim_file.exists());
+        let _ = std::fs::remove_dir(&junction);
+    }
+}

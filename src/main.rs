@@ -155,6 +155,11 @@ fn run(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
     // Windows' once-a-day limit for them lifted; this start puts it back.
     safety::restore_point::put_back_daily_limit();
 
+    // Clean up orphaned `.old-`/`.new-` binaries left by older in-place updaters.
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = utils::updater::sweep_legacy_update_leftovers(&exe);
+    }
+
     match command {
         CliCommand::Gui => run_gui(),
         CliCommand::Helper => {

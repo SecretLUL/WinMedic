@@ -336,6 +336,57 @@ pub fn launch_browser(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Remove plain (non-reparse) `.old-*` / `.new-*` leftovers left beside `exe` by older in-place updaters.
+pub fn sweep_legacy_update_leftovers(exe: &std::path::Path) -> usize {
+    let (Some(dir), Some(own_name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str()))
+    else {
+        return 0;
+    };
+    let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, false)
+    else {
+        return 0;
+    };
+    let own_lower = own_name.to_ascii_lowercase();
+    let old_prefix = format!("{own_lower}.old-");
+    let new_prefix = format!("{own_lower}.new-");
+    let Ok(entries) = std::fs::read_dir(&canonical_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let lower = name_str.to_ascii_lowercase();
+        let matched = lower
+            .strip_prefix(&old_prefix)
+            .or_else(|| lower.strip_prefix(&new_prefix))
+            .is_some_and(|suffix| !suffix.is_empty());
+        if !matched {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+        }
+        if crate::utils::fs_stats::remove_verified_file(&canonical_dir, &file_name).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 #[path = "updater_tests.rs"]
 mod tests;
