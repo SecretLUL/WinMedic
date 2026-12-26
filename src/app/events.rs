@@ -470,10 +470,7 @@ impl App {
                         .entry(item.module_id.clone())
                         .or_default()
                         .failed += 1;
-                    self.repair.last_failed = Some((
-                        fix.clone(),
-                        crate::utils::usage_data::failure_reason_kind(error),
-                    ));
+                    self.repair.last_failed = Some((fix.clone(), error.kind.telemetry_token()));
                 }
                 IssueRepairDisposition::Cancelled {
                     was_started: true, ..

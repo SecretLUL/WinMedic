@@ -212,7 +212,12 @@ fn contract_power_battery_wake_loop_count_bounded() {
 struct WinlogonRunner(Option<String>);
 #[async_trait::async_trait]
 impl CommandRunner for WinlogonRunner {
-    async fn run(&self, program: &str, args: &[&str], _t: Duration) -> Result<CmdOutput, String> {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        _t: Duration,
+    ) -> Result<CmdOutput, winmedic::utils::error::OpError> {
         if !program.eq_ignore_ascii_case("reg.exe") {
             return Ok(CmdOutput::ok(""));
         }
@@ -248,7 +253,7 @@ impl CommandRunner for WinlogonRunner {
         a: &[&str],
         _: Option<Sender<String>>,
         t: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, winmedic::utils::error::OpError> {
         self.run(p, a, t).await
     }
 }

@@ -78,7 +78,12 @@ struct AppendLogRunner {
 }
 #[async_trait::async_trait]
 impl CommandRunner for AppendLogRunner {
-    async fn run(&self, p: &str, a: &[&str], t: Duration) -> Result<CmdOutput, String> {
+    async fn run(
+        &self,
+        p: &str,
+        a: &[&str],
+        t: Duration,
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         self.others.run(p, a, t).await
     }
     async fn run_streaming(
@@ -87,7 +92,7 @@ impl CommandRunner for AppendLogRunner {
         a: &[&str],
         _: Option<Sender<String>>,
         t: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         use std::io::Write;
         let _ = self.others.run(p, a, t).await;
         let (log, out) = self.runs.lock().unwrap().remove(0);
@@ -359,7 +364,12 @@ async fn appx_rollbacks_and_iso_pinning() {
         }
         #[async_trait::async_trait]
         impl CommandRunner for SwapRunner {
-            async fn run(&self, p: &str, a: &[&str], _: Duration) -> Result<CmdOutput, String> {
+            async fn run(
+                &self,
+                p: &str,
+                a: &[&str],
+                _: Duration,
+            ) -> Result<CmdOutput, crate::utils::error::OpError> {
                 let j = a.join(" ");
                 if p == "powershell"
                     && (j.contains("Get-DiskImage") || j.contains("Dismount-DiskImage"))
@@ -384,7 +394,7 @@ async fn appx_rollbacks_and_iso_pinning() {
                 _: &[&str],
                 _: Option<Sender<String>>,
                 _: Duration,
-            ) -> Result<CmdOutput, String> {
+            ) -> Result<CmdOutput, crate::utils::error::OpError> {
                 Ok(if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     repair_content_missing()
                 } else {

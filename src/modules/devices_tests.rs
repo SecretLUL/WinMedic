@@ -66,7 +66,12 @@ fn job(d: &TempDir, name: &str, h: u64) {
 struct Stuck(MockCommandRunner);
 #[async_trait::async_trait]
 impl CommandRunner for Stuck {
-    async fn run(&self, p: &str, a: &[&str], t: Duration) -> Result<CmdOutput, String> {
+    async fn run(
+        &self,
+        p: &str,
+        a: &[&str],
+        t: Duration,
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         if self
             .0
             .executed()
@@ -84,7 +89,7 @@ impl CommandRunner for Stuck {
         a: &[&str],
         tx: Option<Sender<String>>,
         t: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         self.0.run_streaming(p, a, tx, t).await
     }
 }

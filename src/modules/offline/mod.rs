@@ -381,7 +381,7 @@ impl DiagnosticModule for OfflineModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
         cancel: CancellationToken,
-    ) -> Option<Result<Repaired, String>> {
+    ) -> Option<Result<Repaired, crate::utils::error::OpError>> {
         if cancel.is_cancelled() || self.cancel.is_cancelled() {
             return None;
         }
@@ -394,7 +394,10 @@ impl DiagnosticModule for OfflineModule {
                     &cancel,
                 )
                 .await
-                .map(|r| r.map(Repaired::Changed)),
+                .map(|r| {
+                    r.map(Repaired::Changed)
+                        .map_err(crate::utils::error::OpError::from_message)
+                }),
             OFFLINE_WINLOGON_USERINIT_ID => self
                 .fix_offline_winlogon_cancellable(
                     "Userinit",
@@ -403,7 +406,10 @@ impl DiagnosticModule for OfflineModule {
                     &cancel,
                 )
                 .await
-                .map(|r| r.map(Repaired::Changed)),
+                .map(|r| {
+                    r.map(Repaired::Changed)
+                        .map_err(crate::utils::error::OpError::from_message)
+                }),
             _ => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,

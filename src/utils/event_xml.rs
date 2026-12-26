@@ -76,7 +76,9 @@ pub fn event_query(log: &str, filter: &str, max_events: usize) -> Vec<String> {
 ///
 /// No matching event is exit code 0 and no output; a non-zero exit code means
 /// the query itself was refused, which is an error and not an empty log.
-pub fn read_events(output: Result<CmdOutput, String>) -> Result<Vec<EventRecord>, String> {
+pub fn read_events(
+    output: Result<CmdOutput, crate::utils::error::OpError>,
+) -> Result<Vec<EventRecord>, String> {
     let out = output.map_err(|e| format!("wevtutil could not be run: {e}"))?;
     if !out.success {
         return Err(format!(
@@ -465,7 +467,7 @@ mod tests {
         assert!(err.contains("exit code 87"), "{err}");
         assert!(err.contains("zu viele Argumente"), "{err}");
 
-        assert!(read_events(Err("not found".to_string())).is_err());
+        assert!(read_events(Err("not found".into())).is_err());
         assert_eq!(read_events(Ok(CmdOutput::ok(""))), Ok(Vec::new()));
     }
 

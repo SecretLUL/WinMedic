@@ -76,7 +76,9 @@ pub(crate) fn oom_events_query() -> Vec<String> {
     system_log_query(&filter, OOM_LOOKBACK_DAYS * 86_400_000, OOM_EVENT_LIMIT)
 }
 
-pub(crate) fn read_oom_events(output: Result<CmdOutput, String>) -> Result<Vec<OomEvent>, String> {
+pub(crate) fn read_oom_events(
+    output: Result<CmdOutput, crate::utils::error::OpError>,
+) -> Result<Vec<OomEvent>, String> {
     let out = output.map_err(|e| format!("wevtutil could not be run: {e}"))?;
     if !out.success {
         let code = out

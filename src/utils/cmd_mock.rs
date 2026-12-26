@@ -1,6 +1,7 @@
 //! Configurable mock [`CommandRunner`] for deterministic unit and integration tests.
 
 use crate::utils::cmd::{CmdOutput, CommandRunner, timed_out};
+use crate::utils::error::OpError;
 use crate::utils::pnp::PnpDevice;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ type DevicesAfter = (String, Vec<PnpDevice>);
 /// [`MockCommandRunner::add_written_file`].
 type WrittenFile = (String, usize, Vec<u8>);
 
-type CmdResult = Result<CmdOutput, String>;
+type CmdResult = Result<CmdOutput, OpError>;
 type ResponseEntries = Vec<(String, CmdResult)>;
 type ResponseAfterEntries = Vec<(String, String, CmdResult)>;
 type SequenceEntries = Vec<(String, VecDeque<CmdResult>)>;
@@ -60,23 +61,22 @@ impl MockCommandRunner {
     }
 
     /// Register a transport/spawn error for commands matching `match_substring`.
-    pub fn add_error(&self, match_substring: impl Into<String>, error: impl Into<String>) {
+    pub fn add_error(&self, match_substring: impl Into<String>, error: impl Into<OpError>) {
         self.responses
             .lock()
             .unwrap()
             .push((match_substring.into(), Err(error.into())));
     }
 
-    /// Register a timeout error (recognized by [`crate::utils::cmd::is_timeout`])
-    /// for commands matching `match_substring`.
+    /// Register a timeout error for commands matching `match_substring`.
     pub fn add_timeout(
         &self,
         match_substring: impl Into<String>,
         program: impl Into<String>,
         duration: Duration,
     ) {
-        let msg = timed_out(&program.into(), duration);
-        self.add_error(match_substring, msg);
+        let err = timed_out(&program.into(), duration);
+        self.add_error(match_substring, err);
     }
 
     /// Register a sequence of responses drained in order for commands matching
@@ -85,7 +85,7 @@ impl MockCommandRunner {
     pub fn add_sequence(
         &self,
         match_substring: impl Into<String>,
-        outputs: impl IntoIterator<Item = Result<CmdOutput, String>>,
+        outputs: impl IntoIterator<Item = Result<CmdOutput, OpError>>,
     ) {
         self.sequences
             .lock()
@@ -97,7 +97,7 @@ impl MockCommandRunner {
     /// `Some(result)` to answer the command or `None` to fall through.
     pub fn on_command<F>(&self, hook: F)
     where
-        F: Fn(&str, &[&str]) -> Option<Result<CmdOutput, String>> + Send + Sync + 'static,
+        F: Fn(&str, &[&str]) -> Option<Result<CmdOutput, OpError>> + Send + Sync + 'static,
     {
         self.hooks.lock().unwrap().push(Arc::new(hook));
     }
@@ -165,7 +165,7 @@ impl CommandRunner for MockCommandRunner {
         program: &str,
         args: &[&str],
         _timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         let full_cmd = format!("{} {}", program, args.join(" "));
         let matches = |pattern: &str| full_cmd.contains(pattern) || program.contains(pattern);
 
@@ -184,7 +184,8 @@ impl CommandRunner for MockCommandRunner {
 
         for (pattern, argument, bytes) in self.written_files.lock().unwrap().iter() {
             if let Some(path) = args.get(*argument).filter(|_| matches(pattern)) {
-                std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+                std::fs::write(path, bytes)
+                    .map_err(|e| OpError::from_io(format!("{path}: {e}"), &e))?;
             }
         }
 
@@ -227,10 +228,10 @@ impl CommandRunner for MockCommandRunner {
             return Ok(default_out.clone());
         }
 
-        Err(format!(
+        Err(OpError::other(format!(
             "No mock response configured for command: '{}'",
             full_cmd
-        ))
+        )))
     }
 
     async fn run_streaming(
@@ -239,7 +240,7 @@ impl CommandRunner for MockCommandRunner {
         args: &[&str],
         log_tx: Option<Sender<String>>,
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         let res = self.run(program, args, timeout_duration).await?;
         if let Some(ref tx) = log_tx {
             for line in res.stdout.lines() {
@@ -289,7 +290,7 @@ impl MockCommandRunner {
     }
 
     /// Insert a transport/spawn error ahead of static patterns.
-    pub fn override_error(&self, pat: impl Into<String>, error: impl Into<String>) {
+    pub fn override_error(&self, pat: impl Into<String>, error: impl Into<OpError>) {
         self.responses
             .lock()
             .unwrap()
@@ -420,15 +421,16 @@ mod tests {
         assert_eq!(
             mock.run("broken.exe", &[], Duration::from_secs(1))
                 .await
-                .unwrap_err(),
+                .unwrap_err()
+                .as_str(),
             "boom"
         );
-        assert!(is_timeout(
-            &mock
-                .run("slow.exe", &[], Duration::from_secs(1))
+        assert!(
+            mock.run("slow.exe", &[], Duration::from_secs(1))
                 .await
                 .unwrap_err()
-        ));
+                .is_timeout()
+        );
     }
 
     #[tokio::test]
@@ -464,14 +466,18 @@ mod tests {
         assert_eq!(
             mock.run("broken.exe", &[], Duration::from_secs(1))
                 .await
-                .unwrap_err(),
+                .unwrap_err()
+                .as_str(),
             "spawn refused"
         );
         let timeout_err = mock
             .run("slow.exe", &[], Duration::from_secs(1))
             .await
             .unwrap_err();
-        assert!(is_timeout(&timeout_err), "{timeout_err}");
+        assert!(
+            timeout_err.is_timeout() && is_timeout(timeout_err.as_str()),
+            "{timeout_err}"
+        );
         assert_eq!(
             mock.run("hook.exe", &["a", "b"], Duration::from_secs(1))
                 .await

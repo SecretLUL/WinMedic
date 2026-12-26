@@ -632,7 +632,7 @@ impl RegBackupManager {
                 out.exit_code,
                 [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
             )),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
         let _ = std::fs::remove_file(&temp);
         cut_value(&read?, key_path, value_name)
@@ -654,7 +654,7 @@ impl RegBackupManager {
         let exported = store.export_key_to_file(key_path, &temp, view).await;
         let read = match exported {
             Ok(()) => self.read_written(&temp),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
         let _ = std::fs::remove_file(&temp);
         cut_value(&read?, key_path, value_name)
@@ -1186,7 +1186,7 @@ impl RegBackupManager {
                     .await
                     .map_err(|message| RestoreError::ImportFailed {
                         inspection: Box::new(verified.inspection.clone()),
-                        message,
+                        message: message.into(),
                     })?;
 
                 if !output.success {
@@ -1223,7 +1223,7 @@ impl RegBackupManager {
                     .restore_sddl(Path::new(&parsed.target_path), &parsed.sddl)
                     .map_err(|message| RestoreError::ImportFailed {
                         inspection: Box::new(verified.inspection.clone()),
-                        message,
+                        message: message.into(),
                     })?;
                 let message = format!(
                     "Successfully restored folder permissions for {}",
@@ -1239,7 +1239,7 @@ impl RegBackupManager {
                     .await
                     .map_err(|message| RestoreError::ImportFailed {
                         inspection: Box::new(verified.inspection.clone()),
-                        message,
+                        message: message.into(),
                     })?;
                 Ok(RestoreOutcome {
                     inspection: verified.inspection,

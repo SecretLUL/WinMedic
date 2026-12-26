@@ -34,7 +34,7 @@ use crate::modules::windows_rules::{
 };
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, Unchecked, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner, is_timeout};
+use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{
     self, BackupSpec, InMemoryRegistryStore, RegData, RegKeyValues, RegView, RegistryError,
     RegistryStore, SafeRegistry, WindowsRegistryStore,
@@ -311,7 +311,7 @@ impl NetworkModule {
                     resolved: Some(false),
                     detail: format!("{name}: {}", dns_probe_failure(&o)),
                 },
-                Err(e) if is_timeout(&e) => DnsProbe {
+                Err(e) if e.is_timeout() => DnsProbe {
                     resolved: Some(false),
                     detail: format!("{name} timed out: {e}"),
                 },
