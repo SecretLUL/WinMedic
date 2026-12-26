@@ -1,12 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    slint_build::compile_with_config(
-        "ui/app.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
-    )
-    .expect("Failed to compile Slint UI (ui/app.slint)");
-
     #[cfg(windows)]
     compile_windows_resources();
 }

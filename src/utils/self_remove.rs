@@ -42,7 +42,7 @@ impl Removal {
         let folders = [
             Some(crate::utils::known_folders::app_data_dir()),
             AppConfig::config_path().parent().map(Path::to_path_buf),
-            crate::gui::window::geometry_path()
+            crate::utils::known_folders::geometry_path()
                 .parent()
                 .map(Path::to_path_buf),
             crate::engine::scan_diff::ScanSnapshotStore::real()
