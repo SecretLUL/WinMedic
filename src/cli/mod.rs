@@ -573,7 +573,9 @@ async fn run_scan_command(
                 RepairEvent::FixFinished { result: Ok(r), .. } => {
                     format!("   [OK] {}", sc(&r.message()))
                 }
-                RepairEvent::FixFinished { result: Err(m), .. } => format!("   [X] {}", sc(&m)),
+                RepairEvent::FixFinished { result: Err(m), .. } => {
+                    format!("   [X] {}", sc(m.as_str()))
+                }
                 RepairEvent::FixCancelled { .. } => "   [STOP] Cancelled.".into(),
                 RepairEvent::RepairsCancelled {
                     fixed_count: f,
@@ -918,7 +920,12 @@ mod tests {
         struct HR(Arc<Au>, Arc<Au>);
         #[async_trait::async_trait]
         impl CommandRunner for HR {
-            async fn run(&self, p: &str, a: &[&str], _: Duration) -> Result<CmdOutput, String> {
+            async fn run(
+                &self,
+                p: &str,
+                a: &[&str],
+                _: Duration,
+            ) -> Result<CmdOutput, crate::utils::error::OpError> {
                 if p.eq_ignore_ascii_case("reg.exe") {
                     if a.first() == Some(&"load") {
                         self.0.fetch_add(1, SeqCst);
@@ -935,7 +942,7 @@ mod tests {
                 a: &[&str],
                 _: Option<Sender<String>>,
                 t: Duration,
-            ) -> Result<CmdOutput, String> {
+            ) -> Result<CmdOutput, crate::utils::error::OpError> {
                 self.run(p, a, t).await
             }
         }

@@ -219,7 +219,7 @@ impl DebugTrace {
         program: &str,
         args: &[&str],
         timeout: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         self.trace_exec(program, args, timeout).await;
         let started = Instant::now();
         let result = runner.run(program, args, timeout).await;
@@ -234,7 +234,7 @@ impl DebugTrace {
         args: &[&str],
         lines: Option<Sender<String>>,
         timeout: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         self.trace_exec(program, args, timeout).await;
         let started = Instant::now();
         let result = runner.run_streaming(program, args, lines, timeout).await;
@@ -259,7 +259,7 @@ impl DebugTrace {
         runner: &Arc<dyn CommandRunner>,
         script: &str,
         timeout: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         if self.enabled {
             self.emit(
                 DebugTag::Exec,
@@ -281,7 +281,7 @@ impl DebugTrace {
         &self,
         program: &str,
         started: Instant,
-        result: &Result<CmdOutput, String>,
+        result: &Result<CmdOutput, crate::utils::error::OpError>,
     ) {
         if !self.enabled {
             return;
@@ -319,10 +319,10 @@ impl DebugTrace {
                 self.warn(format!("could not run '{}': {}", program, err))
                     .await;
                 self.time(format!("gave up after {:.2?}", elapsed)).await;
-                if let Some(code) = extract_os_error_code(err)
+                if let Some(code) = extract_os_error_code(err.as_str())
                     && let Some(desc) = describe_os_error(code)
                 {
-                    if !err.contains(desc.name) {
+                    if !err.as_str().contains(desc.name) {
                         self.hint(format!("{} - {}", desc.name, desc.meaning)).await;
                     }
                     for cause in desc.likely_causes {

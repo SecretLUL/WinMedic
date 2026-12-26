@@ -336,7 +336,7 @@ impl Issue {
         }
     }
 
-    pub fn record_repair(&mut self, result: &Result<Repaired, String>) {
+    pub fn record_repair(&mut self, result: &Result<Repaired, crate::utils::error::OpError>) {
         match result {
             Ok(Repaired::Changed(_)) if self.requires_reboot => {
                 self.is_reboot_pending = true;
@@ -355,7 +355,7 @@ impl Issue {
                 }
             }
         }
-        self.fix_error = result.as_ref().err().cloned();
+        self.fix_error = result.as_ref().err().map(|e| e.message.clone());
         self.nothing_to_remove = match result {
             Ok(Repaired::NothingToRemove(why)) => Some(why.clone()),
             _ => None,

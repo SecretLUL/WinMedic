@@ -7,6 +7,7 @@ pub mod crash_log;
 pub mod crash_report;
 pub mod debug_log;
 pub mod decode;
+pub mod error;
 pub mod event_xml;
 pub mod fs_stats;
 pub mod job;

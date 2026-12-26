@@ -45,7 +45,7 @@ pub(super) async fn scan_exclusions(
     {
         Ok(o) if o.success => parse_defender_exclusions_json(&o.stdout),
         Ok(o) => Err(format!("exit {:?}", o.exit_code)),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     };
     if let Ok(m) = &mp {
         combined.paths.extend(m.paths.iter().cloned());

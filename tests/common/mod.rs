@@ -242,7 +242,7 @@ impl CommandRunner for ProgrammableMockRunner {
         program: &str,
         args: &[&str],
         _timeout: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, winmedic::utils::error::OpError> {
         let arg_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         {
             let mut log = self.execution_log.lock().unwrap();
@@ -269,7 +269,7 @@ impl CommandRunner for ProgrammableMockRunner {
         args: &[&str],
         log_tx: Option<Sender<String>>,
         timeout: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, winmedic::utils::error::OpError> {
         let out = self.run(program, args, timeout).await?;
         if let Some(tx) = log_tx {
             for line in out.stdout.lines() {
@@ -279,7 +279,11 @@ impl CommandRunner for ProgrammableMockRunner {
         Ok(out)
     }
 
-    async fn run_powershell(&self, script: &str, timeout: Duration) -> Result<CmdOutput, String> {
+    async fn run_powershell(
+        &self,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<CmdOutput, winmedic::utils::error::OpError> {
         self.run(
             "powershell.exe",
             &["-NoProfile", "-NonInteractive", "-Command", script],

@@ -206,12 +206,23 @@ fn repair_dispositions_dry_run_vss_gate_and_confirm_queue() {
     o.issues = vec![
         pf_out,
         disp("wx", "system_cleaner", D::NothingToRemove { reason: m() }),
+        disp(
+            "bk",
+            "tweaks",
+            D::Failed {
+                error: crate::utils::error::OpError::backup_failed("could not save snapshot"),
+            },
+        ),
     ];
     send_out(&mut a, tx, o);
     assert!(a.issues[0].is_reboot_pending && !a.issues[0].is_fixed && a.issues[1].is_fixed);
     assert_eq!(
         a.repair.slowest,
         Some(("page_file".into(), "explicit_pf_kind".into(), 5))
+    );
+    assert_eq!(
+        a.repair.last_failed,
+        Some(("other".into(), "backup_failed"))
     );
 
     for (dry, saved) in [(false, true), (true, false)] {
@@ -340,7 +351,7 @@ impl DiagnosticModule for GatedRepair {
         _: &str,
         _: Option<Sender<FixProgress>>,
         c: tokio_util::sync::CancellationToken,
-    ) -> Option<Result<Repaired, String>> {
+    ) -> Option<Result<Repaired, crate::utils::error::OpError>> {
         if let Some(ref n) = self.0 {
             n.notify_one();
             c.cancelled().await;

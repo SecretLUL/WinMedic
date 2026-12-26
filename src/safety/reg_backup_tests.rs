@@ -68,14 +68,19 @@ struct Meddling {
 }
 #[async_trait::async_trait]
 impl CommandRunner for Meddling {
-    async fn run(&self, _: &str, args: &[&str], _: Duration) -> Result<CmdOutput, String> {
+    async fn run(
+        &self,
+        _: &str,
+        args: &[&str],
+        _: Duration,
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         let (file, ops): (&Path, &[&str]) = match args {
             ["export", _, f, ..] => {
                 std::fs::write(f, &self.export).unwrap();
                 (Path::new(f), &["rename_dir"])
             }
             ["import", f] => (Path::new(f), &["write", "delete", "rename", "rename_dir"]),
-            _ => return Err(format!("{args:?}")),
+            _ => return Err(crate::utils::error::OpError::other(format!("{args:?}"))),
         };
         let dir = file.parent().unwrap();
         for op in ops {
@@ -100,7 +105,7 @@ impl CommandRunner for Meddling {
         a: &[&str],
         _: Option<tokio::sync::mpsc::Sender<String>>,
         t: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         self.run(p, a, t).await
     }
 }

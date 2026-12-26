@@ -65,8 +65,8 @@ const CBS_SESSIONS_PENDING_KEY: &str =
 const WU_REBOOT_REQUIRED_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
 
-pub(super) fn store_not_checked(reason: &str, limit: Duration) -> String {
-    if crate::utils::cmd::is_timeout(reason) {
+pub(super) fn store_not_checked(timed_out: bool, limit: Duration) -> String {
+    if timed_out {
         format!(
             "The component store was not checked: DISM's analysis took longer than {} minutes.",
             limit.as_secs() / 60
