@@ -138,9 +138,14 @@ fn build_issue(s: &Capi2Summary, auto_restart: bool) -> Issue {
             "Clear Cryptnet URL cache and restart cryptsvc manually",
             vec![
                 format!(
-                    "{BY_HAND}Enable 'Restart services automatically' or stop cryptsvc, clear -urlcache/-sid 24, start cryptsvc"
+                    "{BY_HAND}Either turn on 'Restart services automatically' in WinMedic Settings and rescan, or run these steps in an elevated terminal:"
                 ),
-                format!("{BY_HAND}Verify certutil -generateSSTFromWU"),
+                format!(
+                    "{BY_HAND}Stop cryptsvc (net stop cryptsvc), clear the URL caches (certutil -urlcache * delete and certutil -sid 24 -urlcache * delete), and start cryptsvc again (net start cryptsvc)"
+                ),
+                format!(
+                    "{BY_HAND}Verify AuthRoot downloads cleanly (certutil -generateSSTFromWU %TEMP%\\roots.sst) and confirm no firewall or proxy blocks Windows Update"
+                ),
             ],
         )
     };

@@ -7,7 +7,7 @@ use super::defender::{
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 #[cfg(test)]
 pub(super) use crate::modules::windows_rules::policies::WU_AU_POLICY_KEY;
-use crate::modules::windows_rules::policies::{POLICY_DISABLE_REGEDIT_ID, POLICY_REG_RULES};
+use crate::modules::windows_rules::policies::POLICY_REG_RULES;
 pub use crate::modules::windows_rules::policies::{
     PolicyHit, WU_CHECK_HIDDEN, policy_rule_by_id, store_policies_apply,
     wu_and_store_policy_hits as policy_hits,
@@ -131,13 +131,11 @@ fn policy_issue(hit: PolicyHit, av_unknown: bool, cfg: &ModuleConfig) -> Issue {
                 .map(|k| format!("Back up {k} to the registry backups")),
         );
     }
-    steps.extend(hit.values.iter().map(|(k, n)| {
-        if hit.id == POLICY_DISABLE_REGEDIT_ID {
-            format!("Delete {k}\\{n} via the Windows Registry API (bypasses reg.exe lock)")
-        } else {
-            format!("reg delete \"{k}\" /v {n} /f")
-        }
-    }));
+    steps.extend(
+        hit.values
+            .iter()
+            .map(|(k, n)| format!("reg delete \"{k}\" /v {n} /f")),
+    );
     if hit.id == DEFENDER_OFF {
         steps.extend([
             format!("gpupdate {}", POLICY_REFRESH_ARGS.join(" ")),

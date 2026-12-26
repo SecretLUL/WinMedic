@@ -486,16 +486,28 @@ pub fn evaluate_vss_shadow_storage(
     })
 }
 
-fn err_line(o: &CmdOutput) -> &str {
-    (if o.stderr.trim().is_empty() {
+fn err_line(o: &CmdOutput) -> String {
+    let raw = (if o.stderr.trim().is_empty() {
         &o.stdout
     } else {
         &o.stderr
     })
-    .trim()
-    .lines()
-    .next()
-    .unwrap_or("")
+    .trim();
+    let useful: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty() && {
+                let low = l.to_ascii_lowercase();
+                !low.starts_with("vssadmin ") && !low.starts_with("(c) copyright")
+            }
+        })
+        .collect();
+    if useful.is_empty() {
+        raw.to_string()
+    } else {
+        useful.join(" ")
+    }
 }
 
 async fn fetch_assoc(
@@ -611,8 +623,13 @@ pub async fn fix_vss_shadow_storage(
         ));
     }
     let after = fetch_assoc(r, &d, dbg)
-        .await?
-        .ok_or_else(|| format!("read-back returned no association for {d}."))?;
+        .await
+        .map_err(|e| format!("vssadmin resize shadowstorage succeeded, but read-back failed: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "vssadmin resize shadowstorage succeeded, but read-back returned no association for {d}."
+            )
+        })?;
     let b0_s = format_bytes(b0);
     match after.max_space {
         ShadowMaxSpace::Unbounded => Ok(Repaired::Changed(format!(
@@ -628,7 +645,7 @@ pub async fn fix_vss_shadow_storage(
             )))
         }
         ShadowMaxSpace::Bounded { bytes, percent } => Err(format!(
-            "read-back shows {} ({percent:?}%), not above {b0_s}.",
+            "vssadmin resize shadowstorage succeeded, but read-back still shows {} ({percent:?}%), not above {b0_s}.",
             format_bytes(bytes)
         )),
     }

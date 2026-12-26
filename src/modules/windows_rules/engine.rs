@@ -157,7 +157,16 @@ impl RegRuleMatch<'_> {
             for m in &self.matched {
                 let (k, v) = (&m.2, m.0.value);
                 match m.0.fix {
-                    RegFix::DeleteValue => steps.push(format!("reg delete \"{k}\" /v {v} /f")),
+                    RegFix::DeleteValue => {
+                        if r.id == crate::modules::windows_rules::policies::POLICY_DISABLE_REGEDIT_ID
+                        {
+                            steps.push(format!(
+                                "Delete {k}\\{v} via the Windows Registry API (bypasses reg.exe lock)"
+                            ));
+                        } else {
+                            steps.push(format!("reg delete \"{k}\" /v {v} /f"));
+                        }
+                    }
                     RegFix::SetDword(n) => {
                         steps.push(format!("reg add \"{k}\" /v {v} /t REG_DWORD /d {n} /f"))
                     }
