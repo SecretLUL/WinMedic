@@ -158,7 +158,8 @@ impl RegRuleMatch<'_> {
                 let (k, v) = (&m.2, m.0.value);
                 match m.0.fix {
                     RegFix::DeleteValue => {
-                        if r.id == crate::modules::windows_rules::policies::POLICY_DISABLE_REGEDIT_ID
+                        if r.id
+                            == crate::modules::windows_rules::policies::POLICY_DISABLE_REGEDIT_ID
                         {
                             steps.push(format!(
                                 "Delete {k}\\{v} via the Windows Registry API (bypasses reg.exe lock)"
