@@ -98,8 +98,15 @@ struct InertCommandRunner;
 
 #[async_trait::async_trait]
 impl CommandRunner for InertCommandRunner {
-    async fn run(&self, program: &str, _: &[&str], _: Duration) -> Result<CmdOutput, String> {
-        Err(format!("inert desktop host refused to execute '{program}'"))
+    async fn run(
+        &self,
+        program: &str,
+        _: &[&str],
+        _: Duration,
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
+        Err(crate::utils::error::OpError::other(format!(
+            "inert desktop host refused to execute '{program}'"
+        )))
     }
     async fn run_streaming(
         &self,
@@ -107,8 +114,10 @@ impl CommandRunner for InertCommandRunner {
         _: &[&str],
         _: Option<Sender<String>>,
         _: Duration,
-    ) -> Result<CmdOutput, String> {
-        Err(format!("inert desktop host refused to execute '{program}'"))
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
+        Err(crate::utils::error::OpError::other(format!(
+            "inert desktop host refused to execute '{program}'"
+        )))
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::utils::decode::{CodePage, LineDecoder, decode_output_in};
+use crate::utils::error::OpError;
 use crate::utils::job::Job;
 use crate::utils::pnp::PnpDevice;
 use serde::de::DeserializeOwned;
@@ -72,7 +73,7 @@ pub trait CommandRunner: Send + Sync {
         program: &str,
         args: &[&str],
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String>;
+    ) -> Result<CmdOutput, OpError>;
 
     async fn run_streaming(
         &self,
@@ -80,13 +81,13 @@ pub trait CommandRunner: Send + Sync {
         args: &[&str],
         log_tx: Option<Sender<String>>,
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String>;
+    ) -> Result<CmdOutput, OpError>;
 
     async fn run_powershell(
         &self,
         command_str: &str,
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         let script = powershell_script(command_str);
         self.run(
             "powershell",
@@ -108,12 +109,12 @@ pub trait CommandRunner: Send + Sync {
         &self,
         command_str: &str,
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         match self.run_powershell(command_str, timeout_duration).await {
-            Err(err) if is_timeout(&err) => self
+            Err(err) if err.is_timeout() => self
                 .run_powershell(command_str, timeout_duration)
                 .await
-                .map_err(|again| format!("{again} (on the second attempt too)")),
+                .map_err(|again| again.with_suffix(" (on the second attempt too)")),
             result => result,
         }
     }
@@ -130,8 +131,10 @@ impl dyn CommandRunner + '_ {
     }
 }
 
-pub(crate) fn timed_out(program: &str, timeout_duration: Duration) -> String {
-    format!("Command '{program}' timed out after {timeout_duration:?}")
+pub(crate) fn timed_out(program: &str, timeout_duration: Duration) -> OpError {
+    OpError::timeout(format!(
+        "Command '{program}' timed out after {timeout_duration:?}"
+    ))
 }
 
 pub fn is_timeout(err: &str) -> bool {
@@ -233,7 +236,7 @@ impl CommandRunner for SystemCommandRunner {
         program: &str,
         args: &[&str],
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         run_cmd(program, args, timeout_duration).await
     }
 
@@ -243,7 +246,7 @@ impl CommandRunner for SystemCommandRunner {
         args: &[&str],
         log_tx: Option<Sender<String>>,
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         run_cmd_streaming(program, args, log_tx, timeout_duration).await
     }
 
@@ -251,11 +254,11 @@ impl CommandRunner for SystemCommandRunner {
         &self,
         command_str: &str,
         timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, OpError> {
         let _slot = powershell_slots()
             .acquire()
             .await
-            .map_err(|e| format!("PowerShell could not be started: {e}"))?;
+            .map_err(|e| OpError::other(format!("PowerShell could not be started: {e}")))?;
         let script = powershell_script(command_str);
         run_cmd(
             "powershell",
@@ -338,12 +341,13 @@ pub fn describe_os_error(code: i32) -> Option<OsErrorDescription> {
     Some(desc)
 }
 
-fn describe_spawn_failure(program: &str, err: &std::io::Error) -> String {
+fn describe_spawn_failure(program: &str, err: &std::io::Error) -> OpError {
     let base = format!("Failed to spawn command '{}': {}", program, err);
-    match err.raw_os_error().and_then(describe_os_error) {
+    let msg = match err.raw_os_error().and_then(describe_os_error) {
         Some(desc) => format!("{} [{}: {}]", base, desc.name, desc.meaning),
         None => base,
-    }
+    };
+    OpError::from_io(msg, err)
 }
 
 /// Resolve a bare Windows tool name to its Win32 system path so CWD/`PATH` cannot hijack it.
@@ -935,15 +939,15 @@ struct Started {
     _pinned_tmp: Option<crate::utils::acl::PinnedDir>,
 }
 
-fn start(program: &str, args: &[&str]) -> Result<Started, String> {
-    let path = system_program(program)?;
+fn start(program: &str, args: &[&str]) -> Result<Started, OpError> {
+    let path = system_program(program).map_err(OpError::other)?;
     let mut cmd = TokioCommand::new(&path);
     let child_env = curated_child_env(&path, ChildTempPolicy::Standard);
     child_env.apply_tokio(&mut cmd);
     cmd.args(args);
     cmd.stdin(Stdio::null());
-    let (stdout, stdout_end) = output_pipe()?;
-    let (stderr, stderr_end) = output_pipe()?;
+    let (stdout, stdout_end) = output_pipe().map_err(OpError::other)?;
+    let (stderr, stderr_end) = output_pipe().map_err(OpError::other)?;
     cmd.stdout(stdout_end);
     cmd.stderr(stderr_end);
     cmd.kill_on_drop(true);
@@ -971,7 +975,12 @@ fn start(program: &str, args: &[&str]) -> Result<Started, String> {
             let process = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
             match job.adopt(process) {
                 Ok(adopted) => adopted.then_some(job),
-                Err(e) => return Err(format!("'{program}' was started but could not run: {e}")),
+                Err(e) => {
+                    return Err(OpError::from_io(
+                        format!("'{program}' was started but could not run: {e}"),
+                        &e,
+                    ));
+                }
             }
         }
         _ => None,
@@ -1079,7 +1088,7 @@ pub async fn run_cmd(
     program: &str,
     args: &[&str],
     timeout_duration: Duration,
-) -> Result<CmdOutput, String> {
+) -> Result<CmdOutput, OpError> {
     let Started {
         mut child,
         stdout,
@@ -1114,7 +1123,10 @@ pub async fn run_cmd(
                 stderr: decode_output_in(&take_collected(&stderr_bytes), CodePage::of(program)),
             })
         }
-        Ok(Err(e)) => Err(format!("Command execution error: {}", e)),
+        Ok(Err(e)) => Err(OpError::from_io(
+            format!("Command execution error: {e}"),
+            &e,
+        )),
         Err(_) => {
             let _ = child.kill().await;
             Err(timed_out(program, timeout_duration))
@@ -1128,7 +1140,7 @@ pub async fn run_cmd_streaming(
     args: &[&str],
     log_tx: Option<Sender<String>>,
     timeout_duration: Duration,
-) -> Result<CmdOutput, String> {
+) -> Result<CmdOutput, OpError> {
     run_cmd_streaming_with_drain_limit(program, args, log_tx, timeout_duration, PIPE_DRAIN_LIMIT)
         .await
 }
@@ -1139,7 +1151,7 @@ async fn run_cmd_streaming_with_drain_limit(
     log_tx: Option<Sender<String>>,
     timeout_duration: Duration,
     drain_limit: Duration,
-) -> Result<CmdOutput, String> {
+) -> Result<CmdOutput, OpError> {
     let Started {
         mut child,
         stdout,
@@ -1190,7 +1202,7 @@ async fn run_cmd_streaming_with_drain_limit(
     // `log_tx` so downstream consumers never hang waiting for a stuck reader.
     let status = match timeout(timeout_duration, child.wait()).await {
         Ok(Ok(status)) => status,
-        Ok(Err(e)) => return Err(format!("Command error: {}", e)),
+        Ok(Err(e)) => return Err(OpError::from_io(format!("Command error: {e}"), &e)),
         Err(_) => {
             let _ = child.kill().await;
             return Err(timed_out(program, timeout_duration));
@@ -1292,7 +1304,10 @@ fn keep(lines: &Mutex<Vec<String>>, line: String) {
 
 /// Run `command_str` via `powershell.exe -NoProfile -NonInteractive` with UTF-8
 /// output encoding. Callers must quote untrusted values with [`ps_single_quoted`].
-pub async fn run_powershell(command_str: &str, timeout_dur: Duration) -> Result<CmdOutput, String> {
+pub async fn run_powershell(
+    command_str: &str,
+    timeout_dur: Duration,
+) -> Result<CmdOutput, OpError> {
     let script = powershell_script(command_str);
     run_cmd(
         "powershell",
@@ -1509,12 +1524,12 @@ mod tests {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
     struct Scripted {
-        answers: Mutex<Vec<Result<CmdOutput, String>>>,
+        answers: Mutex<Vec<Result<CmdOutput, OpError>>>,
         calls: Mutex<usize>,
     }
     #[async_trait::async_trait]
     impl CommandRunner for Scripted {
-        async fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<CmdOutput, String> {
+        async fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<CmdOutput, OpError> {
             *self.calls.lock().unwrap() += 1;
             self.answers.lock().unwrap().remove(0)
         }
@@ -1524,7 +1539,7 @@ mod tests {
             a: &[&str],
             _: Option<Sender<String>>,
             t: Duration,
-        ) -> Result<CmdOutput, String> {
+        ) -> Result<CmdOutput, OpError> {
             self.run(p, a, t).await
         }
     }
@@ -1642,7 +1657,8 @@ mod tests {
             calls: Mutex::new(0),
         };
         assert!(n.query_powershell("q", qt).await.is_err() && *n.calls.lock().unwrap() == 1);
-        assert!(is_timeout(&timed_out("x", qt)) && !is_timeout("denied"));
+        assert!(timed_out("x", qt).is_timeout() && is_timeout(timed_out("x", qt).as_str()));
+        assert!(!is_timeout("denied"));
     }
 
     #[tokio::test]
@@ -1663,10 +1679,9 @@ mod tests {
         );
         assert!(!describe_os_error(5).unwrap().likely_causes.is_empty());
         assert_eq!(describe_os_error(0), None);
-        assert!(
-            describe_spawn_failure("x.exe", &std::io::Error::from_raw_os_error(5))
-                .contains("ACCESS_DENIED")
-        );
+        let spawn_err = describe_spawn_failure("x.exe", &std::io::Error::from_raw_os_error(5));
+        assert_eq!(spawn_err.kind, crate::utils::error::ErrorKind::AccessDenied);
+        assert!(spawn_err.as_str().contains("ACCESS_DENIED"));
 
         let cap: &[u8] =
             include_bytes!("../../tests/fixtures/console/sfc_verifyonly_progress_de.bin");
@@ -1711,7 +1726,7 @@ mod tests {
             Duration::from_secs(1),
         )
         .await;
-        assert!(res.is_err_and(|e| is_timeout(&e)));
+        assert!(res.is_err_and(|e| e.is_timeout()));
         let slots = tokio::sync::Semaphore::new(4);
         let run = slots.acquire().await.unwrap();
         let heavy = after_every_slot(&slots, 4);

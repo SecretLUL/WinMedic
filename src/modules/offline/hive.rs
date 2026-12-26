@@ -92,7 +92,7 @@ async fn run_unload_retry(
             .run("reg.exe", &["unload", key], REG_HIVE_TIMEOUT)
             .await;
         let ok = matches!(&res, Ok(o) if o.success);
-        last = res;
+        last = res.map_err(Into::into);
         if ok {
             break;
         }
@@ -164,7 +164,7 @@ impl MountedHiveGuard {
                 o.exit_code,
                 super::cmd_detail(&o)
             )),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 

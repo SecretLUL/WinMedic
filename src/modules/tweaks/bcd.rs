@@ -317,7 +317,7 @@ impl BitLockerSuspension {
                     format!("exit code {:?}: {d}", out.exit_code)
                 })
             }
-            Err(e) => warn(e),
+            Err(e) => warn(e.into()),
         }
     }
 
@@ -412,7 +412,7 @@ where
             out.exit_code,
             [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         )),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     };
     if let Err(err) = res {
         return Err(bl.rollback_on_error(runner, err).await);
@@ -440,7 +440,7 @@ async fn read_bcd_state(runner: &dyn CommandRunner, cpu_count: u64) -> Result<Bc
             ),
             0,
         ),
-        Err(e) => (e, 0),
+        Err(e) => (e.into(), 0),
     };
     let o = runner
         .run(

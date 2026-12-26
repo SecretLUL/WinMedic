@@ -1652,12 +1652,14 @@ impl SafeRegistry {
     ) -> Result<(Vec<BackupRecord>, T), RegistryError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<T, String>>,
+        Fut: Future<Output = Result<T, crate::utils::error::OpError>>,
     {
         let records = self.backup_all(backups).await?;
         let value = mutate()
             .await
-            .map_err(|reason| RegistryError::MutationFailed { reason })?;
+            .map_err(|reason| RegistryError::MutationFailed {
+                reason: reason.into(),
+            })?;
         Ok((records, value))
     }
 }

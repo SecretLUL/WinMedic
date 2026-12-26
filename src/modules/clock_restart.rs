@@ -30,7 +30,7 @@ const CLOCK_NOT_CHECKED: &str = "The clock was not checked: the time server did 
 const RESTART_NOT_CHECKED: &str =
     "The last restart was not checked: Windows did not say how long it has been running.";
 
-fn resync_failure(resync: &Result<CmdOutput, String>) -> Option<String> {
+fn resync_failure(resync: &Result<CmdOutput, crate::utils::error::OpError>) -> Option<String> {
     match resync {
         Ok(out) if out.success => None,
         Ok(out) => {
@@ -46,7 +46,7 @@ fn resync_failure(resync: &Result<CmdOutput, String>) -> Option<String> {
                 .unwrap_or("nothing");
             Some(format!("{said} ({code})"))
         }
-        Err(e) => Some(e.clone()),
+        Err(e) => Some(e.message.clone()),
     }
 }
 

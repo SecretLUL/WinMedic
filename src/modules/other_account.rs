@@ -117,8 +117,13 @@ impl DiagnosticModule for MachineOnly {
         self.inner.fix(id, tx).await
     }
 
-    async fn repair(&self, id: &str, tx: Option<Sender<FixProgress>>) -> Result<Repaired, String> {
-        self.repairable(id)?;
+    async fn repair(
+        &self,
+        id: &str,
+        tx: Option<Sender<FixProgress>>,
+    ) -> Result<Repaired, crate::utils::error::OpError> {
+        self.repairable(id)
+            .map_err(crate::utils::error::OpError::from_message)?;
         self.inner.repair(id, tx).await
     }
 
@@ -127,9 +132,9 @@ impl DiagnosticModule for MachineOnly {
         id: &str,
         tx: Option<Sender<FixProgress>>,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Option<Result<Repaired, String>> {
+    ) -> Option<Result<Repaired, crate::utils::error::OpError>> {
         if let Err(e) = self.repairable(id) {
-            return Some(Err(e));
+            return Some(Err(crate::utils::error::OpError::from_message(e)));
         }
         self.inner.repair_cancellable(id, tx, cancel).await
     }

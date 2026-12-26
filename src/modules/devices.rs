@@ -687,8 +687,14 @@ impl DiagnosticModule for DevicesModule {
             Repaired::Changed(m) | Repaired::NothingToRemove(m) => Ok(m),
         }
     }
-    async fn repair(&self, id: &str, _tx: Option<Sender<FixProgress>>) -> Result<Repaired, String> {
-        self.dispatch(id, true).await
+    async fn repair(
+        &self,
+        id: &str,
+        _tx: Option<Sender<FixProgress>>,
+    ) -> Result<Repaired, crate::utils::error::OpError> {
+        self.dispatch(id, true)
+            .await
+            .map_err(crate::utils::error::OpError::from_message)
     }
 }
 

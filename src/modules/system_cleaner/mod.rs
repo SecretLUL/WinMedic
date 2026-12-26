@@ -464,15 +464,18 @@ impl SystemCleanerModule {
 
         let unfinished = match &dism_check {
             Ok(out) if dism_finished(out) => None,
-            Ok(out) => Some(match out.exit_code {
-                Some(code) => format!("DISM ended with exit code {code}"),
-                None => "DISM ended without an exit code".to_string(),
-            }),
-            Err(err) => Some(err.clone()),
+            Ok(out) => Some((
+                false,
+                match out.exit_code {
+                    Some(code) => format!("DISM ended with exit code {code}"),
+                    None => "DISM ended without an exit code".to_string(),
+                },
+            )),
+            Err(err) => Some((err.is_timeout(), err.message.clone())),
         };
-        if let Some(reason) = unfinished {
+        if let Some((timed_out, reason)) = unfinished {
             self.not_checked
-                .push(store_not_checked(&reason, self.analysis_timeout));
+                .push(store_not_checked(timed_out, self.analysis_timeout));
             send_progress(
                 progress_tx,
                 self.id(),
@@ -725,7 +728,7 @@ impl SystemCleanerModule {
                 &self.runner, "dism.exe", DISM_CLEANUP_ARGS, console_lines(issue_id, progress_tx.as_ref()), SERVICING_TIMEOUT,
             ) => match res {
                 Ok(out) => out,
-                Err(err) => return Some(Err(err)),
+                Err(err) => return Some(Err(err.into())),
             },
         };
         if !dism_finished(&out) {
@@ -1051,8 +1054,8 @@ impl DiagnosticModule for SystemCleanerModule {
         &self,
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
-    ) -> Result<Repaired, String> {
-        match issue_id {
+    ) -> Result<Repaired, crate::utils::error::OpError> {
+        let res = match issue_id {
             "sys_clean_winsxs" => self.clean_component_store(issue_id, progress_tx).await,
             driver_store::ISSUE_ID => {
                 driver_store::fix_driver_store(
@@ -1070,7 +1073,8 @@ impl DiagnosticModule for SystemCleanerModule {
                 .await
             }
             _ => self.fix(issue_id, progress_tx).await.map(Repaired::Changed),
-        }
+        };
+        res.map_err(crate::utils::error::OpError::from_message)
     }
 
     async fn repair_cancellable(
@@ -1078,11 +1082,12 @@ impl DiagnosticModule for SystemCleanerModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
         cancel: CancellationToken,
-    ) -> Option<Result<Repaired, String>> {
+    ) -> Option<Result<Repaired, crate::utils::error::OpError>> {
         if issue_id == "sys_clean_winsxs" {
             return self
                 .clean_component_store_cancellable(issue_id, progress_tx, cancel)
-                .await;
+                .await
+                .map(|r| r.map_err(crate::utils::error::OpError::from_message));
         }
         tokio::select! {
             biased;
