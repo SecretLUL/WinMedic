@@ -34,7 +34,16 @@ use crate::modules::windows_rules::{
 };
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, Unchecked, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner, is_timeout};
+use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner, is_timeout};
+
+pub(super) fn cmd_err_detail(out: &CmdOutput) -> &str {
+    let err = out.stderr.trim();
+    if err.is_empty() {
+        out.stdout.trim()
+    } else {
+        err
+    }
+}
 use crate::utils::registry::{
     self, BackupSpec, InMemoryRegistryStore, RegData, RegKeyValues, RegView, RegistryError,
     RegistryStore, SafeRegistry, WindowsRegistryStore,
@@ -797,7 +806,7 @@ impl NetworkModule {
             return Err(format!(
                 "netsh winhttp reset proxy failed ({:?}): {}",
                 out.exit_code,
-                out.stderr.trim()
+                cmd_err_detail(&out)
             ));
         }
         match self.winhttp_proxy().await? {
@@ -1189,7 +1198,7 @@ impl DiagnosticModule for NetworkModule {
                     Err(format!(
                         "netsh winsock reset failed ({:?}): {}",
                         out.exit_code,
-                        out.stderr.trim()
+                        cmd_err_detail(&out)
                     ))
                 }
             }

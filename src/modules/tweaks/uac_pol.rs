@@ -562,7 +562,10 @@ pub(crate) async fn scan(
                                 e.product.instance_guid
                             ));
                             if !e.product.instance_guid.is_empty() {
-                                steps.push(format!("{BY_HAND}Remove stale SecurityCenter2 record for {name}: Where-Object {{ $_.instanceGuid -eq {} }} | Remove-CimInstance", ps_single_quoted(&e.product.instance_guid)));
+                                steps.push(format!(
+                                    "{BY_HAND}Only if '{name}' is definitely uninstalled, remove its stale SecurityCenter2 record from an elevated PowerShell prompt: Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct | Where-Object {{ $_.instanceGuid -eq {} }} | Remove-CimInstance",
+                                    ps_single_quoted(&e.product.instance_guid)
+                                ));
                             }
                         }
                         issues.push(super::tweak_issue(ORPHANED_AV_ID, format!("{} orphaned third-party antivirus registration(s)", orph.len()), if warn { Severity::Warning } else { Severity::Info }, RiskScore::Low, "Windows Security Center lists third-party AV products whose fixed-drive executables are missing.", det.join("\n\n"), "Manually finish uninstalling or remove stale SecurityCenter2 entries", steps).with_advice_only());
