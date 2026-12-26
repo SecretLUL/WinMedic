@@ -489,12 +489,13 @@ pub(crate) async fn fix(
     for cmd in &plan.dacl_commands {
         if let Err(err) = run_icacls(r, cmd).await {
             let mut restore_note = String::new();
-            if took && let Some(res) = &plan.restore_owner {
-                if let Err(re) = run_icacls(r, res).await {
-                    restore_note = format!(
-                        "; ownership could not be restored and folder may remain owned by Administrators ({re})"
-                    );
-                }
+            if took
+                && let Some(res) = &plan.restore_owner
+                && let Err(re) = run_icacls(r, res).await
+            {
+                restore_note = format!(
+                    "; ownership could not be restored and folder may remain owned by Administrators ({re})"
+                );
             }
             return Err(format!("{err}{restore_note} (bak: {bp})"));
         }
@@ -767,7 +768,7 @@ mod tests {
             },
         );
         m2.add_response(
-            &format!("/setowner *{TRUSTED_INSTALLER_SID}"),
+            format!("/setowner *{TRUSTED_INSTALLER_SID}"),
             CmdOutput::failed(5, "owner_restore_err"),
         );
         let double_err = fix(
