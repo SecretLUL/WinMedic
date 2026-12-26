@@ -45,7 +45,23 @@ arrive there later than here.
 [latest release](https://github.com/SecretLUL/WinMedic/releases/latest) and
 start it. WinMedic is not code-signed yet, so Windows may warn you the first
 time: click *More info*, then *Run anyway*.
-[How to check the download first](docs/how-it-works.md#verify-a-download-by-hand)
+
+<details>
+<summary>Verify a download by hand</summary>
+
+Every release ships a `.sha256` file next to the binary:
+
+```powershell
+$exe      = Get-Item .\winmedic-v*.exe | Select-Object -First 1
+$expected = (Get-Content "$($exe.FullName).sha256").Split(' ')[0]
+$actual   = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+if ($expected -eq $actual) { "OK - checksum matches" } else { "MISMATCH - do not run this file" }
+```
+
+Releases after v1.1.0 also carry a GitHub build provenance attestation:
+`gh attestation verify .\winmedic-<tag>.exe --repo SecretLUL/WinMedic`.
+
+</details>
 
 ## How to use it
 
@@ -92,16 +108,15 @@ dark theme by default, and **Settings → General** lets you choose *System*,
 | **User Shell Folders** | Desktop, Documents, Downloads, AppData, and media folders redirected to a missing fixed-drive path |
 | **Power & Battery** | Modern Standby wake loops, active sleep blockers (`powercfg /requests`), and degraded laptop batteries |
 
-Exactly what each check looks at and runs is in
-[How WinMedic works](docs/how-it-works.md).
-
 ## Is it safe?
 
 - Scanning only reads. Nothing changes until you click **Repair**.
 - Before a repair, WinMedic creates a Windows restore point (repairing a disabled VSS service or cramped VSS shadow storage first when selected) and backs up the
   registry keys it deletes from or rewrites; those can be rolled back under
-  **Settings**. Multiple selected repairs execute in deterministic dependency phases (network/time → policies/services → storage/cleanup → DISM → SFC → reboot-requiring fixes). Emptying the Recycle Bin or a cache cannot be undone, which is
+  **Settings** (each `.reg` backup is HKLM-anchored and SHA-256 verified through
+  a pinned file handle before `reg import`). Multiple selected repairs execute in deterministic dependency phases (network/time → policies/services → storage/cleanup → DISM → SFC → reboot-requiring fixes). Emptying the Recycle Bin or a cache cannot be undone, which is
   why WinMedic asks you first.
+- When WinMedic runs as a different administrator account than the signed-in user, per-user checks and repairs are skipped and noted as unchecked.
 - After a re-scan, WinMedic shows a compact **before/after scan diff** (`resolved · still open · new`) so you can verify what changed. For manual or hardware issues, **Copy for AI** (`[P]`) copies a privacy-redacted summary (with username, computer name, and profile paths removed) ready to paste into ChatGPT, Claude, or Gemini.
 - Repairs that delete something you may want to keep, or need a restart, are
   never picked for you. You decide on those in Advanced mode.
@@ -187,16 +202,14 @@ problems, `3` a repair, verification, or rollback failed, `4` missing
 Administrator rights, `7` a check could not run, so the findings are incomplete,
 `8` invalid flags or a refused targeted action. `2` and `3` can also come with
 an incomplete scan; without `--json` the console names each failed module
-(`[X] Module ... failed`). Every flag and code is listed in
-[How WinMedic works](docs/how-it-works.md#cli-headless-automation-mode).
+(`[X] Module ... failed`). Run `winmedic --help` for every flag and exit code.
 
 ## Uninstall
 
 Click *Settings → General → Remove WinMedic*. WinMedic asks once, closes, and removes its data folder (settings, logs, reports, and registry backups) along with legacy registrations. Delete the `.exe` yourself, or run `winget uninstall` / `choco uninstall winmedic` if you installed it with a package manager. Windows restore points stay.
 
 For scripts, `winmedic --uninstall --purge` deletes the data, and
-`winmedic --uninstall` only what a version up to 1.1 registered with Windows; see
-[How WinMedic works](docs/how-it-works.md#uninstall).
+`winmedic --uninstall` only what a version up to 1.1 registered with Windows.
 
 ## For developers
 
