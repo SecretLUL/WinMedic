@@ -1,2025 +1,730 @@
 //! Targeted single- and multi-ID headless repair execution (`--fix`).
-//!
-//! All execution flows through WinMedic's existing seams (`DiagnosticEngine`,
-//! `RestorePointService`, `AuditLogger`, `AppConfig`, and `Identity`) so unit
-//! tests run deterministically with zero real OS side effects, restore points,
-//! or host filesystem/registry mutations.
-//!
-//! Neither `last_scan.json` nor `last_scan_snapshot.json` is ever written here,
-//! so targeted repairs and `--verify` module re-scans never overwrite the
-//! full-scan baseline.
+//! Never writes `last_scan.json` or `last_scan_snapshot.json`.
 
-use crate::cli::output::{CliOutcome, OutputOptions, redact_str, redact_via_json};
+use crate::cli::output::{CliOutcome, emit_json_outcome};
 pub use crate::cli::{
     IssueIdError as FixIdError, MAX_ISSUE_ID_LEN as MAX_FIX_ID_LEN,
-    parse_issue_id_list as parse_fix_ids,
+    TargetedFixCommand as CliFixOptions, parse_issue_id_list as parse_fix_ids,
 };
-use crate::cli::{TargetedFixCommand, TargetedFixMode};
 use crate::config::AppConfig;
-use crate::engine::exit_code;
+use crate::engine::exit_code as ec;
 use crate::engine::issue::{Issue, RepairPhase, RiskScore};
 use crate::engine::runner::{
-    DiagnosticEngine, IssueRepairDisposition, ModuleFilter, RepairEvent, RepairOptions,
-    RepairRunOutcome, ScanEvent,
+    DiagnosticEngine, IssueRepairDisposition as Disp, RepairEvent, RepairOptions, RepairRunOutcome,
+    ScanEvent,
 };
 use crate::modules::DiagnosticModule;
 use crate::utils::crash_report::Identity;
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    sync::Arc,
+};
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
 
-/// Windows registry hive prefixes recognized when previewing referenced keys.
-const REGISTRY_HIVE_PREFIXES: &[&str] = &[
-    r"HKEY_LOCAL_MACHINE\",
-    r"HKEY_CURRENT_USER\",
-    r"HKEY_CLASSES_ROOT\",
-    r"HKEY_USERS\",
-    r"HKEY_CURRENT_CONFIG\",
-    r"HKLM\",
-    r"HKCU\",
-    r"HKCR\",
-    r"HKU\",
-    r"HKCC\",
-];
+const HIVES: &str = r"HKEY_LOCAL_MACHINE\|HKEY_CURRENT_USER\|HKEY_CLASSES_ROOT\|HKEY_USERS\|HKEY_CURRENT_CONFIG\|HKLM\|HKCU\|HKCR\|HKU\|HKCC\";
 
-/// Options controlling a targeted `--fix` CLI execution.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CliFixOptions {
-    /// Raw values passed via one or more `--fix <id1,id2,...>` flags.
-    pub raw_fix_ids: Vec<String>,
-    /// Preview repair steps and metadata without changing anything (`--dry-run`).
-    pub dry_run: bool,
-    /// Skip creating a pre-repair VSS restore point (`--no-vss`).
-    pub no_vss: bool,
-    /// Explicitly allow repairing `RiskScore::High` findings (`--allow-high-risk`).
-    pub allow_high_risk: bool,
-    /// Re-scan only affected module(s) after live repairs to verify resolution (`--verify`).
-    pub verify: bool,
-    /// Emit structured JSON instead of human-readable text (`--json`).
-    pub json: bool,
-    /// Scrub usernames, hostnames, profile paths, SIDs, and URL secrets (`--redact`).
-    pub redact: bool,
-}
-
-impl CliFixOptions {
-    pub fn output_options(&self) -> OutputOptions {
-        OutputOptions {
-            json: self.json,
-            redact: self.redact,
-        }
-    }
-}
-
-impl From<TargetedFixCommand> for CliFixOptions {
-    fn from(cmd: TargetedFixCommand) -> Self {
-        let (dry_run, no_vss, allow_high_risk, verify) = match cmd.mode {
-            TargetedFixMode::DryRun => (true, false, false, false),
-            TargetedFixMode::Live {
-                no_vss,
-                allow_high_risk,
-                verify,
-            } => (false, no_vss, allow_high_risk, verify),
-        };
-        Self {
-            raw_fix_ids: cmd.raw_fix_ids,
-            dry_run,
-            no_vss,
-            allow_high_risk,
-            verify,
-            json: cmd.output.json,
-            redact: cmd.output.redact,
-        }
-    }
-}
-
-/// External dependencies injected into [`run_targeted_fix_with`].
-///
-/// The caller owns wiring production seams (e.g. `RestorePointService::real()`
-/// and `AuditLogger::real()` inside `src/cli/mod.rs`) versus inert/mock seams in
-/// tests.
 pub struct CliFixEnv {
     pub config: AppConfig,
     pub engine: Arc<DiagnosticEngine>,
     pub cancel: CancellationToken,
-    /// Optional pre-scanned issues. When `None` (production default), the
-    /// runner scans `engine` directly so repairs always act on live state
-    /// rather than a stale or tampered cached scan file.
     pub initial_issues: Option<Vec<Issue>>,
-    /// Privacy identity used when [`CliFixOptions::redact`] is enabled.
     pub identity: Identity,
 }
 
-/// High-level execution mode recorded in [`CliFixReport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CliFixMode {
-    DryRun,
-    Repair,
-    Refused,
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
 }
 
-/// Machine-readable reason why a targeted repair request was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RefusalCode {
-    InvalidFixId,
-    UnknownIssue,
-    AdviceOnly,
-    HighRiskRequiresApproval,
-    AlreadyFixed,
-    RebootPending,
-    Cancelled,
+fn strip_ci<'a>(text: &'a str, p: &str) -> Option<&'a str> {
+    (text.len() >= p.len() && text.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+        .then(|| &text[p.len()..])
 }
 
-/// One refusal preventing the requested `--fix` batch from running.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefusalEntry {
-    pub issue_id: String,
-    pub code: RefusalCode,
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub risk_score: Option<RiskScore>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub advice_only: Option<bool>,
-}
-
-/// Dry-run preview item describing one targeted repair in execution order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DryRunPlanItem {
-    pub issue_id: String,
-    pub module_id: String,
-    pub title: String,
-    pub risk_score: RiskScore,
-    pub repair_phase: RepairPhase,
-    pub repair_phase_label: String,
-    pub requires_reboot: bool,
-    pub requires_allow_high_risk: bool,
-    pub deletes_files: bool,
-    pub recommended_fix: String,
-    pub fix_steps: Vec<String>,
-    pub registry_keys: Vec<String>,
-    pub backup_targets: Vec<String>,
-}
-
-/// Per-issue outcome status after a live targeted repair run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RepairStatus {
-    Fixed,
-    NothingToRemove,
-    RebootPending,
-    Failed,
-    SkippedVssMissing,
-    Cancelled,
-}
-
-/// Structured per-issue result emitted after targeted repair execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FixIssueResult {
-    pub issue_id: String,
-    pub module_id: String,
-    pub title: String,
-    pub risk_score: RiskScore,
-    pub repair_phase: RepairPhase,
-    pub repair_status: RepairStatus,
-    pub message: String,
-    pub reboot_required: bool,
-    pub verified_resolved: Option<bool>,
-}
-
-/// Recorded failure of a module during initial discovery scan or `--verify` re-scan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModuleFailure {
-    pub module_id: String,
-    pub error: String,
-}
-
-/// Status of the pre-repair VSS restore-point gate.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VssStatus {
-    pub requested: bool,
-    pub success: Option<bool>,
-    pub missing_aborted: bool,
-    pub message: Option<String>,
-}
-
-/// Complete structured report produced by [`run_targeted_fix_with`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliFixReport {
-    pub mode: CliFixMode,
-    pub requested_ids: Vec<String>,
-    pub dry_run: bool,
-    pub verify_requested: bool,
-    pub verified_modules: Vec<String>,
-    pub vss: VssStatus,
-    pub plan: Vec<DryRunPlanItem>,
-    pub results: Vec<FixIssueResult>,
-    pub refusals: Vec<RefusalEntry>,
-    pub failed_modules: Vec<ModuleFailure>,
-    pub redacted: bool,
-    pub exit_code: u8,
-}
-
-/// Execute targeted single- or multi-ID repair (or `--dry-run` preview) using
-/// the injected seams in `env`, returning the unified [`CliOutcome`].
-///
-/// Safety guarantees:
-/// - Invalid, empty, or unknown IDs fail closed with [`exit_code::USAGE`] (`8`).
-/// - `advice_only` findings are always refused with [`exit_code::USAGE`] (`8`).
-/// - `RiskScore::High` findings are refused in live mode with
-///   [`exit_code::USAGE`] (`8`) unless `options.allow_high_risk` is `true`.
-///   In `--dry-run`, high-risk findings are previewed with
-///   `requires_allow_high_risk: true` without executing anything.
-/// - Refusal is all-or-nothing: if any requested ID fails validation, no repair
-///   in the batch starts and no restore point is requested.
-/// - Live repairs run through [`DiagnosticEngine::run_repairs`] (deterministic
-///   6-phase pipeline, VSS restore-point gate, audit logging).
-/// - `--verify` re-scans only affected module(s) for settled repairs and never
-///   touches `last_scan.json` or `last_scan_snapshot.json`.
-pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> CliOutcome {
-    run_targeted_fix_report(options, env).await.1
-}
-
-/// Execute targeted repair and return both the structured [`CliFixReport`]
-/// (already enum-safely redacted when `options.redact` is `true`) and the
-/// rendered [`CliOutcome`].
-pub async fn run_targeted_fix_report(
-    options: &CliFixOptions,
-    env: &CliFixEnv,
-) -> (CliFixReport, CliOutcome) {
-    let requested_ids = match parse_fix_ids(&options.raw_fix_ids) {
-        Ok(ids) => ids,
-        Err(err) => {
-            let report = CliFixReport {
-                mode: CliFixMode::Refused,
-                requested_ids: Vec::new(),
-                dry_run: options.dry_run,
-                verify_requested: options.verify,
-                verified_modules: Vec::new(),
-                vss: VssStatus::default(),
-                plan: Vec::new(),
-                results: Vec::new(),
-                refusals: vec![RefusalEntry {
-                    issue_id: String::new(),
-                    code: RefusalCode::InvalidFixId,
-                    reason: err.to_string(),
-                    risk_score: None,
-                    advice_only: None,
-                }],
-                failed_modules: Vec::new(),
-                redacted: options.redact,
-                exit_code: exit_code::USAGE,
-            };
-            return finalize_outcome(report, options, &env.identity);
-        }
+pub async fn run_targeted_fix_with(opts: &CliFixOptions, env: &CliFixEnv) -> CliOutcome {
+    let who = &env.identity;
+    let ev =
+        || json!({"requested": false, "success": null, "missing_aborted": false, "message": null});
+    let mk = |mode: &str,
+              code: u8,
+              ids: &[String],
+              vss: Value,
+              plan: Vec<Value>,
+              res: Vec<Value>,
+              refs: Vec<Value>,
+              fm: Vec<Value>,
+              ver: Vec<String>| {
+        let v = json!({
+            "mode": mode, "requested_ids": ids, "dry_run": opts.dry_run,
+            "verify_requested": opts.verify, "verified_modules": ver, "vss": vss,
+            "plan": plan, "results": res, "refusals": refs, "failed_modules": fm,
+            "redacted": opts.output.redact, "exit_code": code,
+        });
+        emit_json_outcome(code, v, opts.output, who, mode == "refused", render_text)
     };
-
+    let refuse = |code: u8, ids: &[String], refs: Vec<Value>, fm: Vec<Value>| {
+        mk("refused", code, ids, ev(), vec![], vec![], refs, fm, vec![])
+    };
+    let rj = |c: &str, r: String| vec![json!({"issue_id": "", "code": c, "reason": r})];
+    let ids = match parse_fix_ids(&opts.raw_fix_ids) {
+        Ok(v) => v,
+        Err(e) => return refuse(ec::USAGE, &[], rj("invalid_fix_id", e.to_string()), vec![]),
+    };
     if env.cancel.is_cancelled() {
-        return refused_cancelled(requested_ids, options, &env.identity);
+        return refuse(
+            ec::CANCELLED,
+            &ids,
+            rj("cancelled", "Run cancelled.".into()),
+            vec![],
+        );
     }
-
-    let (discovered_issues, mut failed_modules, scan_cancelled) = match env.initial_issues {
-        Some(ref issues) => (issues.clone(), Vec::new(), false),
-        None => scan_specific_modules(&env.engine, env.engine.modules(), &env.cancel).await,
+    let (found, mut fm, scan_can) = match env.initial_issues {
+        Some(ref list) => (list.clone(), Vec::new(), false),
+        None => scan_mods(&env.engine, env.engine.modules(), &env.cancel).await,
     };
-    if scan_cancelled {
-        return refused_cancelled(requested_ids, options, &env.identity);
+    if scan_can {
+        return refuse(
+            ec::CANCELLED,
+            &ids,
+            rj("cancelled", "Run cancelled.".into()),
+            vec![],
+        );
     }
-
-    // Fail closed before requesting VSS or running any repair.
-    let (mut selected_issues, refusals) =
-        preflight_select(&requested_ids, &discovered_issues, options);
-    if !refusals.is_empty() {
-        let report = CliFixReport {
-            mode: CliFixMode::Refused,
-            requested_ids,
-            dry_run: options.dry_run,
-            verify_requested: options.verify,
-            verified_modules: Vec::new(),
-            vss: VssStatus::default(),
-            plan: Vec::new(),
-            results: Vec::new(),
-            refusals,
-            failed_modules,
-            redacted: options.redact,
-            exit_code: exit_code::USAGE,
-        };
-        return finalize_outcome(report, options, &env.identity);
+    let (mut sel, refs) = preflight(&ids, &found, opts);
+    if !refs.is_empty() {
+        return refuse(ec::USAGE, &ids, refs, fm);
     }
+    sel.sort_by_key(|i| (i.effective_repair_phase(), RepairPhase::intra_phase_rank(i)));
+    sel.iter_mut().for_each(|i| i.is_selected = true);
 
-    // Sort deterministically to match `DiagnosticEngine::run_repairs`.
-    sort_by_repair_phase(&mut selected_issues);
-    for issue in &mut selected_issues {
-        issue.is_selected = true;
-    }
-
-    // Dry-run still invokes engine simulation so the DRYRUN audit entry matches CLI.
-    if options.dry_run {
-        let plan: Vec<DryRunPlanItem> = selected_issues
+    if opts.dry_run {
+        let plan = sel
             .iter()
-            .map(|issue| build_dry_run_item(issue, env.config.auto_backup_registry))
+            .map(|i| dry_item(i, env.config.auto_backup_registry))
             .collect();
-
-        let (fix_tx, mut fix_rx) = channel::<RepairEvent>(100);
-        let sim_opts = RepairOptions {
+        let sim = RepairOptions {
             create_vss: false,
             dry_run: true,
             verbose_logging: env.config.verbose_logging,
         };
-        let drain = tokio::spawn(async move { while fix_rx.recv().await.is_some() {} });
-        let _ = env
-            .engine
-            .run_repairs(&mut selected_issues, sim_opts, fix_tx, env.cancel.clone())
-            .await;
-        let _ = drain.await;
-
-        let report = CliFixReport {
-            mode: CliFixMode::DryRun,
-            requested_ids,
-            dry_run: true,
-            verify_requested: options.verify,
-            verified_modules: Vec::new(),
-            vss: VssStatus::default(),
+        let _ = run_rep(&env.engine, &mut sel, sim, &env.cancel).await;
+        return mk(
+            "dry_run",
+            ec::OK,
+            &ids,
+            ev(),
             plan,
-            results: Vec::new(),
-            refusals: Vec::new(),
-            failed_modules,
-            redacted: options.redact,
-            exit_code: exit_code::OK,
-        };
-        return finalize_outcome(report, options, &env.identity);
+            vec![],
+            vec![],
+            fm,
+            vec![],
+        );
     }
 
-    let create_vss = !options.no_vss && env.config.create_vss_before_repair;
-    let repair_opts = RepairOptions {
-        create_vss,
+    let ropts = RepairOptions {
+        create_vss: !opts.no_vss && env.config.create_vss_before_repair,
         dry_run: false,
         verbose_logging: env.config.verbose_logging,
     };
+    let out = run_rep(&env.engine, &mut sel, ropts, &env.cancel).await;
+    let mut results = build_res(&sel, &out);
+    let vss = json!({"requested": out.vss.requested, "success": out.vss.success, "missing_aborted": out.vss.missing_aborted, "message": out.vss.message});
+    let (ver, vinc, vcan) = if opts.verify && !out.is_cancelled() && !out.vss.missing_aborted {
+        verify(&env.engine, &mut results, &mut fm, &env.cancel).await
+    } else {
+        (Vec::new(), false, false)
+    };
+    let bad = out.vss.missing_aborted
+        || results.iter().any(|r| {
+            matches!(
+                r["repair_status"].as_str(),
+                Some("failed" | "skipped_vss_missing")
+            ) || r["verified_resolved"] == json!(false)
+        });
+    let code = if out.is_cancelled() || vcan {
+        ec::CANCELLED
+    } else if bad {
+        ec::FIX_FAILED
+    } else if vinc {
+        ec::INCOMPLETE
+    } else {
+        ec::OK
+    };
+    mk("repair", code, &ids, vss, vec![], results, vec![], fm, ver)
+}
 
-    let (fix_tx, mut fix_rx) = channel::<RepairEvent>(100);
-    let drain = tokio::spawn(async move { while fix_rx.recv().await.is_some() {} });
-
-    let outcome = env
-        .engine
-        .run_repairs(
-            &mut selected_issues,
-            repair_opts,
-            fix_tx,
-            env.cancel.clone(),
-        )
-        .await;
+async fn run_rep(
+    eng: &DiagnosticEngine,
+    issues: &mut [Issue],
+    o: RepairOptions,
+    can: &CancellationToken,
+) -> RepairRunOutcome {
+    let (tx, mut rx) = channel::<RepairEvent>(100);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let out = eng.run_repairs(issues, o, tx, can.clone()).await;
     let _ = drain.await;
-
-    let mut results = build_fix_results(&selected_issues, &outcome);
-    let vss = VssStatus {
-        requested: outcome.vss.requested,
-        success: outcome.vss.success,
-        missing_aborted: outcome.vss.missing_aborted,
-        message: outcome.vss.message.clone(),
-    };
-
-    // Re-scan only affected module(s) for settled, non-reboot-pending fixes.
-    let mut verified_modules = Vec::new();
-    let mut verify_failed_modules = HashSet::new();
-    let mut verify_cancelled = false;
-
-    if options.verify && !outcome.is_cancelled() && !vss.missing_aborted {
-        let affected_module_ids = collect_verify_module_ids(&results);
-        if !affected_module_ids.is_empty() {
-            let (selected_mods, missing_mods) =
-                resolve_modules_for_verify(&env.engine, &affected_module_ids);
-            for missing in missing_mods {
-                verify_failed_modules.insert(missing.clone());
-                failed_modules.push(ModuleFailure {
-                    module_id: missing,
-                    error: "Module not registered on engine for --verify.".to_string(),
-                });
-            }
-            verified_modules = selected_mods.iter().map(|m| m.id().to_string()).collect();
-
-            if !selected_mods.is_empty() {
-                let (rescan_issues, rescan_failures, cancelled) =
-                    scan_specific_modules(&env.engine, &selected_mods, &env.cancel).await;
-                verify_cancelled = cancelled;
-                for fail in rescan_failures {
-                    verify_failed_modules.insert(fail.module_id.clone());
-                    failed_modules.push(fail);
-                }
-                if !verify_cancelled {
-                    apply_verification_results(
-                        &mut results,
-                        &rescan_issues,
-                        &verified_modules,
-                        &verify_failed_modules,
-                    );
-                }
-            }
-        }
-    }
-
-    let code = compute_fix_exit_code(
-        &results,
-        &vss,
-        outcome.is_cancelled() || verify_cancelled,
-        !verify_failed_modules.is_empty(),
-    );
-
-    let report = CliFixReport {
-        mode: CliFixMode::Repair,
-        requested_ids,
-        dry_run: false,
-        verify_requested: options.verify,
-        verified_modules,
-        vss,
-        plan: Vec::new(),
-        results,
-        refusals: Vec::new(),
-        failed_modules,
-        redacted: options.redact,
-        exit_code: code,
-    };
-    finalize_outcome(report, options, &env.identity)
+    out
 }
 
-fn refused_cancelled(
-    requested_ids: Vec<String>,
-    options: &CliFixOptions,
-    identity: &Identity,
-) -> (CliFixReport, CliOutcome) {
-    let report = CliFixReport {
-        mode: CliFixMode::Refused,
-        requested_ids,
-        dry_run: options.dry_run,
-        verify_requested: options.verify,
-        verified_modules: Vec::new(),
-        vss: VssStatus::default(),
-        plan: Vec::new(),
-        results: Vec::new(),
-        refusals: vec![RefusalEntry {
-            issue_id: String::new(),
-            code: RefusalCode::Cancelled,
-            reason: "Run cancelled before targeted repairs started.".to_string(),
-            risk_score: None,
-            advice_only: None,
-        }],
-        failed_modules: Vec::new(),
-        redacted: options.redact,
-        exit_code: exit_code::CANCELLED,
-    };
-    finalize_outcome(report, options, identity)
-}
-
-fn preflight_select(
-    requested_ids: &[String],
-    discovered_issues: &[Issue],
-    options: &CliFixOptions,
-) -> (Vec<Issue>, Vec<RefusalEntry>) {
-    let mut selected = Vec::new();
-    let mut refusals = Vec::new();
-
-    for req_id in requested_ids {
-        let Some(issue) = discovered_issues
-            .iter()
-            .find(|candidate| candidate.id.eq_ignore_ascii_case(req_id))
-        else {
-            refusals.push(RefusalEntry {
-                issue_id: req_id.clone(),
-                code: RefusalCode::UnknownIssue,
-                reason: "Issue ID was not found in the current scan results.".to_string(),
-                risk_score: None,
-                advice_only: None,
-            });
+fn preflight(req: &[String], found: &[Issue], opts: &CliFixOptions) -> (Vec<Issue>, Vec<Value>) {
+    let (mut sel, mut refs) = (Vec::new(), Vec::new());
+    for id in req {
+        let Some(i) = found.iter().find(|c| c.id.eq_ignore_ascii_case(id)) else {
+            refs.push(json!({"issue_id": id, "code": "unknown_issue", "reason": "Not found."}));
             continue;
         };
-
-        if issue.advice_only {
-            refusals.push(RefusalEntry {
-                issue_id: issue.id.clone(),
-                code: RefusalCode::AdviceOnly,
-                reason: "Finding is advice-only and has no automated repair.".to_string(),
-                risk_score: Some(issue.risk_score),
-                advice_only: Some(true),
-            });
-            continue;
+        let rej = if i.advice_only {
+            Some(("advice_only", "Advice-only."))
+        } else if i.is_fixed {
+            Some(("already_fixed", "Already fixed."))
+        } else if i.is_reboot_pending {
+            Some(("reboot_pending", "Reboot pending."))
+        } else if !opts.dry_run && i.risk_score == RiskScore::High && !opts.allow_high_risk {
+            Some(("high_risk_requires_approval", "Requires --allow-high-risk."))
+        } else {
+            None
+        };
+        match rej {
+            Some((c, m)) => refs.push(json!({"issue_id": i.id, "code": c, "reason": m, "risk_score": i.risk_score, "advice_only": i.advice_only})),
+            None => sel.push(i.clone()),
         }
-
-        if issue.is_fixed {
-            refusals.push(RefusalEntry {
-                issue_id: issue.id.clone(),
-                code: RefusalCode::AlreadyFixed,
-                reason: "Finding is already marked fixed.".to_string(),
-                risk_score: Some(issue.risk_score),
-                advice_only: Some(false),
-            });
-            continue;
-        }
-
-        if issue.is_reboot_pending {
-            refusals.push(RefusalEntry {
-                issue_id: issue.id.clone(),
-                code: RefusalCode::RebootPending,
-                reason: "Finding was already repaired and is waiting for a Windows restart."
-                    .to_string(),
-                risk_score: Some(issue.risk_score),
-                advice_only: Some(false),
-            });
-            continue;
-        }
-
-        if !options.dry_run && issue.risk_score == RiskScore::High && !options.allow_high_risk {
-            refusals.push(RefusalEntry {
-                issue_id: issue.id.clone(),
-                code: RefusalCode::HighRiskRequiresApproval,
-                reason:
-                    "High-risk repair requires explicit user confirmation via --allow-high-risk."
-                        .to_string(),
-                risk_score: Some(RiskScore::High),
-                advice_only: Some(false),
-            });
-            continue;
-        }
-
-        selected.push(issue.clone());
     }
-
-    (selected, refusals)
+    (sel, refs)
 }
 
-fn sort_by_repair_phase(issues: &mut [Issue]) {
-    issues.sort_by_key(|issue| {
-        (
-            issue.effective_repair_phase(),
-            RepairPhase::intra_phase_rank(issue),
-        )
-    });
-}
-
-fn build_dry_run_item(issue: &Issue, auto_backup_registry: bool) -> DryRunPlanItem {
-    let phase = issue.effective_repair_phase();
-    let registry_keys = extract_registry_keys(issue);
-    let backup_targets = extract_backup_targets(issue, &registry_keys, auto_backup_registry);
-
-    DryRunPlanItem {
-        issue_id: issue.id.clone(),
-        module_id: issue.module_id.clone(),
-        title: issue.title.clone(),
-        risk_score: issue.risk_score,
-        repair_phase: phase,
-        repair_phase_label: phase.label().to_string(),
-        requires_reboot: issue.requires_reboot,
-        requires_allow_high_risk: issue.risk_score == RiskScore::High,
-        deletes_files: issue.deletes_files,
-        recommended_fix: issue.recommended_fix.clone(),
-        fix_steps: issue.fix_steps.clone(),
-        registry_keys,
-        backup_targets,
+fn dry_item(i: &Issue, auto_bak: bool) -> Value {
+    let ph = i.effective_repair_phase();
+    let reg = reg_keys(i);
+    let (mut bak, mut seen) = (Vec::new(), HashSet::new());
+    let mut push = |t: &str| {
+        let x = t.trim().trim_end_matches(['.', ',', ';', ')']);
+        if !x.is_empty() && seen.insert(x.to_ascii_lowercase()) {
+            bak.push(x.to_string());
+        }
+    };
+    for st in &i.fix_steps {
+        if let Some(raw) = [
+            "Back up registry key ",
+            "Backup registry key ",
+            "Back up ",
+            "Backup ",
+        ]
+        .iter()
+        .find_map(|p| strip_ci(st.trim(), p))
+        {
+            let cut = [" before ", " and ", " to "]
+                .iter()
+                .filter_map(|sp| raw.find(sp))
+                .min()
+                .unwrap_or(raw.len());
+            push(&raw[..cut]);
+        }
     }
+    if auto_bak {
+        reg.iter().for_each(|k| push(k));
+    }
+    json!({
+        "issue_id": i.id, "module_id": i.module_id, "title": i.title, "risk_score": i.risk_score,
+        "repair_phase": ph, "repair_phase_label": ph.label(), "requires_reboot": i.requires_reboot,
+        "requires_allow_high_risk": i.risk_score == RiskScore::High, "deletes_files": i.deletes_files,
+        "recommended_fix": i.recommended_fix, "fix_steps": i.fix_steps, "registry_keys": reg, "backup_targets": bak,
+    })
 }
 
-fn extract_registry_keys(issue: &Issue) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-
-    let sources = issue
+fn reg_keys(i: &Issue) -> Vec<String> {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    let src = i
         .fix_steps
         .iter()
         .map(String::as_str)
-        .chain(std::iter::once(issue.recommended_fix.as_str()))
-        .chain(std::iter::once(issue.technical_details.as_str()));
-
-    for source in sources {
-        for line in source.lines() {
-            for key in find_registry_keys_in_line(line) {
-                if seen.insert(key.to_ascii_lowercase()) {
-                    keys.push(key);
-                }
+        .chain([i.recommended_fix.as_str(), i.technical_details.as_str()]);
+    for line in src.flat_map(str::lines) {
+        let mut p = 0;
+        while p < line.len() {
+            let ok = p == 0
+                || (!line.as_bytes()[p - 1].is_ascii_alphanumeric()
+                    && line.as_bytes()[p - 1] != b'_');
+            let Some(pl) = ok
+                .then(|| {
+                    HIVES
+                        .split('|')
+                        .find_map(|h| strip_ci(&line[p..], h).map(|_| h.len()))
+                })
+                .flatten()
+            else {
+                p += line[p..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            };
+            let tail = &line[p + pl..];
+            let end = tail
+                .bytes()
+                .enumerate()
+                .find_map(|(n, c)| {
+                    let stop = matches!(
+                        c,
+                        b';' | b',' | b')' | b']' | b'"' | b'\'' | b'=' | b'\t' | b'\r' | b'\n'
+                    );
+                    let tok = c == b' '
+                        && [
+                            " /", " =", " (", " -", " before ", " and ", " to ", " into ",
+                        ]
+                        .iter()
+                        .any(|t| strip_ci(&tail[n..], t).is_some());
+                    (stop || tok).then_some(n)
+                })
+                .unwrap_or(tail.len());
+            let k = line[p..p + pl + end].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '.' | ',' | ';' | ')' | ']' | '\\' | '"' | '\'')
+            });
+            if k.len() > pl && seen.insert(k.to_ascii_lowercase()) {
+                out.push(k.into());
             }
+            p += pl + end.max(1);
         }
     }
-    keys
+    out
 }
 
-fn find_registry_keys_in_line(line: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let mut matched: Option<usize> = None;
-        for prefix in REGISTRY_HIVE_PREFIXES {
-            let p_bytes = prefix.as_bytes();
-            let prev_ok =
-                pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
-            if prev_ok
-                && pos + p_bytes.len() <= bytes.len()
-                && bytes[pos..pos + p_bytes.len()].eq_ignore_ascii_case(p_bytes)
-            {
-                matched = Some(pos + p_bytes.len());
-                break;
-            }
-        }
-
-        let Some(after_prefix) = matched else {
-            pos = next_char_boundary(line, pos);
-            continue;
-        };
-
-        let tail = &line[after_prefix..];
-        let end_rel = registry_key_end(tail);
-        let raw_key = &line[pos..after_prefix + end_rel];
-        let cleaned = raw_key.trim_end_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '.' | ',' | ';' | ')' | ']' | '\\' | '"' | '\'')
-        });
-
-        if cleaned.len() > (after_prefix - pos) {
-            found.push(cleaned.to_string());
-        }
-        pos = (after_prefix + end_rel).max(next_char_boundary(line, pos));
-    }
-
-    found
-}
-
-fn registry_key_end(tail: &str) -> usize {
-    for (i, &ch) in tail.as_bytes().iter().enumerate() {
-        if matches!(
-            ch,
-            b';' | b',' | b')' | b']' | b'"' | b'\'' | b'=' | b'\t' | b'\r' | b'\n'
-        ) {
-            return i;
-        }
-        // Stop before command-line flags like ` /v`, ` /t`, ` /d`, ` /f` or
-        // prose connectors introduced by ` before ` / ` and `.
-        if ch == b' ' {
-            let rest = &tail[i..];
-            if rest.starts_with(" /")
-                || rest.starts_with(" =")
-                || rest.starts_with(" (")
-                || rest.starts_with(" -")
-                || starts_with_ignore_ascii_case(rest, " before ")
-                || starts_with_ignore_ascii_case(rest, " and ")
-                || starts_with_ignore_ascii_case(rest, " to ")
-                || starts_with_ignore_ascii_case(rest, " into ")
-            {
-                return i;
-            }
-        }
-    }
-    tail.len()
-}
-
-fn extract_backup_targets(
-    issue: &Issue,
-    registry_keys: &[String],
-    auto_backup_registry: bool,
-) -> Vec<String> {
-    let mut targets = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_unique = |target: String| {
-        let trimmed = target.trim().trim_end_matches(['.', ',', ';', ')']);
-        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
-            targets.push(trimmed.to_string());
-        }
-    };
-
-    for step in &issue.fix_steps {
-        let trimmed = step.trim();
-        let rest = strip_prefix_ignore_ascii_case(trimmed, "Back up registry key ")
-            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "Backup registry key "))
-            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "Back up "))
-            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "Backup "));
-        if let Some(target_raw) = rest {
-            let cut = target_raw
-                .find(" before ")
-                .or_else(|| target_raw.find(" and "))
-                .or_else(|| target_raw.find(" to "))
-                .unwrap_or(target_raw.len());
-            push_unique(target_raw[..cut].to_string());
-        }
-    }
-
-    if auto_backup_registry {
-        for key in registry_keys {
-            push_unique(key.clone());
-        }
-    }
-
-    targets
-}
-
-fn next_char_boundary(text: &str, idx: usize) -> usize {
-    text[idx..]
-        .chars()
-        .next()
-        .map_or(text.len(), |ch| idx + ch.len_utf8())
-}
-
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.len() >= prefix.len()
-        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    starts_with_ignore_ascii_case(text, prefix).then(|| &text[prefix.len()..])
-}
-
-async fn scan_specific_modules(
-    engine: &Arc<DiagnosticEngine>,
-    modules: &[Arc<dyn DiagnosticModule>],
-    cancel: &CancellationToken,
-) -> (Vec<Issue>, Vec<ModuleFailure>, bool) {
+async fn scan_mods(
+    eng: &Arc<DiagnosticEngine>,
+    mods: &[Arc<dyn DiagnosticModule>],
+    can: &CancellationToken,
+) -> (Vec<Issue>, Vec<Value>, bool) {
     let (tx, mut rx) = channel::<ScanEvent>(100);
-    let collector = tokio::spawn(async move {
-        let mut failed = Vec::new();
-        let mut cancelled = false;
-        while let Some(evt) = rx.recv().await {
-            match evt {
+    let col = tokio::spawn(async move {
+        let (mut fm, mut c) = (Vec::new(), false);
+        while let Some(e) = rx.recv().await {
+            match e {
                 ScanEvent::ModuleFailed { module_id, error } => {
-                    failed.push(ModuleFailure { module_id, error });
+                    fm.push(json!({"module_id": module_id, "error": error}))
                 }
-                ScanEvent::ScanCancelled { .. } => cancelled = true,
+                ScanEvent::ScanCancelled { .. } => c = true,
                 _ => {}
             }
         }
-        (failed, cancelled)
+        (fm, c)
     });
-
-    let issues = engine.run_scan_modules(modules, tx, cancel.clone()).await;
-    let (failed, cancelled) = collector.await.unwrap_or_default();
-    (issues, failed, cancelled)
+    let iss = eng.run_scan_modules(mods, tx, can.clone()).await;
+    let (fm, c) = col.await.unwrap_or_default();
+    (iss, fm, c)
 }
 
-fn build_fix_results(selected_issues: &[Issue], outcome: &RepairRunOutcome) -> Vec<FixIssueResult> {
-    let by_id: HashMap<&str, &Issue> = selected_issues
+fn build_res(sel: &[Issue], out: &RepairRunOutcome) -> Vec<Value> {
+    let map: HashMap<&str, &Issue> = sel.iter().map(|i| (i.id.as_str(), i)).collect();
+    out.issues.iter().filter_map(|it| {
+        let i = map.get(it.issue_id.as_str())?;
+        let (st, msg, reb) = match &it.disposition {
+            Disp::Fixed { message } | Disp::Simulated { message } => ("fixed", message, false),
+            Disp::NothingToRemove { reason } => ("nothing_to_remove", reason, false),
+            Disp::RebootPending { message } => ("reboot_pending", message, true),
+            Disp::Failed { error } => ("failed", error, false),
+            Disp::Cancelled { reason, .. } => ("cancelled", reason, false),
+            Disp::SkippedVssMissing { reason } => ("skipped_vss_missing", reason, false),
+        };
+        Some(json!({
+            "issue_id": i.id, "module_id": i.module_id, "title": i.title, "risk_score": i.risk_score,
+            "repair_phase": i.effective_repair_phase(), "repair_status": st, "message": msg,
+            "reboot_required": reb, "verified_resolved": null,
+        }))
+    }).collect()
+}
+
+async fn verify(
+    eng: &Arc<DiagnosticEngine>,
+    res: &mut [Value],
+    fm: &mut Vec<Value>,
+    can: &CancellationToken,
+) -> (Vec<String>, bool, bool) {
+    let settled = |r: &&Value| {
+        matches!(
+            r["repair_status"].as_str(),
+            Some("fixed" | "nothing_to_remove")
+        )
+    };
+    let mut seen = HashSet::new();
+    let want: Vec<String> = res
         .iter()
-        .map(|issue| (issue.id.as_str(), issue))
+        .filter(settled)
+        .map(|r| s(r, "module_id").to_string())
+        .filter(|m| seen.insert(m.to_ascii_lowercase()))
         .collect();
-
-    outcome
-        .issues
+    if want.is_empty() {
+        return (vec![], false, false);
+    }
+    let has = |id: &str, list: &[Arc<dyn DiagnosticModule>]| {
+        list.iter().any(|m| m.id().eq_ignore_ascii_case(id))
+    };
+    let mods: Vec<_> = eng
+        .modules()
         .iter()
-        .filter_map(|item| {
-            let issue = by_id.get(item.issue_id.as_str())?;
-            let (repair_status, message, reboot_required) = match &item.disposition {
-                IssueRepairDisposition::Fixed { message } => {
-                    (RepairStatus::Fixed, message.clone(), false)
-                }
-                IssueRepairDisposition::NothingToRemove { reason } => {
-                    (RepairStatus::NothingToRemove, reason.clone(), false)
-                }
-                IssueRepairDisposition::RebootPending { message } => {
-                    (RepairStatus::RebootPending, message.clone(), true)
-                }
-                IssueRepairDisposition::Simulated { message } => {
-                    (RepairStatus::Fixed, message.clone(), false)
-                }
-                IssueRepairDisposition::Failed { error } => {
-                    (RepairStatus::Failed, error.clone(), false)
-                }
-                IssueRepairDisposition::Cancelled { reason, .. } => {
-                    (RepairStatus::Cancelled, reason.clone(), false)
-                }
-                IssueRepairDisposition::SkippedVssMissing { reason } => {
-                    (RepairStatus::SkippedVssMissing, reason.clone(), false)
-                }
-            };
+        .filter(|m| want.iter().any(|w| w.eq_ignore_ascii_case(m.id())))
+        .cloned()
+        .collect();
+    let mut vf = HashSet::new();
+    for w in want.iter().filter(|w| !has(w, &mods)) {
+        vf.insert(w.to_ascii_lowercase());
+        fm.push(json!({"module_id": w, "error": "Module not registered for --verify."}));
+    }
+    let ver: Vec<String> = mods.iter().map(|m| m.id().into()).collect();
+    if mods.is_empty() {
+        return (ver, !vf.is_empty(), false);
+    }
+    let (resc, fails, can_f) = scan_mods(eng, &mods, can).await;
+    for f in fails {
+        vf.insert(s(&f, "module_id").to_ascii_lowercase());
+        fm.push(f);
+    }
+    if !can_f {
+        for r in res.iter_mut().filter(|r| {
+            matches!(
+                r["repair_status"].as_str(),
+                Some("fixed" | "nothing_to_remove")
+            )
+        }) {
+            let (mid, iid) = (s(r, "module_id"), s(r, "issue_id"));
+            if has(mid, &mods) && !vf.contains(&mid.to_ascii_lowercase()) {
+                let open = resc
+                    .iter()
+                    .any(|i| i.id.eq_ignore_ascii_case(iid) && !i.is_fixed);
+                r["verified_resolved"] = json!(!open);
+            }
+        }
+    }
+    (ver, !vf.is_empty(), can_f)
+}
 
-            Some(FixIssueResult {
-                issue_id: issue.id.clone(),
-                module_id: issue.module_id.clone(),
-                title: issue.title.clone(),
-                risk_score: issue.risk_score,
-                repair_phase: issue.effective_repair_phase(),
-                repair_status,
-                message,
-                reboot_required,
-                verified_resolved: None,
-            })
-        })
+fn str_list(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
         .collect()
 }
 
-fn collect_verify_module_ids(results: &[FixIssueResult]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut module_ids = Vec::new();
-    for res in results {
-        if matches!(
-            res.repair_status,
-            RepairStatus::Fixed | RepairStatus::NothingToRemove
-        ) && seen.insert(res.module_id.to_ascii_lowercase())
-        {
-            module_ids.push(res.module_id.clone());
-        }
-    }
-    module_ids
-}
-
-fn resolve_modules_for_verify(
-    engine: &DiagnosticEngine,
-    requested_module_ids: &[String],
-) -> (Vec<Arc<dyn DiagnosticModule>>, Vec<String>) {
-    if let Ok(mods) = engine.filter_modules(&ModuleFilter::Only(requested_module_ids.to_vec())) {
-        return (mods, Vec::new());
-    }
-    let selected: Vec<Arc<dyn DiagnosticModule>> = engine
-        .modules()
-        .iter()
-        .filter(|m| {
-            requested_module_ids
-                .iter()
-                .any(|id| m.id().eq_ignore_ascii_case(id))
-        })
-        .cloned()
-        .collect();
-    let missing: Vec<String> = requested_module_ids
-        .iter()
-        .filter(|id| !selected.iter().any(|m| m.id().eq_ignore_ascii_case(id)))
-        .cloned()
-        .collect();
-    (selected, missing)
-}
-
-fn apply_verification_results(
-    results: &mut [FixIssueResult],
-    rescan_issues: &[Issue],
-    verified_modules: &[String],
-    verify_failed_modules: &HashSet<String>,
-) {
-    for res in results {
-        if !matches!(
-            res.repair_status,
-            RepairStatus::Fixed | RepairStatus::NothingToRemove
-        ) {
-            continue;
-        }
-        let was_scanned = verified_modules
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&res.module_id));
-        let failed = verify_failed_modules
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&res.module_id));
-        if !was_scanned || failed {
-            res.verified_resolved = None;
-            continue;
-        }
-        let still_open = rescan_issues
-            .iter()
-            .any(|found| found.id.eq_ignore_ascii_case(&res.issue_id) && !found.is_fixed);
-        res.verified_resolved = Some(!still_open);
-    }
-}
-
-fn compute_fix_exit_code(
-    results: &[FixIssueResult],
-    vss: &VssStatus,
-    cancelled: bool,
-    verify_incomplete: bool,
-) -> u8 {
-    if cancelled {
-        exit_code::CANCELLED
-    } else if vss.missing_aborted
-        || results.iter().any(|r| {
-            matches!(
-                r.repair_status,
-                RepairStatus::Failed | RepairStatus::SkippedVssMissing
-            ) || r.verified_resolved == Some(false)
-        })
-    {
-        exit_code::FIX_FAILED
-    } else if verify_incomplete {
-        exit_code::INCOMPLETE
-    } else {
-        exit_code::OK
-    }
-}
-
-fn finalize_outcome(
-    report: CliFixReport,
-    options: &CliFixOptions,
-    identity: &Identity,
-) -> (CliFixReport, CliOutcome) {
-    let report = if options.redact {
-        match redact_via_json(&report, identity) {
-            Ok(redacted) => redacted,
-            Err(err) => {
-                let safe_err = format!(
-                    "Failed to redact targeted fix report safely: {}",
-                    redact_str(&err.to_string(), true, identity)
-                );
-                let failed = CliFixReport {
-                    mode: CliFixMode::Refused,
-                    requested_ids: Vec::new(),
-                    dry_run: options.dry_run,
-                    verify_requested: options.verify,
-                    verified_modules: Vec::new(),
-                    vss: VssStatus::default(),
-                    plan: Vec::new(),
-                    results: Vec::new(),
-                    refusals: Vec::new(),
-                    failed_modules: Vec::new(),
-                    redacted: true,
-                    exit_code: exit_code::INTERNAL_ERROR,
-                };
-                let outcome = if options.json {
-                    let json =
-                        serde_json::to_string_pretty(&failed).unwrap_or_else(|_| "{}".to_string());
-                    CliOutcome::stdout(exit_code::INTERNAL_ERROR, json)
-                } else {
-                    CliOutcome::stderr(exit_code::INTERNAL_ERROR, safe_err)
-                };
-                return (failed, outcome);
-            }
-        }
-    } else {
-        report
+fn render_text(v: &Value) -> String {
+    let mode_label = match s(v, "mode") {
+        "dry_run" => "DRY RUN",
+        "repair" => "REPAIR",
+        "refused" => "REFUSED",
+        other => other,
     };
-
-    let outcome = if options.json {
-        let json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
-        CliOutcome::stdout(report.exit_code, json)
-    } else {
-        let rendered = render_text_report(&report);
-        let text = redact_str(&rendered, options.redact, identity).into_owned();
-        if report.mode == CliFixMode::Refused {
-            CliOutcome::stderr(report.exit_code, text)
-        } else {
-            CliOutcome::stdout(report.exit_code, text)
-        }
-    };
-
-    (report, outcome)
-}
-
-fn render_text_report(report: &CliFixReport) -> String {
-    let mut out = String::new();
-    let mode_label = match report.mode {
-        CliFixMode::DryRun => "DRY RUN",
-        CliFixMode::Repair => "REPAIR",
-        CliFixMode::Refused => "REFUSED",
-    };
-    let _ = writeln!(out, "Mode: {mode_label}");
-    if !report.requested_ids.is_empty() {
-        let _ = writeln!(out, "Requested IDs: {}", report.requested_ids.join(", "));
+    let mut o = format!("Mode: {}\n", mode_label.to_ascii_uppercase());
+    let req_ids = str_list(&v["requested_ids"]);
+    if !req_ids.is_empty() {
+        let _ = writeln!(o, "Requested IDs: {}", req_ids.join(", "));
     }
-
-    for refusal in &report.refusals {
-        let id = if refusal.issue_id.is_empty() {
-            "<batch>"
-        } else {
-            refusal.issue_id.as_str()
-        };
+    for r in v["refusals"].as_array().into_iter().flatten() {
+        let raw_id = s(r, "issue_id");
+        let id = if raw_id.is_empty() { "<batch>" } else { raw_id };
+        let _ = writeln!(o, "[REFUSED] {id} ({}): {}", s(r, "code"), s(r, "reason"));
+    }
+    let vss = &v["vss"];
+    if vss["requested"] == true || vss["missing_aborted"] == true {
+        let ok = vss["success"]
+            .as_bool()
+            .map_or("none", |b| if b { "true" } else { "false" });
         let _ = writeln!(
-            out,
-            "[REFUSED] {id} ({:?}): {}",
-            refusal.code, refusal.reason
+            o,
+            "[VSS] requested={} success={ok} aborted={} {}",
+            vss["requested"] == true,
+            vss["missing_aborted"] == true,
+            s(vss, "message")
         );
     }
-
-    if report.vss.requested || report.vss.missing_aborted {
+    for item in v["plan"].as_array().into_iter().flatten() {
         let _ = writeln!(
-            out,
-            "[VSS] requested={} success={:?} aborted={} {}",
-            report.vss.requested,
-            report.vss.success,
-            report.vss.missing_aborted,
-            report.vss.message.as_deref().unwrap_or("")
+            o,
+            "[PLAN] {} | module={} | risk={} | phase={} | reboot={} | allow_high_risk_required={}",
+            s(item, "issue_id"),
+            s(item, "module_id"),
+            s(item, "risk_score"),
+            s(item, "repair_phase_label"),
+            item["requires_reboot"] == true,
+            item["requires_allow_high_risk"] == true
         );
-    }
-
-    for item in &report.plan {
-        let _ = writeln!(
-            out,
-            "[PLAN] {} | module={} | risk={:?} | phase={} | reboot={} | allow_high_risk_required={}",
-            item.issue_id,
-            item.module_id,
-            item.risk_score,
-            item.repair_phase_label,
-            item.requires_reboot,
-            item.requires_allow_high_risk
-        );
-        let _ = writeln!(out, "  Title: {}", item.title);
-        if !item.recommended_fix.is_empty() {
-            let _ = writeln!(out, "  Recommended: {}", item.recommended_fix);
+        let _ = writeln!(o, "  Title: {}", s(item, "title"));
+        let rec = s(item, "recommended_fix");
+        if !rec.is_empty() {
+            let _ = writeln!(o, "  Recommended: {rec}");
         }
-        for (idx, step) in item.fix_steps.iter().enumerate() {
-            let _ = writeln!(out, "  Step {}: {}", idx + 1, step);
+        for (idx, step) in str_list(&item["fix_steps"]).iter().enumerate() {
+            let _ = writeln!(o, "  Step {}: {step}", idx + 1);
         }
-        if !item.registry_keys.is_empty() {
-            let _ = writeln!(out, "  Registry keys: {}", item.registry_keys.join(", "));
+        let keys = str_list(&item["registry_keys"]);
+        if !keys.is_empty() {
+            let _ = writeln!(o, "  Registry keys: {}", keys.join(", "));
         }
-        if !item.backup_targets.is_empty() {
-            let _ = writeln!(out, "  Backup targets: {}", item.backup_targets.join(", "));
+        let baks = str_list(&item["backup_targets"]);
+        if !baks.is_empty() {
+            let _ = writeln!(o, "  Backup targets: {}", baks.join(", "));
         }
     }
-
-    for res in &report.results {
-        let verified = match res.verified_resolved {
-            Some(true) => "true",
-            Some(false) => "false",
-            None => "none",
-        };
+    for res in v["results"].as_array().into_iter().flatten() {
+        let verified = res["verified_resolved"]
+            .as_bool()
+            .map_or("none", |b| if b { "true" } else { "false" });
         let _ = writeln!(
-            out,
-            "[{:?}] {} | reboot_required={} | verified_resolved={} | {}",
-            res.repair_status, res.issue_id, res.reboot_required, verified, res.message
+            o,
+            "[{}] {} | reboot_required={} | verified_resolved={verified} | {}",
+            s(res, "repair_status"),
+            s(res, "issue_id"),
+            res["reboot_required"] == true,
+            s(res, "message")
         );
     }
-
-    if report.verify_requested && !report.verified_modules.is_empty() {
+    if v["verify_requested"] == true {
+        let ver = str_list(&v["verified_modules"]);
+        if !ver.is_empty() {
+            let _ = writeln!(o, "Verified modules: {}", ver.join(", "));
+        }
+    }
+    for f in v["failed_modules"].as_array().into_iter().flatten() {
         let _ = writeln!(
-            out,
-            "Verified modules: {}",
-            report.verified_modules.join(", ")
+            o,
+            "[FAILED MODULE] {}: {}",
+            s(f, "module_id"),
+            s(f, "error")
         );
     }
-
-    for failure in &report.failed_modules {
-        let _ = writeln!(
-            out,
-            "[MODULE FAILED] {}: {}",
-            failure.module_id, failure.error
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "Exit code {}: {}",
-        report.exit_code,
-        exit_code::describe(report.exit_code)
-    );
-    out
+    let code = v["exit_code"].as_u64().unwrap_or(0) as u8;
+    let _ = writeln!(o, "Exit code {code}: {}", ec::describe(code));
+    o
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::OutputOptions;
     use crate::engine::issue::Severity;
-    use crate::modules::{FixProgress, ModuleProgress, Repaired};
-    use crate::safety::audit::AuditLogger;
-    use crate::safety::reg_backup::RegBackupManager;
-    use crate::safety::restore_point::RestorePointService;
-    use crate::utils::cmd::{CmdOutput, CommandRunner, MockCommandRunner};
+    use crate::modules::{FixProgress, ModuleProgress};
+    use crate::safety::restore_point::RestorePointService as Rp;
     use crate::utils::test_tmp::TempDir;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, atomic::AtomicUsize as Au, atomic::Ordering::SeqCst};
     use tokio::sync::mpsc::Sender;
-
-    type FixHandler = Arc<dyn Fn(&str) -> Result<Repaired, String> + Send + Sync>;
-
-    /// Configurable fake module keeping all tests strictly off the live OS.
-    struct FakeModule {
-        id: &'static str,
-        scan_batches: Mutex<Vec<Vec<Issue>>>,
-        scan_count: AtomicUsize,
-        fix_calls: Arc<Mutex<Vec<String>>>,
-        fix_handler: Option<FixHandler>,
-        runner: Option<Arc<dyn CommandRunner>>,
-        backup_dir: Option<std::path::PathBuf>,
-    }
-
-    impl FakeModule {
-        fn new(id: &'static str, initial_issues: Vec<Issue>) -> Self {
-            Self {
-                id,
-                scan_batches: Mutex::new(vec![initial_issues]),
-                scan_count: AtomicUsize::new(0),
-                fix_calls: Arc::new(Mutex::new(Vec::new())),
-                fix_handler: None,
-                runner: None,
-                backup_dir: None,
-            }
-        }
-
-        fn with_rescan(self, rescan_issues: Vec<Issue>) -> Self {
-            self.scan_batches.lock().unwrap().push(rescan_issues);
-            self
-        }
-
-        fn with_shared_log(mut self, log: Arc<Mutex<Vec<String>>>) -> Self {
-            self.fix_calls = log;
-            self
-        }
-
-        fn with_fix_handler<F>(mut self, handler: F) -> Self
-        where
-            F: Fn(&str) -> Result<Repaired, String> + Send + Sync + 'static,
-        {
-            self.fix_handler = Some(Arc::new(handler));
-            self
-        }
-
-        fn with_registry_backup(
-            mut self,
-            runner: Arc<dyn CommandRunner>,
-            backup_dir: std::path::PathBuf,
-        ) -> Self {
-            self.runner = Some(runner);
-            self.backup_dir = Some(backup_dir);
-            self
-        }
-
-        fn scan_count(&self) -> usize {
-            self.scan_count.load(Ordering::SeqCst)
-        }
-    }
-
+    type Log = Arc<Mutex<Vec<String>>>;
+    type Mod = Arc<dyn DiagnosticModule>;
+    struct Fm(&'static str, Mutex<Vec<Vec<Issue>>>, Au, Log, &'static str);
     #[async_trait::async_trait]
-    impl DiagnosticModule for FakeModule {
+    impl DiagnosticModule for Fm {
         fn id(&self) -> &'static str {
-            self.id
+            self.0
         }
-
         fn name(&self) -> &'static str {
-            self.id
+            self.0
         }
-
         fn description(&self) -> &'static str {
-            "Test module"
+            "T"
         }
-
         fn icon(&self) -> &'static str {
-            "[T]"
+            "*"
         }
-
-        async fn scan(
-            &self,
-            _progress_tx: Option<Sender<ModuleProgress>>,
-        ) -> Result<Vec<Issue>, String> {
-            let idx = self.scan_count.fetch_add(1, Ordering::SeqCst);
-            let batches = self.scan_batches.lock().unwrap();
-            let chosen = batches.get(idx).or_else(|| batches.last());
-            Ok(chosen.cloned().unwrap_or_default())
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            let (i, b) = (self.2.fetch_add(1, SeqCst), self.1.lock().unwrap());
+            Ok(b.get(i).or_else(|| b.last()).cloned().unwrap_or_default())
         }
-
-        async fn fix(
-            &self,
-            issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<String, String> {
-            self.fix_calls.lock().unwrap().push(issue_id.to_string());
-            if let (Some(runner), Some(backup_dir)) = (&self.runner, &self.backup_dir) {
-                RegBackupManager::with_dir(backup_dir.clone())
-                    .export_key_with(
-                        runner.as_ref(),
-                        r"HKLM\SOFTWARE\Policies\WinMedicTest",
-                        "Targeted test backup",
-                    )
-                    .await?;
-            }
-            Ok(format!("Fixed {issue_id}"))
-        }
-
-        async fn repair(
-            &self,
-            issue_id: &str,
-            progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<Repaired, String> {
-            if let Some(ref handler) = self.fix_handler {
-                self.fix_calls.lock().unwrap().push(issue_id.to_string());
-                return handler(issue_id);
-            }
-            self.fix(issue_id, progress_tx).await.map(Repaired::Changed)
+        async fn fix(&self, id: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            self.3.lock().unwrap().push(id.into());
+            Ok(self.4.into())
         }
     }
-
-    fn make_issue(id: &str, module_id: &str, severity: Severity, risk: RiskScore) -> Issue {
-        Issue::new(
-            id,
-            module_id,
-            format!("Title {id}"),
-            "Category",
-            severity,
-            risk,
-            format!("Desc {id}"),
-            format!("Details {id}"),
-            format!("Fix {id}"),
-            vec![format!("Step for {id}")],
-        )
+    // flags: 1=high, 2=reboot, 4=advice, 8=fixed, 16=pending, 32=bcd_steps
+    fn mk_i(id: &str, m: &str, fl: u8) -> Issue {
+        let (s, rs) = (Severity::Warning, RiskScore::Low);
+        let mut x = Issue::new(id, m, id, "C", s, rs, "d", "t", "f", vec![]);
+        if fl & 1 != 0 {
+            x.risk_score = RiskScore::High;
+        }
+        x.requires_reboot = fl & 2 != 0;
+        x.advice_only = fl & 4 != 0;
+        x.is_fixed = fl & 8 != 0;
+        x.is_reboot_pending = fl & 16 != 0;
+        if fl & 32 != 0 {
+            let (a, b) = (r"Back up HKLM\SYSTEM\Power", r"reg add HKLM\SOFTWARE\X /f");
+            x.fix_steps = vec![a.into(), b.into()];
+        }
+        x
     }
-
-    fn test_env(modules: Vec<Arc<dyn DiagnosticModule>>, rp: RestorePointService) -> CliFixEnv {
+    fn fm(id: &'static str, sp: &[(&str, u8)], l: &Log) -> Arc<Fm> {
+        let v = sp.iter().map(|&(i, f)| mk_i(i, id, f)).collect();
+        Arc::new(Fm(id, Mutex::new(vec![v]), Au::new(0), l.clone(), "Ok"))
+    }
+    fn ev(mods: Vec<Mod>, rp: Rp, identity: Identity) -> CliFixEnv {
+        let engine = Arc::new(DiagnosticEngine::with_modules(mods).with_restore_points(rp));
+        let cancel = CancellationToken::new();
         CliFixEnv {
             config: AppConfig::default(),
-            engine: Arc::new(DiagnosticEngine::with_modules(modules).with_restore_points(rp)),
-            cancel: CancellationToken::new(),
-            initial_issues: None,
-            identity: Identity::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn parse_fix_ids_deduplicates_and_rejects_invalid_inputs() {
-        let ok_cases: &[(&[&str], &[&str])] = &[
-            (&["net_dns_failure"], &["net_dns_failure"]),
-            (
-                &[
-                    "net_dns_failure, clock_offset",
-                    "NET_DNS_FAILURE",
-                    "sys_sfc_corrupt",
-                ],
-                &["net_dns_failure", "clock_offset", "sys_sfc_corrupt"],
-            ),
-            (&["id-1.ok", "id_2"], &["id-1.ok", "id_2"]),
-        ];
-        for (input, expected) in ok_cases {
-            let parsed = parse_fix_ids(input).expect("valid IDs should parse");
-            assert_eq!(parsed, *expected, "input={input:?}");
-        }
-
-        let too_long = "a".repeat(MAX_FIX_ID_LEN + 1);
-        let err_cases: Vec<Vec<&str>> = vec![
-            vec![],
-            vec![""],
-            vec!["  ,  "],
-            vec!["a,,b"],
-            vec!["a,"],
-            vec![",a"],
-            vec!["bad id"],
-            vec!["../escape"],
-            vec![r"a\b"],
-            vec!["a/b"],
-            vec!["-flag"],
-            vec!["a..b"],
-            vec![".leading"],
-            vec!["trailing."],
-            vec!["a;b"],
-            vec![too_long.as_str()],
-        ];
-        for input in err_cases {
-            assert!(
-                parse_fix_ids(&input).is_err(),
-                "expected error for {input:?}"
-            );
-        }
-
-        // End-to-end invalid ID returns USAGE (8) and structured RefusalCode::InvalidFixId.
-        let env = test_env(Vec::new(), RestorePointService::inert());
-        let outcome = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["bad id".to_string()],
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(outcome.exit_code, exit_code::USAGE);
-        assert_eq!(outcome.stderr, None);
-        let report: CliFixReport =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.mode, CliFixMode::Refused);
-        assert_eq!(report.refusals.len(), 1);
-        assert_eq!(report.refusals[0].code, RefusalCode::InvalidFixId);
-        let parsed: serde_json::Value =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["exit_code"], exit_code::USAGE);
-        assert_eq!(parsed["refusals"][0]["code"], "invalid_fix_id");
-
-        // Text-mode refusal routes to stderr.
-        let text_outcome = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["bad id".to_string()],
-                json: false,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(text_outcome.exit_code, exit_code::USAGE);
-        assert_eq!(text_outcome.stdout, None);
-        assert!(text_outcome.stderr.is_some());
-    }
-
-    #[tokio::test]
-    async fn dry_run_previews_steps_risk_phase_backup_targets_and_reboot_without_mutating() {
-        let temp = TempDir::new("cli_fix_dry_run");
-        let audit = AuditLogger::with_dir_and_size(temp.join("logs"), 1024 * 1024);
-
-        let mut high_issue = make_issue(
-            "tweak_bcd_numproc",
-            "tweaks",
-            Severity::Critical,
-            RiskScore::High,
-        )
-        .with_requires_reboot(true)
-        .with_deletes_files(false);
-        high_issue.fix_steps = vec![
-            r"Back up registry key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power"
-                .to_string(),
-            r"reg.exe add HKLM\SOFTWARE\Policies\Microsoft\Windows\System /v Test /t REG_DWORD /d 0 /f"
-                .to_string(),
-        ];
-        let low_issue = make_issue(
-            "clock_offset",
-            "clock_restart",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let tweaks =
-            Arc::new(FakeModule::new("tweaks", vec![high_issue]).with_shared_log(calls.clone()));
-        let clock = Arc::new(
-            FakeModule::new("clock_restart", vec![low_issue]).with_shared_log(calls.clone()),
-        );
-
-        let env = CliFixEnv {
-            config: AppConfig::default(),
-            engine: Arc::new(
-                DiagnosticEngine::with_modules(vec![tweaks, clock])
-                    .with_restore_points(RestorePointService::declined())
-                    .with_audit_log(audit.clone()),
-            ),
-            cancel: CancellationToken::new(),
-            initial_issues: None,
-            identity: Identity::default(),
-        };
-
-        let outcome = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["tweak_bcd_numproc,clock_offset".to_string()],
-                dry_run: true,
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-
-        assert_eq!(outcome.exit_code, exit_code::OK);
-        let report: CliFixReport =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.mode, CliFixMode::DryRun);
-        assert!(!report.vss.requested);
-        assert!(calls.lock().unwrap().is_empty());
-
-        // Plan follows deterministic phase order: Phase 1 (clock_offset) before Phase 2 (tweak_bcd_numproc).
-        assert_eq!(report.plan.len(), 2);
-        assert_eq!(report.plan[0].issue_id, "clock_offset");
-        assert_eq!(report.plan[0].repair_phase, RepairPhase::NetworkAndTime);
-        assert!(!report.plan[0].requires_allow_high_risk);
-
-        let bcd = &report.plan[1];
-        assert_eq!(bcd.issue_id, "tweak_bcd_numproc");
-        assert_eq!(bcd.risk_score, RiskScore::High);
-        assert_eq!(bcd.repair_phase, RepairPhase::PoliciesAndServices);
-        assert!(bcd.requires_reboot);
-        assert!(bcd.requires_allow_high_risk);
-        assert_eq!(
-            bcd.registry_keys,
-            vec![
-                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
-                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System",
-            ]
-        );
-        assert_eq!(bcd.backup_targets, bcd.registry_keys);
-        assert_eq!(bcd.fix_steps.len(), 2);
-
-        let actions: Vec<String> = audit
-            .get_history()
-            .into_iter()
-            .map(|e| e.action_type)
-            .collect();
-        assert!(actions.iter().all(|a| a == "DRYRUN" || a == "SCAN"));
-        assert!(actions.iter().any(|a| a == "DRYRUN"));
-    }
-
-    #[tokio::test]
-    async fn refuses_advice_only_unknown_and_settled_issues_fail_closed() {
-        let safe = make_issue(
-            "net_dns_failure",
-            "network",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        let advice = make_issue(
-            "whea_memory_error",
-            "whea_logger",
-            Severity::Critical,
-            RiskScore::Low,
-        )
-        .with_advice_only();
-        let mut already_fixed =
-            make_issue("storage_temp", "storage", Severity::Warning, RiskScore::Low);
-        already_fixed.is_fixed = true;
-        let mut waiting = make_issue(
-            "pagefile_fix",
-            "page_file",
-            Severity::Warning,
-            RiskScore::Low,
-        )
-        .with_requires_reboot(true);
-        waiting.is_reboot_pending = true;
-
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let network =
-            Arc::new(FakeModule::new("network", vec![safe]).with_shared_log(calls.clone()));
-        let whea =
-            Arc::new(FakeModule::new("whea_logger", vec![advice]).with_shared_log(calls.clone()));
-        let storage = Arc::new(
-            FakeModule::new("storage", vec![already_fixed]).with_shared_log(calls.clone()),
-        );
-        let pagefile =
-            Arc::new(FakeModule::new("page_file", vec![waiting]).with_shared_log(calls.clone()));
-
-        let env = test_env(
-            vec![network, whea, storage, pagefile],
-            RestorePointService::declined(),
-        );
-
-        type RefusalExpectation<'a> = (Option<&'a str>, RefusalCode);
-        type RefusalCase<'a> = (&'a str, bool, &'a [RefusalExpectation<'a>]);
-
-        let cases: &[RefusalCase<'_>] = &[
-            (
-                "whea_memory_error",
-                false,
-                &[(Some("whea_memory_error"), RefusalCode::AdviceOnly)],
-            ),
-            (
-                "whea_memory_error",
-                true,
-                &[(Some("whea_memory_error"), RefusalCode::AdviceOnly)],
-            ),
-            (
-                "does_not_exist",
-                false,
-                &[(Some("does_not_exist"), RefusalCode::UnknownIssue)],
-            ),
-            (
-                "net_dns_failure,whea_memory_error,does_not_exist,storage_temp,pagefile_fix",
-                false,
-                &[
-                    (Some("whea_memory_error"), RefusalCode::AdviceOnly),
-                    (Some("does_not_exist"), RefusalCode::UnknownIssue),
-                    (Some("storage_temp"), RefusalCode::AlreadyFixed),
-                    (Some("pagefile_fix"), RefusalCode::RebootPending),
-                ],
-            ),
-        ];
-
-        for (raw, dry_run, expected_refusals) in cases {
-            let outcome = run_targeted_fix_with(
-                &CliFixOptions {
-                    raw_fix_ids: vec![(*raw).to_string()],
-                    dry_run: *dry_run,
-                    json: true,
-                    ..CliFixOptions::default()
-                },
-                &env,
-            )
-            .await;
-
-            assert_eq!(
-                outcome.exit_code,
-                exit_code::USAGE,
-                "raw={raw} dry_run={dry_run}"
-            );
-            let report: CliFixReport =
-                serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-            assert_eq!(report.mode, CliFixMode::Refused);
-            assert!(report.results.is_empty());
-            assert!(calls.lock().unwrap().is_empty());
-            let actual: Vec<(Option<&str>, RefusalCode)> = report
-                .refusals
-                .iter()
-                .map(|r| (Some(r.issue_id.as_str()), r.code))
-                .collect();
-            assert_eq!(actual, *expected_refusals, "raw={raw} dry_run={dry_run}");
-        }
-    }
-
-    #[tokio::test]
-    async fn high_risk_refused_without_flag_and_allowed_with_flag() {
-        let safe = make_issue(
-            "net_dns_failure",
-            "network",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        let high = make_issue("tweak_risky", "tweaks", Severity::Critical, RiskScore::High);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-
-        let env = test_env(
-            vec![
-                Arc::new(FakeModule::new("network", vec![safe]).with_shared_log(calls.clone())),
-                Arc::new(FakeModule::new("tweaks", vec![high]).with_shared_log(calls.clone())),
-            ],
-            RestorePointService::created(),
-        );
-
-        // Mixed safe + high without --allow-high-risk fails closed: zero repairs run.
-        let refused = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["net_dns_failure,tweak_risky".to_string()],
-                allow_high_risk: false,
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(refused.exit_code, exit_code::USAGE);
-        let refused_report: CliFixReport =
-            serde_json::from_str(refused.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(refused_report.mode, CliFixMode::Refused);
-        assert_eq!(refused_report.refusals.len(), 1);
-        assert_eq!(refused_report.refusals[0].issue_id, "tweak_risky");
-        assert_eq!(
-            refused_report.refusals[0].code,
-            RefusalCode::HighRiskRequiresApproval
-        );
-        assert_eq!(refused_report.refusals[0].risk_score, Some(RiskScore::High));
-        assert!(calls.lock().unwrap().is_empty());
-
-        // With --allow-high-risk, the high-risk repair runs cleanly.
-        let allowed = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["tweak_risky".to_string()],
-                allow_high_risk: true,
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(allowed.exit_code, exit_code::OK);
-        let allowed_report: CliFixReport =
-            serde_json::from_str(allowed.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(allowed_report.mode, CliFixMode::Repair);
-        assert_eq!(allowed_report.results.len(), 1);
-        assert_eq!(allowed_report.results[0].issue_id, "tweak_risky");
-        assert_eq!(allowed_report.results[0].repair_status, RepairStatus::Fixed);
-        assert_eq!(*calls.lock().unwrap(), vec!["tweak_risky"]);
-    }
-
-    #[tokio::test]
-    async fn vss_gate_aborts_before_repair_unless_no_vss_is_set() {
-        let temp = TempDir::new("cli_fix_vss_gate");
-        let audit = AuditLogger::with_dir_and_size(temp.join("logs"), 1024 * 1024);
-        let backup_dir = temp.join("backups");
-        let mock_runner = Arc::new(MockCommandRunner::new());
-        mock_runner.add_response(
-            "reg.exe export",
-            CmdOutput::ok("The operation completed successfully."),
-        );
-        mock_runner.add_written_file(
-            "reg.exe export",
-            2,
-            b"Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\WinMedicTest]\r\n\"Flag\"=dword:00000001\r\n".to_vec(),
-        );
-
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let issue = make_issue(
-            "tweak_policy_test",
-            "tweaks",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        let module = Arc::new(
-            FakeModule::new("tweaks", vec![issue])
-                .with_shared_log(calls.clone())
-                .with_registry_backup(mock_runner.clone(), backup_dir.clone()),
-        );
-
-        let env = CliFixEnv {
-            config: AppConfig::default(),
-            engine: Arc::new(
-                DiagnosticEngine::with_modules(vec![module])
-                    .with_restore_points(RestorePointService::declined())
-                    .with_audit_log(audit.clone()),
-            ),
-            cancel: CancellationToken::new(),
-            initial_issues: None,
-            identity: Identity::default(),
-        };
-
-        // Without --no-vss, declined VSS aborts before repair and writes zero backups.
-        let blocked = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["tweak_policy_test".to_string()],
-                no_vss: false,
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(blocked.exit_code, exit_code::FIX_FAILED);
-        let blocked_report: CliFixReport =
-            serde_json::from_str(blocked.stdout.as_deref().unwrap()).unwrap();
-        assert!(blocked_report.vss.requested);
-        assert_eq!(blocked_report.vss.success, Some(false));
-        assert!(blocked_report.vss.missing_aborted);
-        assert_eq!(
-            blocked_report.results[0].repair_status,
-            RepairStatus::SkippedVssMissing
-        );
-        assert!(calls.lock().unwrap().is_empty());
-        assert!(mock_runner.executed().is_empty());
-        assert!(
-            audit
-                .get_history()
-                .iter()
-                .any(|e| e.action_type == "BACKUP" && e.status == "WARNING")
-        );
-
-        // With --no-vss, repair runs, writes an anchored backup through MockCommandRunner, and succeeds.
-        let bypassed = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["tweak_policy_test".to_string()],
-                no_vss: true,
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(bypassed.exit_code, exit_code::OK);
-        let bypassed_report: CliFixReport =
-            serde_json::from_str(bypassed.stdout.as_deref().unwrap()).unwrap();
-        assert!(!bypassed_report.vss.requested);
-        assert!(!bypassed_report.vss.missing_aborted);
-        assert_eq!(
-            bypassed_report.results[0].repair_status,
-            RepairStatus::Fixed
-        );
-        assert_eq!(*calls.lock().unwrap(), vec!["tweak_policy_test"]);
-        assert_eq!(
-            RegBackupManager::with_dir(backup_dir).list_backups().len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn executes_targeted_repairs_in_deterministic_phase_order() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let issues = [
-            make_issue(
-                "storage_dirty_bit",
-                "storage",
-                Severity::Warning,
-                RiskScore::Low,
-            )
-            .with_requires_reboot(true),
-            make_issue(
-                "sys_sfc_corrupt",
-                "system_integrity",
-                Severity::Critical,
-                RiskScore::Low,
-            ),
-            make_issue(
-                "sys_dism_corrupt",
-                "system_integrity",
-                Severity::Critical,
-                RiskScore::Low,
-            ),
-            make_issue(
-                "storage_temp_bloat",
-                "storage",
-                Severity::Warning,
-                RiskScore::Low,
-            ),
-            make_issue(
-                "tweak_policy_x",
-                "tweaks",
-                Severity::Warning,
-                RiskScore::Low,
-            ),
-            make_issue(
-                "clock_offset",
-                "clock_restart",
-                Severity::Warning,
-                RiskScore::Low,
-            ),
-            make_issue(
-                "net_dns_failure",
-                "network",
-                Severity::Warning,
-                RiskScore::Low,
-            ),
-            make_issue(
-                "tweak_svc_dhcp",
-                "tweaks",
-                Severity::Warning,
-                RiskScore::Low,
-            ),
-        ];
-
-        let mut modules: Vec<Arc<dyn DiagnosticModule>> = Vec::new();
-        for mod_id in [
-            "storage",
-            "system_integrity",
-            "tweaks",
-            "clock_restart",
-            "network",
-        ] {
-            let owned: Vec<Issue> = issues
-                .iter()
-                .filter(|i| i.module_id == mod_id)
-                .cloned()
-                .collect();
-            modules.push(Arc::new(
-                FakeModule::new(mod_id, owned).with_shared_log(log.clone()),
-            ));
-        }
-
-        let env = test_env(modules, RestorePointService::created());
-        let outcome = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec![
-                    "storage_dirty_bit".to_string(),
-                    "sys_sfc_corrupt".to_string(),
-                    "sys_dism_corrupt".to_string(),
-                    "storage_temp_bloat".to_string(),
-                    "tweak_policy_x".to_string(),
-                    "clock_offset".to_string(),
-                    "net_dns_failure".to_string(),
-                    "tweak_svc_dhcp".to_string(),
-                ],
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-
-        let expected = vec![
-            "tweak_svc_dhcp",     // Phase 1, rank 0
-            "net_dns_failure",    // Phase 1, rank 1
-            "clock_offset",       // Phase 1, rank 2
-            "tweak_policy_x",     // Phase 2
-            "storage_temp_bloat", // Phase 3
-            "sys_dism_corrupt",   // Phase 4
-            "sys_sfc_corrupt",    // Phase 5
-            "storage_dirty_bit",  // Phase 6 (reboot-requiring)
-        ];
-
-        assert_eq!(outcome.exit_code, exit_code::OK);
-        assert_eq!(*log.lock().unwrap(), expected);
-        let report: CliFixReport =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        let reported_order: Vec<&str> =
-            report.results.iter().map(|r| r.issue_id.as_str()).collect();
-        assert_eq!(reported_order, expected);
-        assert!(report.results.last().unwrap().reboot_required);
-        assert_eq!(
-            report.results.last().unwrap().repair_status,
-            RepairStatus::RebootPending
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_rescans_only_affected_modules_and_preserves_snapshots() {
-        let temp = TempDir::new("cli_fix_verify");
-        let snapshot_path = temp.write_file(
-            crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME,
-            br#"{"format":1,"timestamp":"2026-12-01 00:00:00","health_score":50,"issues":[]}"#,
-        );
-        let state_path = temp.write_file(
-            crate::app::scan_state::SCAN_STATE_FILE_NAME,
-            br#"{"format":1,"timestamp":"2026-12-01 00:00:00","health_score":50,"issues":[],"module_statuses":[]}"#,
-        );
-        let snapshot_before = std::fs::read(&snapshot_path).unwrap();
-        let state_before = std::fs::read(&state_path).unwrap();
-
-        let net_issue = make_issue(
-            "net_dns_failure",
-            "network",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        let tweak_issue = make_issue(
-            "tweak_persists",
-            "tweaks",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        let reboot_issue = make_issue(
-            "pagefile_reboot",
-            "page_file",
-            Severity::Warning,
-            RiskScore::Low,
-        )
-        .with_requires_reboot(true);
-        let unrelated_issue = make_issue("storage_info", "storage", Severity::Info, RiskScore::Low);
-
-        // `network` resolves on rescan; `tweaks` persists on rescan; `page_file` needs reboot;
-        // `storage` is unrelated and must never be re-scanned during --verify.
-        let network = Arc::new(FakeModule::new("network", vec![net_issue]).with_rescan(Vec::new()));
-        let tweaks = Arc::new(
-            FakeModule::new("tweaks", vec![tweak_issue.clone()]).with_rescan(vec![tweak_issue]),
-        );
-        let pagefile = Arc::new(FakeModule::new("page_file", vec![reboot_issue]));
-        let storage = Arc::new(FakeModule::new("storage", vec![unrelated_issue]));
-
-        let env = test_env(
-            vec![
-                network.clone(),
-                tweaks.clone(),
-                pagefile.clone(),
-                storage.clone(),
-            ],
-            RestorePointService::created(),
-        );
-
-        let outcome = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["net_dns_failure,tweak_persists,pagefile_reboot".to_string()],
-                verify: true,
-                json: true,
-                ..CliFixOptions::default()
-            },
-            &env,
-        )
-        .await;
-
-        assert_eq!(network.scan_count(), 2);
-        assert_eq!(tweaks.scan_count(), 2);
-        assert_eq!(pagefile.scan_count(), 1);
-        assert_eq!(storage.scan_count(), 1);
-        assert_eq!(outcome.exit_code, exit_code::FIX_FAILED);
-
-        let body = outcome.stdout.as_deref().unwrap();
-        let report: CliFixReport = serde_json::from_str(body).unwrap();
-        assert_eq!(report.verified_modules, vec!["network", "tweaks"]);
-
-        let by_id: HashMap<&str, &FixIssueResult> = report
-            .results
-            .iter()
-            .map(|r| (r.issue_id.as_str(), r))
-            .collect();
-        assert_eq!(by_id["net_dns_failure"].verified_resolved, Some(true));
-        assert_eq!(by_id["tweak_persists"].verified_resolved, Some(false));
-        assert_eq!(
-            by_id["pagefile_reboot"].repair_status,
-            RepairStatus::RebootPending
-        );
-        assert!(by_id["pagefile_reboot"].reboot_required);
-        assert_eq!(by_id["pagefile_reboot"].verified_resolved, None);
-
-        // Full-scan snapshot and GUI state files must remain byte-for-byte untouched.
-        assert_eq!(std::fs::read(&snapshot_path).unwrap(), snapshot_before);
-        assert_eq!(std::fs::read(&state_path).unwrap(), state_before);
-
-        // JSON exposes the exact verification contract fields.
-        let json: serde_json::Value = serde_json::from_str(body).unwrap();
-        let net_entry = json["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["issue_id"] == "net_dns_failure")
-            .unwrap();
-        assert_eq!(net_entry["repair_status"], "fixed");
-        assert_eq!(net_entry["reboot_required"], false);
-        assert_eq!(net_entry["verified_resolved"], true);
-    }
-
-    #[tokio::test]
-    async fn redact_scrubs_sensitive_identity_in_json_and_text_outputs() {
-        let mut issue = make_issue(
-            "net_dns_failure",
-            "network",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        issue.title = r"Profile C:\Users\AliceDev on WORKSTATION-99 (CORPDIR\AliceDev)".to_string();
-        issue.fix_steps =
-            vec![r"Inspect C:\Users\AliceDev\AppData and D:\Users\BobOther\log.txt".to_string()];
-        issue.recommended_fix =
-            "Check https://example.com/hook?token=supersecret on WORKSTATION-99".to_string();
-
-        let module = Arc::new(
-            FakeModule::new("network", vec![issue]).with_fix_handler(|_| {
-                Ok(Repaired::Changed(
-                    r"Repaired C:\Users\AliceDev and D:\Users\BobOther\log.txt via https://example.com/hook?token=supersecret for SID S-1-5-21-123456789-987654321-111222333-1001 on WORKSTATION-99"
-                        .to_string(),
-                ))
-            }),
-        );
-
-        let identity = Identity {
-            profile: r"C:\Users\AliceDev".to_string(),
-            user: "AliceDev".to_string(),
-            computer: "WORKSTATION-99".to_string(),
-            domain: "CORPDIR".to_string(),
-        };
-
-        let env = CliFixEnv {
-            config: AppConfig::default(),
-            engine: Arc::new(
-                DiagnosticEngine::with_modules(vec![module])
-                    .with_restore_points(RestorePointService::created()),
-            ),
-            cancel: CancellationToken::new(),
+            engine,
+            cancel,
             initial_issues: None,
             identity,
-        };
-
-        for (dry_run, as_json) in [(false, true), (false, false), (true, true), (true, false)] {
-            let (report, outcome) = run_targeted_fix_report(
-                &CliFixOptions {
-                    raw_fix_ids: vec!["net_dns_failure".to_string()],
-                    dry_run,
-                    json: as_json,
-                    redact: true,
-                    ..CliFixOptions::default()
-                },
-                &env,
-            )
-            .await;
-
-            assert_eq!(outcome.exit_code, exit_code::OK);
-            assert!(report.redacted);
-            if dry_run {
-                assert_eq!(report.plan[0].issue_id, "net_dns_failure");
-                assert_eq!(report.plan[0].risk_score, RiskScore::Low);
-                assert_eq!(report.plan[0].repair_phase, RepairPhase::NetworkAndTime);
-            } else {
-                assert_eq!(report.results[0].issue_id, "net_dns_failure");
-                assert_eq!(report.results[0].repair_status, RepairStatus::Fixed);
-                assert_eq!(report.results[0].risk_score, RiskScore::Low);
-                assert_eq!(report.results[0].repair_phase, RepairPhase::NetworkAndTime);
-            }
-
-            let output = outcome.stdout.as_deref().unwrap();
-            let lowered = output.to_ascii_lowercase();
-            for secret in [
-                "alicedev",
-                "workstation-99",
-                "corpdir",
-                "bobother",
-                "supersecret",
-            ] {
-                assert!(
-                    !lowered.contains(secret),
-                    "sensitive token '{secret}' leaked (dry_run={dry_run}, json={as_json}):\n{output}"
-                );
-            }
-            if !dry_run {
-                assert!(
-                    !lowered.contains("s-1-5-21-"),
-                    "SID leaked (json={as_json}):\n{output}"
-                );
-            }
         }
     }
-
-    #[tokio::test]
-    async fn redact_preserves_fix_enums_when_identity_collides() {
-        let mut issue = make_issue(
-            "net_dns_failure",
-            "network",
-            Severity::Warning,
-            RiskScore::Low,
-        );
-        issue.title = r"Profile C:\Users\repair\net.log on fixed".to_string();
-
-        let module = Arc::new(
-            FakeModule::new("network", vec![issue]).with_fix_handler(|_| {
-                Ok(Repaired::Changed(
-                    r"Cleaned C:\Users\repair on fixed".to_string(),
-                ))
-            }),
-        );
-        let env = CliFixEnv {
-            config: AppConfig::default(),
-            engine: Arc::new(
-                DiagnosticEngine::with_modules(vec![module])
-                    .with_restore_points(RestorePointService::created()),
-            ),
-            cancel: CancellationToken::new(),
-            initial_issues: None,
-            identity: Identity {
-                profile: r"C:\Users\repair".to_string(),
-                user: "repair".to_string(),
-                computer: "fixed".to_string(),
-                domain: "Low".to_string(),
-            },
+    // rf flags: 1=dry_run, 2=no_vss, 4=allow_high_risk, 8=verify, 16=redact
+    async fn rf(ids: &str, f: u8, env: &CliFixEnv) -> (u8, Value) {
+        let output = OutputOptions {
+            json: true,
+            redact: f & 16 != 0,
         };
-
-        let outcome = run_targeted_fix_with(
-            &CliFixOptions {
-                raw_fix_ids: vec!["net_dns_failure".to_string()],
-                json: true,
-                redact: true,
-                ..CliFixOptions::default()
-            },
-            &env,
+        let o = CliFixOptions {
+            raw_fix_ids: vec![ids.into()],
+            dry_run: f & 1 != 0,
+            no_vss: f & 2 != 0,
+            allow_high_risk: f & 4 != 0,
+            verify: f & 8 != 0,
+            output,
+        };
+        let out = run_targeted_fix_with(&o, env).await;
+        (
+            out.exit_code,
+            serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap(),
         )
-        .await;
-        assert_eq!(outcome.exit_code, exit_code::OK);
-        let report: CliFixReport =
-            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.mode, CliFixMode::Repair);
-        assert_eq!(report.results[0].repair_status, RepairStatus::Fixed);
-        assert_eq!(report.results[0].risk_score, RiskScore::Low);
-        assert_eq!(report.results[0].repair_phase, RepairPhase::NetworkAndTime);
-        assert!(!report.results[0].title.contains("repair"));
-        assert!(!report.results[0].message.contains("fixed"));
+    }
+    #[tokio::test]
+    async fn fix_refusal_dry_run_vss_phase_verify_and_redact() {
+        let (dir, log): (TempDir, Log) = (TempDir::new("cf_all"), Arc::default());
+        let pack = |sp: &[(&'static str, &[(&str, u8)])]| -> Vec<Mod> {
+            sp.iter()
+                .map(|&(id, items)| fm(id, items, &log) as Mod)
+                .collect()
+        };
+        let mods = pack(&[
+            ("network", &[("net_dns", 0)]),
+            ("clock_restart", &[("clock_offset", 0)]),
+            ("tweaks", &[("tweak_bcd", 35)]),
+            ("whea", &[("whea_mem", 4)]),
+            ("storage", &[("st_fix", 8)]),
+            ("page_file", &[("pf_wait", 16)]),
+        ]);
+        let env = ev(mods, Rp::declined(), Identity::default());
+        let refs = [
+            ("bad id", 0, &["invalid_fix_id"][..]),
+            ("whea_mem", 0, &["advice_only"]),
+            ("whea_mem", 1, &["advice_only"]),
+            ("miss", 0, &["unknown_issue"]),
+            ("net_dns,tweak_bcd", 0, &["high_risk_requires_approval"]),
+            (
+                "net_dns,whea_mem,miss,st_fix,pf_wait",
+                0,
+                &[
+                    "advice_only",
+                    "unknown_issue",
+                    "already_fixed",
+                    "reboot_pending",
+                ],
+            ),
+        ];
+        for (ids, f, exp) in refs {
+            let (c, r) = rf(ids, f, &env).await;
+            let arr = r["refusals"].as_array().unwrap();
+            let got: Vec<_> = arr.iter().filter_map(|e| e["code"].as_str()).collect();
+            assert_eq!(
+                (c, r["mode"].as_str(), got.as_slice()),
+                (8, Some("refused"), exp),
+                "{ids}"
+            );
+        }
+        let to = CliFixOptions {
+            raw_fix_ids: vec!["bad id".into()],
+            ..Default::default()
+        };
+        let txt = run_targeted_fix_with(&to, &env).await;
+        assert!(txt.exit_code == 8 && txt.stdout.is_none() && txt.stderr.is_some());
+        let (c, p) = rf("tweak_bcd,clock_offset", 1, &env).await;
+        let rk = p["plan"][1]["registry_keys"].as_array().unwrap().len();
+        let p0 = p["plan"][0]["issue_id"] == "clock_offset";
+        let hi = p["plan"][1]["requires_allow_high_risk"] == true;
+        assert!(
+            c == 0
+                && p["mode"] == "dry_run"
+                && p0
+                && hi
+                && rk == 2
+                && log.lock().unwrap().is_empty()
+        );
+        let ve = ev(
+            pack(&[("tweaks", &[("tp", 0)])]),
+            Rp::declined(),
+            Identity::default(),
+        );
+        let (bc, br) = rf("tp", 0, &ve).await;
+        let sk = br["results"][0]["repair_status"] == "skipped_vss_missing";
+        assert!(bc == 3 && br["vss"]["missing_aborted"] == true && sk);
+        assert!(rf("tp", 2, &ve).await.0 == 0 && *log.lock().unwrap() == ["tp"]);
+        log.lock().unwrap().clear();
+        let am = pack(&[
+            ("storage", &[("st_rb", 2), ("st_tmp", 0)]),
+            ("system_integrity", &[("sys_sfc", 0), ("sys_dism", 1)]),
+            ("tweaks", &[("tweak_svc_dhcp", 0), ("tweak_pol", 0)]),
+            ("network", &[("net_dns", 0)]),
+            ("clock_restart", &[("clock_offset", 0)]),
+        ]);
+        let all = "st_rb,sys_sfc,sys_dism,st_tmp,tweak_pol,clock_offset,net_dns,tweak_svc_dhcp";
+        let env2 = ev(am, Rp::created(), Identity::default());
+        assert_eq!(rf(all, 4, &env2).await.0, 0);
+        let ord = "tweak_svc_dhcp,net_dns,clock_offset,tweak_pol,st_tmp,sys_dism,sys_sfc,st_rb";
+        assert_eq!(log.lock().unwrap().join(","), ord);
+        let sf = crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME;
+        let snap = dir.write_file(sf, br#"{"format":1}"#);
+        let (net, tw) = (
+            fm("network", &[("n1", 0)], &log),
+            fm("tweaks", &[("tw1", 0)], &log),
+        );
+        net.1.lock().unwrap().push(vec![]);
+        tw.1.lock().unwrap().push(vec![mk_i("tw1", "tweaks", 0)]);
+        let (pf, st) = (
+            fm("page_file", &[("p1", 2)], &log),
+            fm("storage", &[("s1", 0)], &log),
+        );
+        let vs = ev(
+            vec![net.clone(), tw.clone(), pf.clone(), st.clone()],
+            Rp::created(),
+            Identity::default(),
+        );
+        let (vc, vr) = rf("n1,tw1,p1", 8, &vs).await;
+        let sc: Vec<_> = [&net, &tw, &pf, &st]
+            .iter()
+            .map(|m| m.2.load(SeqCst))
+            .collect();
+        let vm = vr["verified_modules"] == json!(["network", "tweaks"]);
+        assert!(
+            vc == 3
+                && sc == [2, 2, 1, 1]
+                && vm
+                && std::fs::read(&snap).unwrap() == br#"{"format":1}"#
+        );
+        let mut ri = mk_i("net_dns", "network", 0);
+        let can = r"C:\Users\AliceDev WS-99";
+        ri.title = can.into();
+        let rm = Arc::new(Fm(
+            "network",
+            Mutex::new(vec![vec![ri]]),
+            Au::new(0),
+            log,
+            can,
+        ));
+        let id = Identity {
+            profile: r"C:\Users\AliceDev".into(),
+            user: "AliceDev".into(),
+            computer: "WS-99".into(),
+            domain: "CORP".into(),
+        };
+        let renv = ev(vec![rm], Rp::created(), id);
+        for (dry, json) in [(false, true), (false, false), (true, true), (true, false)] {
+            let output = OutputOptions { json, redact: true };
+            let o = CliFixOptions {
+                raw_fix_ids: vec!["net_dns".into()],
+                dry_run: dry,
+                output,
+                ..Default::default()
+            };
+            let low = run_targeted_fix_with(&o, &renv)
+                .await
+                .stdout
+                .unwrap()
+                .to_lowercase();
+            assert!(!low.contains("alicedev") && !low.contains("ws-99"));
+        }
     }
 }

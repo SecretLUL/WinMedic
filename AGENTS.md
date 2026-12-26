@@ -65,6 +65,22 @@ Follow the risk-based 3-zone test architecture and anti-bloat rules in
 - **Concrete value:** Every new test must prevent a concrete bug or real safety
   risk.
 
+## Codebase Slimness & Anti-Bloat Rules
+
+- **File size budget:** Keep new or refactored files under ~500 LOC where
+  practical; simplify or use data-driven tables before splitting blindly.
+- **Test ratio budget:** Target `<= 0.35` test LOC per production LOC. Prefer
+  table-driven tests and shared test helpers over copy-pasted mock setups;
+  never test internal helpers redundantly if behavior is covered by Zone A/B/C
+  tests.
+- **Concise comments:** Maximum 1–2 lines per item, only for non-obvious "why"
+  invariants. No issue-number essays, dates, or narrative diaries in comments
+  (that belongs in git commits).
+- **Declarative first:** New checks/rules should extend existing declarative
+  tables instead of adding new bespoke scan/fix boilerplate.
+- **Minimal-invasive fixes:** Do not introduce new abstraction layers, traits,
+  or DTO structs unless at least two real callers require them.
+
 ## Verification
 
 - Locally run only `cargo fmt -- --check`, `cargo check --locked --all-targets`,

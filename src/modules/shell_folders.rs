@@ -1,23 +1,4 @@
-//! User Shell Folders (`HKCU\...\Explorer\User Shell Folders`) integrity check
-//! and opt-in restore-to-default repair.
-//!
-//! Inspects the nine core per-user shell folders (`Desktop`, `Personal` /
-//! Documents, `{374DE290-123F-4565-9164-39C4925E467B}` / Downloads, `AppData`,
-//! `Local AppData`, `My Pictures`, `My Music`, `My Video`, `Favorites`) for
-//! dead paths pointing at missing directories on local fixed drives.
-//!
-//! Safety filters (zero false positives):
-//! - Expands `%USERPROFILE%` and other `%VAR%` references through an injectable
-//!   environment seam; any path containing an unexpanded variable is skipped.
-//! - Network shares (`\\server\share`, `\\?\UNC\...`), mapped network drives
-//!   (`DRIVE_REMOTE`), removable drives (`DRIVE_REMOVABLE`), and absent drive
-//!   letters are never flagged.
-//! - OneDrive Known Folder Move paths (e.g. `...\OneDrive\Desktop` or
-//!   `...\OneDrive - Org\Documents`) are never flagged while their OneDrive
-//!   root folder exists (or is inaccessible).
-//! - Paths whose existence cannot be determined (BitLocker-locked volumes,
-//!   permission errors) are skipped; only genuinely missing folders
-//!   (`PathState::Missing`) on an existing local fixed drive are reported.
+//! User Shell Folders integrity check and opt-in restore-to-default repair.
 
 use crate::engine::issue::{
     BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
@@ -30,127 +11,117 @@ use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::registry::{
-    BackupSpec, RegData, RegValue, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+    BackupSpec, InMemoryRegistryStore, RegData, RegValue, RegView, RegistryStore, SafeRegistry,
+    WindowsRegistryStore,
 };
 use crate::utils::system_info::{DriveTypeSource, on_fixed_drive, real_drive_type};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
 
-/// Registry key holding per-user expandable shell folder paths.
 pub const USER_SHELL_FOLDERS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
-
-/// Injectable environment variable resolver for expanding `%USERPROFILE%` and
-/// other `%VAR%` tokens without reading host state in tests.
 pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type PathProbe = Arc<dyn Fn(&Path) -> PathState + Send + Sync>;
 
-/// Result of probing whether a directory path exists on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathState {
     Exists,
     Missing,
-    /// Access denied, locked BitLocker volume, or I/O error — never treated as missing.
     Inaccessible,
 }
-
-/// Injectable filesystem existence probe so tests never need to touch host paths.
-pub type PathProbe = Arc<dyn Fn(&Path) -> PathState + Send + Sync>;
-
-/// Specification of one monitored `User Shell Folders` registry value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShellFolderSpec {
     pub issue_id: &'static str,
     pub value_name: &'static str,
     pub display_name: &'static str,
-    /// Standard Windows `%USERPROFILE%\...` `REG_EXPAND_SZ` default, if a safe
-    /// canonical default exists.
     pub canonical_default: Option<&'static str>,
     pub severity: Severity,
 }
-
-/// The nine core Windows per-user shell folders inspected by this module.
-pub const MONITORED_SHELL_FOLDERS: &[ShellFolderSpec] = &[
-    ShellFolderSpec {
-        issue_id: "shell_folder_desktop",
-        value_name: "Desktop",
-        display_name: "Desktop",
-        canonical_default: Some(r"%USERPROFILE%\Desktop"),
-        severity: Severity::Warning,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_documents",
-        value_name: "Personal",
-        display_name: "Documents",
-        canonical_default: Some(r"%USERPROFILE%\Documents"),
-        severity: Severity::Warning,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_downloads",
-        value_name: "{374DE290-123F-4565-9164-39C4925E467B}",
-        display_name: "Downloads",
-        canonical_default: Some(r"%USERPROFILE%\Downloads"),
-        severity: Severity::Warning,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_appdata",
-        value_name: "AppData",
-        display_name: "Roaming AppData",
-        canonical_default: Some(r"%USERPROFILE%\AppData\Roaming"),
-        severity: Severity::Critical,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_local_appdata",
-        value_name: "Local AppData",
-        display_name: "Local AppData",
-        canonical_default: Some(r"%USERPROFILE%\AppData\Local"),
-        severity: Severity::Critical,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_pictures",
-        value_name: "My Pictures",
-        display_name: "Pictures",
-        canonical_default: Some(r"%USERPROFILE%\Pictures"),
-        severity: Severity::Warning,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_music",
-        value_name: "My Music",
-        display_name: "Music",
-        canonical_default: Some(r"%USERPROFILE%\Music"),
-        severity: Severity::Warning,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_videos",
-        value_name: "My Video",
-        display_name: "Videos",
-        canonical_default: Some(r"%USERPROFILE%\Videos"),
-        severity: Severity::Warning,
-    },
-    ShellFolderSpec {
-        issue_id: "shell_folder_favorites",
-        value_name: "Favorites",
-        display_name: "Favorites",
-        canonical_default: Some(r"%USERPROFILE%\Favorites"),
-        severity: Severity::Warning,
-    },
-];
-
-const SHELL_FOLDERS_NOT_CHECKED: &str = "User Shell Folders were not checked: HKCU\\...\\Explorer\\User Shell Folders could not be read.";
-
-/// Look up a monitored folder definition by its finding ID (allow-list only).
-pub fn spec_for_issue(issue_id: &str) -> Option<&'static ShellFolderSpec> {
-    MONITORED_SHELL_FOLDERS
-        .iter()
-        .find(|spec| spec.issue_id == issue_id)
+macro_rules! sf {
+    ($id:expr, $val:expr, $name:expr, $def:expr, $sev:ident) => {
+        ShellFolderSpec {
+            issue_id: $id,
+            value_name: $val,
+            display_name: $name,
+            canonical_default: Some($def),
+            severity: Severity::$sev,
+        }
+    };
 }
+pub const MONITORED_SHELL_FOLDERS: &[ShellFolderSpec] = &[
+    sf!(
+        "shell_folder_desktop",
+        "Desktop",
+        "Desktop",
+        r"%USERPROFILE%\Desktop",
+        Warning
+    ),
+    sf!(
+        "shell_folder_documents",
+        "Personal",
+        "Documents",
+        r"%USERPROFILE%\Documents",
+        Warning
+    ),
+    sf!(
+        "shell_folder_downloads",
+        "{374DE290-123F-4565-9164-39C4925E467B}",
+        "Downloads",
+        r"%USERPROFILE%\Downloads",
+        Warning
+    ),
+    sf!(
+        "shell_folder_appdata",
+        "AppData",
+        "Roaming AppData",
+        r"%USERPROFILE%\AppData\Roaming",
+        Critical
+    ),
+    sf!(
+        "shell_folder_local_appdata",
+        "Local AppData",
+        "Local AppData",
+        r"%USERPROFILE%\AppData\Local",
+        Critical
+    ),
+    sf!(
+        "shell_folder_pictures",
+        "My Pictures",
+        "Pictures",
+        r"%USERPROFILE%\Pictures",
+        Warning
+    ),
+    sf!(
+        "shell_folder_music",
+        "My Music",
+        "Music",
+        r"%USERPROFILE%\Music",
+        Warning
+    ),
+    sf!(
+        "shell_folder_videos",
+        "My Video",
+        "Videos",
+        r"%USERPROFILE%\Videos",
+        Warning
+    ),
+    sf!(
+        "shell_folder_favorites",
+        "Favorites",
+        "Favorites",
+        r"%USERPROFILE%\Favorites",
+        Warning
+    ),
+];
+const NOT_CHECKED: &str = "User Shell Folders were not checked: HKCU\\...\\Explorer\\User Shell Folders could not be read.";
 
-/// Default production environment variable resolver using Windows Known Folder
-/// APIs first for profile/AppData roots and falling back to `std::env::var`.
+pub fn spec_for_issue(id: &str) -> Option<&'static ShellFolderSpec> {
+    MONITORED_SHELL_FOLDERS.iter().find(|s| s.issue_id == id)
+}
 pub fn real_env_lookup() -> EnvLookup {
     Arc::new(|name| {
-        let lower = name.to_ascii_lowercase();
-        let known = match lower.as_str() {
+        let known = match name.to_ascii_lowercase().as_str() {
             "userprofile" => crate::utils::known_folders::user_profile(),
             "localappdata" => crate::utils::known_folders::local_app_data(),
             "appdata" => crate::utils::known_folders::roaming_app_data(),
@@ -163,99 +134,66 @@ pub fn real_env_lookup() -> EnvLookup {
             .or_else(|| std::env::var(name).ok())
     })
 }
-
-/// Default production path probe using [`Path::try_exists`], which treats I/O
-/// and permission errors as [`PathState::Inaccessible`] rather than missing.
 pub fn real_path_probe() -> PathProbe {
-    Arc::new(|path| match path.try_exists() {
+    Arc::new(|p| match p.try_exists() {
         Ok(true) => PathState::Exists,
         Ok(false) => PathState::Missing,
         Err(_) => PathState::Inaccessible,
     })
 }
 
-/// Expand Windows `%VAR%` placeholders in `raw` using `resolver`.
-///
-/// Calls `resolver` with each variable name between `%` delimiters. When
-/// `keep_unmatched_percent` is `true`, a lone `%` with no closing partner
-/// keeps the remainder of the string verbatim (preserving already-expanded
-/// prefixes); otherwise an unmatched `%` returns `None`. Returning `None`
-/// from `resolver` always aborts and returns `None`.
+/// Expand `%VAR%` placeholders via `resolver`. Aborts with `None` if `resolver` returns `None`
+/// or on an unmatched `%` when `keep_unmatched` is false.
 pub(crate) fn expand_percent_vars(
     raw: &str,
-    keep_unmatched_percent: bool,
+    keep_unmatched: bool,
     resolver: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
+    let (mut out, mut rest) = (String::with_capacity(raw.len()), raw);
     while let Some(open) = rest.find('%') {
         out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('%') else {
-            if keep_unmatched_percent {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('%') else {
+            return keep_unmatched.then(|| {
                 out.push('%');
-                out.push_str(after_open);
-                return Some(out);
-            }
-            return None;
+                out.push_str(after);
+                out
+            });
         };
-        let expanded = resolver(&after_open[..close])?;
-        out.push_str(&expanded);
-        rest = &after_open[close + 1..];
+        out.push_str(&resolver(&after[..close])?);
+        rest = &after[close + 1..];
     }
     out.push_str(rest);
     Some(out)
 }
-
-/// Expand Windows `%VAR%` environment placeholders in `raw` using `env_lookup`.
-///
-/// Returns `None` if `raw` is empty, contains an unmatched `%`, or references
-/// any variable that `env_lookup` cannot resolve (fail-safe: never judge a
-/// partially expanded path).
+/// Fail-safe `%VAR%` expansion; returns `None` if any placeholder remains unexpanded.
 pub fn expand_env_vars(raw: &str, env_lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let t = raw.trim();
+    if t.is_empty() {
         return None;
     }
-
-    let out = expand_percent_vars(trimmed, false, |var_name| {
-        if var_name.is_empty() {
+    let out = expand_percent_vars(t, false, |v| {
+        if v.is_empty() {
             return None;
         }
-        let expanded = env_lookup(var_name)?;
-        if expanded.trim().is_empty() {
-            return None;
-        }
-        Some(expanded.trim_end_matches(['\\', '/']).to_string())
+        let val = env_lookup(v)?;
+        (!val.trim().is_empty()).then(|| val.trim_end_matches(['\\', '/']).to_string())
     })?;
-
-    if out.contains('%') || out.trim().is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(out))
+    (!out.contains('%') && !out.trim().is_empty()).then(|| PathBuf::from(out))
 }
-
 fn normalize_path_str(raw: &str) -> String {
     raw.trim()
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase()
 }
-
-/// If `path` sits inside a OneDrive root directory (a path component equal to
-/// `OneDrive` or starting with `OneDrive - ` / `OneDrive-`, case-insensitive),
-/// return that OneDrive root path (e.g. `C:\Users\Alice\OneDrive` or
-/// `C:\Users\Alice\OneDrive - Contoso`).
 pub fn onedrive_root_of(path: &Path) -> Option<PathBuf> {
     let mut root = PathBuf::new();
-    for component in path.components() {
-        root.push(component.as_os_str());
-        if let Component::Normal(segment) = component {
-            let lower = segment.to_string_lossy().to_ascii_lowercase();
-            if lower == "onedrive"
-                || lower.starts_with("onedrive -")
-                || lower.starts_with("onedrive-")
-            {
+    for c in path.components() {
+        root.push(c.as_os_str());
+        if let Component::Normal(s) = c {
+            let l = s.to_string_lossy().to_ascii_lowercase();
+            if l == "onedrive" || l.starts_with("onedrive -") || l.starts_with("onedrive-") {
                 return Some(root);
             }
         }
@@ -263,169 +201,125 @@ pub fn onedrive_root_of(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Why a [`DeadShellFolder`] is or is not eligible for automated restore to its
-/// canonical `%USERPROFILE%\...` registry default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreEligibility {
-    /// The canonical default expands to an existing local fixed-drive folder
-    /// distinct from the broken path, so restoring the registry value fixes it.
     CanRestoreDefault(PathBuf),
-    /// The registry already points to the canonical default location, so the
-    /// folder itself is missing on disk.
     AlreadyAtDefault,
-    /// The canonical default folder (`%USERPROFILE%\...`) is also missing on
-    /// disk; rewriting the registry alone would leave the folder broken.
     DefaultTargetMissing(PathBuf),
-    /// No canonical default exists, `%USERPROFILE%` could not be resolved, or
-    /// the default does not lie on a local fixed drive.
     NoSafeCanonicalDefault,
 }
-
-/// Evaluation result for a single `User Shell Folders` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadShellFolder {
     pub spec: ShellFolderSpec,
     pub raw_value: String,
     pub expanded_path: PathBuf,
-    /// True when restoring `spec.canonical_default` in the registry would point
-    /// the folder at an existing local fixed-drive default directory.
     pub can_restore_default: bool,
-    /// Detailed restore eligibility reason used to tailor advice-only copy and
-    /// re-verify preconditions during repair.
     pub eligibility: RestoreEligibility,
 }
 
-/// Evaluate one `User Shell Folders` value against every safety filter.
-///
-/// Returns `Some(DeadShellFolder)` ONLY when:
-/// 1. All `%VAR%` placeholders expand cleanly.
-/// 2. The expanded path is absolute and lies on a local fixed drive
-///    (`DRIVE_FIXED`), excluding UNC shares, mapped drives, removable drives,
-///    and absent drive letters.
-/// 3. If it is under a OneDrive folder, that OneDrive root is also missing
-///    (cloud placeholder folders under an existing OneDrive root are never
-///    flagged).
-/// 4. The expanded target directory itself probes as [`PathState::Missing`].
+/// Returns `Some` only for provably missing paths on local fixed drives,
+/// skipping unexpanded variables and OneDrive roots that exist or are inaccessible.
 pub fn evaluate_shell_folder(
     spec: ShellFolderSpec,
-    raw_value: &str,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
-    drive_type: &dyn Fn(char) -> u32,
-    path_probe: &dyn Fn(&Path) -> PathState,
+    raw: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    drive: &dyn Fn(char) -> u32,
+    probe: &dyn Fn(&Path) -> PathState,
 ) -> Option<DeadShellFolder> {
-    let expanded = expand_env_vars(raw_value, env_lookup)?;
-
-    // Reject relative paths, UNC shares, mapped network drives, removable
-    // media, and absent drive letters.
-    if !expanded.is_absolute() || !on_fixed_drive(&expanded, drive_type) {
+    let exp = expand_env_vars(raw, env)?;
+    if !exp.is_absolute() || !on_fixed_drive(&exp, drive) {
         return None;
     }
-
-    // Protect OneDrive Known Folder Move / cloud placeholder paths whenever
-    // the OneDrive sync root exists (or is inaccessible).
-    if let Some(od_root) = onedrive_root_of(&expanded)
-        && path_probe(&od_root) != PathState::Missing
+    if let Some(od) = onedrive_root_of(&exp)
+        && probe(&od) != PathState::Missing
     {
         return None;
     }
-
-    // Only genuinely missing paths count; Exists and Inaccessible are left alone.
-    if path_probe(&expanded) != PathState::Missing {
+    if probe(&exp) != PathState::Missing {
         return None;
     }
-
-    let eligibility = match spec.canonical_default {
-        Some(default_raw) => match expand_env_vars(default_raw, env_lookup) {
-            Some(default_expanded) if on_fixed_drive(&default_expanded, drive_type) => {
-                // Canonical default must differ from the broken value AND
-                // actually exist on disk; restoring to a missing default would
-                // report "Fixed" while leaving the shell folder broken.
-                let raw_is_default =
-                    normalize_path_str(raw_value) == normalize_path_str(default_raw);
-                let expanded_is_default = normalize_path_str(&expanded.to_string_lossy())
-                    == normalize_path_str(&default_expanded.to_string_lossy());
-                if raw_is_default || expanded_is_default {
-                    RestoreEligibility::AlreadyAtDefault
-                } else if path_probe(&default_expanded) == PathState::Exists {
-                    RestoreEligibility::CanRestoreDefault(default_expanded)
-                } else {
-                    RestoreEligibility::DefaultTargetMissing(default_expanded)
-                }
+    let eligibility = match spec
+        .canonical_default
+        .and_then(|d| Some((d, expand_env_vars(d, env)?)))
+    {
+        Some((def_raw, def)) if on_fixed_drive(&def, drive) => {
+            // Canonical default must differ from the broken value and exist on disk.
+            if normalize_path_str(raw) == normalize_path_str(def_raw)
+                || normalize_path_str(&exp.to_string_lossy())
+                    == normalize_path_str(&def.to_string_lossy())
+            {
+                RestoreEligibility::AlreadyAtDefault
+            } else if probe(&def) == PathState::Exists {
+                RestoreEligibility::CanRestoreDefault(def)
+            } else {
+                RestoreEligibility::DefaultTargetMissing(def)
             }
-            _ => RestoreEligibility::NoSafeCanonicalDefault,
-        },
-        None => RestoreEligibility::NoSafeCanonicalDefault,
+        }
+        _ => RestoreEligibility::NoSafeCanonicalDefault,
     };
     let can_restore_default = matches!(eligibility, RestoreEligibility::CanRestoreDefault(_));
-
     Some(DeadShellFolder {
         spec,
-        raw_value: raw_value.trim().to_string(),
-        expanded_path: expanded,
+        raw_value: raw.trim().into(),
+        expanded_path: exp,
         can_restore_default,
         eligibility,
     })
 }
 
-pub fn dead_shell_folder_issue(
-    module_id: &str,
-    dead: &DeadShellFolder,
-    auto_backup_registry: bool,
-) -> Issue {
-    let spec = dead.spec;
-    let details = format!(
-        "Registry key: {USER_SHELL_FOLDERS_KEY}\nValue: {}\nConfigured path: {}\nResolved path (missing): {}{}",
-        spec.value_name,
-        dead.raw_value,
+pub fn dead_shell_folder_issue(mod_id: &str, dead: &DeadShellFolder, auto_backup: bool) -> Issue {
+    let (spec, exp, name, val) = (
+        dead.spec,
         dead.expanded_path.display(),
-        spec.canonical_default
-            .map(|d| format!("\nStandard Windows default: {d}"))
-            .unwrap_or_default()
+        dead.spec.display_name,
+        dead.spec.value_name,
     );
-
-    if dead.can_restore_default
-        && let Some(default_raw) = spec.canonical_default
-    {
-        let mut steps = Vec::new();
-        if auto_backup_registry {
-            steps.push(format!(
-                "Create an HKLM-anchored registry backup of {USER_SHELL_FOLDERS_KEY}"
-            ));
-        }
-        steps.push(format!(
-            "Write \"{}\" = \"{default_raw}\" (REG_EXPAND_SZ) under {USER_SHELL_FOLDERS_KEY}",
-            spec.value_name
-        ));
-        steps.push(format!(
-            "Read back \"{}\" and confirm it matches \"{default_raw}\"",
-            spec.value_name
-        ));
-        steps.push(
-            "Sign out and back in (or restart Windows) so File Explorer applies the restored path"
-                .to_string(),
-        );
-
-        let mut issue = Issue::new(
+    let def_line = spec
+        .canonical_default
+        .map(|d| format!("\nStandard Windows default: {d}"))
+        .unwrap_or_default();
+    let details = format!(
+        "Registry key: {USER_SHELL_FOLDERS_KEY}\nValue: {val}\nConfigured path: {}\nResolved path (missing): {exp}{def_line}",
+        dead.raw_value
+    );
+    let mk = |title, risk, desc, rec, steps| {
+        Issue::new(
             spec.issue_id,
-            module_id,
-            format!(
-                "User Shell Folder '{}' points to a missing folder",
-                spec.display_name
-            ),
+            mod_id,
+            title,
             "User Profile & Shell",
             spec.severity,
+            risk,
+            desc,
+            details.clone(),
+            rec,
+            steps,
+        )
+    };
+    if dead.can_restore_default
+        && let Some(def) = spec.canonical_default
+    {
+        let mut steps = if auto_backup {
+            vec![format!(
+                "Create an HKLM-anchored registry backup of {USER_SHELL_FOLDERS_KEY}"
+            )]
+        } else {
+            Vec::new()
+        };
+        steps.extend([
+            format!("Write \"{val}\" = \"{def}\" (REG_EXPAND_SZ) under {USER_SHELL_FOLDERS_KEY}"),
+            format!("Read back \"{val}\" and confirm it matches \"{def}\""),
+            "Sign out and back in (or restart Windows) so File Explorer applies the restored path"
+                .into(),
+        ]);
+        let desc = format!(
+            "The '{name}' shell folder ({val}) points to '{exp}', which does not exist on this local drive. Broken shell folder paths cause File Explorer errors, failed downloads or installs, and apps failing to save settings."
+        );
+        let mut issue = mk(
+            format!("User Shell Folder '{name}' points to a missing folder"),
             RiskScore::High,
-            format!(
-                "The '{}' shell folder ({}) points to '{}', which does not exist on this local drive. Broken shell folder paths cause File Explorer errors, failed downloads or installs, and apps failing to save settings.",
-                spec.display_name,
-                spec.value_name,
-                dead.expanded_path.display()
-            ),
-            details,
-            format!(
-                "Back up User Shell Folders and restore '{}' to Windows' default ({default_raw})",
-                spec.display_name
-            ),
+            desc,
+            format!("Back up User Shell Folders and restore '{name}' to Windows' default ({def})"),
             steps,
         )
         .with_requires_reboot(true)
@@ -435,113 +329,63 @@ pub fn dead_shell_folder_issue(
         issue.is_selected = false;
         return issue;
     }
-
-    // Advice-only when the registry already points to default, the default
-    // target folder is also missing on disk, or no safe canonical default
-    // could be resolved on a local fixed drive.
-    let (title, description, recommended_fix, steps) = match &dead.eligibility {
+    let (title, desc, rec, steps) = match &dead.eligibility {
         RestoreEligibility::AlreadyAtDefault => (
+            format!("User Shell Folder '{name}' is missing on disk"),
             format!(
-                "User Shell Folder '{}' is missing on disk",
-                spec.display_name
+                "The '{name}' shell folder ({val}) already points to its default location '{exp}', but that folder is missing on disk. Restoring the registry value alone cannot recreate deleted user files; recreate the folder or restore it from backup."
             ),
-            format!(
-                "The '{}' shell folder ({}) already points to its default location '{}', but that folder is missing on disk. Restoring the registry value alone cannot recreate deleted user files; recreate the folder or restore it from backup.",
-                spec.display_name,
-                spec.value_name,
-                dead.expanded_path.display()
-            ),
-            format!(
-                "Recreate or restore the missing '{}' folder at '{}'",
-                spec.display_name,
-                dead.expanded_path.display()
-            ),
+            format!("Recreate or restore the missing '{name}' folder at '{exp}'"),
             vec![
                 format!(
-                    "{BY_HAND}Create the missing folder '{}' (or restore it from your backup) so Windows and apps can access '{}'",
-                    dead.expanded_path.display(),
-                    spec.display_name
+                    "{BY_HAND}Create the missing folder '{exp}' (or restore it from your backup) so Windows and apps can access '{name}'"
                 ),
                 format!(
-                    "{BY_HAND}If you intentionally moved '{}' to another drive or cloud sync folder, verify that location in Folder Properties -> Location",
-                    spec.display_name
+                    "{BY_HAND}If you intentionally moved '{name}' to another drive or cloud sync folder, verify that location in Folder Properties -> Location"
                 ),
             ],
         ),
-        RestoreEligibility::DefaultTargetMissing(default_path) => (
-            format!(
-                "User Shell Folder '{}' points to a missing folder (default folder also missing)",
-                spec.display_name
-            ),
-            format!(
-                "The '{}' shell folder ({}) points to '{}', which does not exist on this local drive, and its standard Windows default folder '{}' is also missing on disk. Rewriting the registry value alone would leave the folder broken until a target directory exists.",
-                spec.display_name,
-                spec.value_name,
-                dead.expanded_path.display(),
-                default_path.display()
-            ),
-            format!(
-                "Create '{}' (or recreate '{}') before restoring the '{}' folder location",
-                default_path.display(),
-                dead.expanded_path.display(),
-                spec.display_name
-            ),
-            vec![
+        RestoreEligibility::DefaultTargetMissing(dp) => {
+            let d = dp.display();
+            (
                 format!(
-                    "{BY_HAND}Create the default folder '{}' (or restore '{}' from your backup) on disk first",
-                    default_path.display(),
-                    dead.expanded_path.display()
+                    "User Shell Folder '{name}' points to a missing folder (default folder also missing)"
                 ),
                 format!(
-                    "{BY_HAND}Once '{}' exists, re-run WinMedic to restore '{}' to its default registry path or update it via Folder Properties -> Location",
-                    default_path.display(),
-                    spec.display_name
+                    "The '{name}' shell folder ({val}) points to '{exp}', which does not exist on this local drive, and its standard Windows default folder '{d}' is also missing on disk. Rewriting the registry value alone would leave the folder broken until a target directory exists."
                 ),
-            ],
-        ),
+                format!(
+                    "Create '{d}' (or recreate '{exp}') before restoring the '{name}' folder location"
+                ),
+                vec![
+                    format!(
+                        "{BY_HAND}Create the default folder '{d}' (or restore '{exp}' from your backup) on disk first"
+                    ),
+                    format!(
+                        "{BY_HAND}Once '{d}' exists, re-run WinMedic to restore '{name}' to its default registry path or update it via Folder Properties -> Location"
+                    ),
+                ],
+            )
+        }
         RestoreEligibility::NoSafeCanonicalDefault | RestoreEligibility::CanRestoreDefault(_) => (
+            format!("User Shell Folder '{name}' points to a missing folder"),
             format!(
-                "User Shell Folder '{}' points to a missing folder",
-                spec.display_name
+                "The '{name}' shell folder ({val}) points to '{exp}', which does not exist on this local drive. A safe canonical default path on a local fixed drive could not be verified (for example, %USERPROFILE% did not resolve to a local fixed drive), so WinMedic will not overwrite the registry entry automatically."
             ),
             format!(
-                "The '{}' shell folder ({}) points to '{}', which does not exist on this local drive. A safe canonical default path on a local fixed drive could not be verified (for example, %USERPROFILE% did not resolve to a local fixed drive), so WinMedic will not overwrite the registry entry automatically.",
-                spec.display_name,
-                spec.value_name,
-                dead.expanded_path.display()
-            ),
-            format!(
-                "Recreate '{}' or update '{}' manually in Folder Properties -> Location",
-                dead.expanded_path.display(),
-                spec.display_name
+                "Recreate '{exp}' or update '{name}' manually in Folder Properties -> Location"
             ),
             vec![
                 format!(
-                    "{BY_HAND}Create the missing folder '{}' (or restore it from your backup) so Windows and apps can access '{}'",
-                    dead.expanded_path.display(),
-                    spec.display_name
+                    "{BY_HAND}Create the missing folder '{exp}' (or restore it from your backup) so Windows and apps can access '{name}'"
                 ),
                 format!(
-                    "{BY_HAND}Verify your %USERPROFILE% path and update '{}' in Folder Properties -> Location if you want to point it elsewhere",
-                    spec.display_name
+                    "{BY_HAND}Verify your %USERPROFILE% path and update '{name}' in Folder Properties -> Location if you want to point it elsewhere"
                 ),
             ],
         ),
     };
-
-    Issue::new(
-        spec.issue_id,
-        module_id,
-        title,
-        "User Profile & Shell",
-        spec.severity,
-        RiskScore::Low,
-        description,
-        details,
-        recommended_fix,
-        steps,
-    )
-    .with_advice_only()
+    mk(title, RiskScore::Low, desc, rec, steps).with_advice_only()
 }
 
 pub struct ShellFoldersModule {
@@ -553,192 +397,151 @@ pub struct ShellFoldersModule {
     backup_dir: PathBuf,
     not_checked: crate::modules::Unchecked,
 }
-
 impl ShellFoldersModule {
     pub fn new(config: ModuleConfig) -> Self {
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
-        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
-        Self::with_runner(config, runner).with_registry(registry)
+        let reg: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(reg)
     }
-
-    pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn with_runner(config: ModuleConfig, _runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             config,
-            registry: Arc::new(WindowsRegistryStore::via_runner(runner)),
+            registry: Arc::new(InMemoryRegistryStore::new()),
             drive_type: real_drive_type(),
             env_lookup: real_env_lookup(),
             path_probe: real_path_probe(),
-            backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
+            backup_dir: RegBackupManager::new().backup_dir().into(),
             not_checked: Default::default(),
         }
     }
-
-    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
-        self.registry = registry;
+    pub fn with_registry(mut self, r: Arc<dyn RegistryStore>) -> Self {
+        self.registry = r;
         self
     }
-
-    fn safe_registry(&self) -> SafeRegistry {
+    pub fn with_drive_type(mut self, d: DriveTypeSource) -> Self {
+        self.drive_type = d;
+        self
+    }
+    pub fn with_env_lookup(mut self, e: EnvLookup) -> Self {
+        self.env_lookup = e;
+        self
+    }
+    pub fn with_path_probe(mut self, p: PathProbe) -> Self {
+        self.path_probe = p;
+        self
+    }
+    pub fn with_backup_dir(mut self, d: PathBuf) -> Self {
+        self.backup_dir = d;
+        self
+    }
+    fn safe_reg(&self) -> SafeRegistry {
         SafeRegistry::new(Arc::clone(&self.registry))
             .with_backup_dir(self.backup_dir.clone())
             .with_auto_backup(self.config.auto_backup_registry)
     }
-
-    /// For tests: override drive classification (`GetDriveTypeW`).
-    pub fn with_drive_type(mut self, drive_type: DriveTypeSource) -> Self {
-        self.drive_type = drive_type;
-        self
-    }
-
-    /// For tests: override environment variable expansion (`%USERPROFILE%`, etc.).
-    pub fn with_env_lookup(mut self, env_lookup: EnvLookup) -> Self {
-        self.env_lookup = env_lookup;
-        self
-    }
-
-    /// For tests: override filesystem existence probing.
-    pub fn with_path_probe(mut self, path_probe: PathProbe) -> Self {
-        self.path_probe = path_probe;
-        self
-    }
-
-    /// For tests: redirect registry backups and anchors to a temporary folder.
-    pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
-        self.backup_dir = dir;
-        self
-    }
-
-    async fn read_shell_folder_values(&self) -> Result<Vec<RegValue>, String> {
-        self.safe_registry()
+    async fn read_values(&self) -> Result<Vec<RegValue>, String> {
+        self.safe_reg()
             .read_string_values(USER_SHELL_FOLDERS_KEY, RegView::Default)
             .await
             .map_err(|e| e.to_string())
     }
 
-    /// Restore a single monitored shell folder to its canonical
-    /// `%USERPROFILE%\...` (`REG_EXPAND_SZ`) default with backup + read-back.
     async fn restore_shell_folder(
         &self,
         spec: ShellFolderSpec,
         progress_tx: Option<&Sender<FixProgress>>,
     ) -> Result<Repaired, String> {
-        let Some(default_raw) = spec.canonical_default else {
+        let (name, val) = (spec.display_name, spec.value_name);
+        let Some(def_raw) = spec.canonical_default else {
             return Err(format!(
-                "'{}' has no safe canonical default to restore automatically.",
-                spec.display_name
+                "'{name}' has no safe canonical default to restore automatically."
             ));
         };
-
-        let values = self.read_shell_folder_values().await?;
-        let Some(current) = values
-            .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(spec.value_name))
-        else {
+        let values = self.read_values().await?;
+        let Some(cur) = values.iter().find(|v| v.name.eq_ignore_ascii_case(val)) else {
             return Ok(Repaired::NothingToRemove(format!(
-                "'{}' ({}) is not present in User Shell Folders; nothing to change.",
-                spec.display_name, spec.value_name
+                "'{name}' ({val}) is not present in User Shell Folders; nothing to change."
             )));
         };
-
-        if normalize_path_str(&current.data) == normalize_path_str(default_raw) {
+        if normalize_path_str(&cur.data) == normalize_path_str(def_raw) {
             return Ok(Repaired::NothingToRemove(format!(
-                "'{}' already uses Windows' default path ({default_raw}); nothing was changed.",
-                spec.display_name
+                "'{name}' already uses Windows' default path ({def_raw}); nothing was changed."
             )));
         }
-
         let Some(dead) = evaluate_shell_folder(
             spec,
-            &current.data,
+            &cur.data,
             &*self.env_lookup,
             &*self.drive_type,
             &*self.path_probe,
         ) else {
             return Ok(Repaired::NothingToRemove(format!(
-                "'{}' no longer points to a missing local fixed-drive folder; nothing was changed.",
-                spec.display_name
+                "'{name}' no longer points to a missing local fixed-drive folder; nothing was changed."
             )));
         };
-        let missing_default_err = |default_expanded: &Path| {
+        let miss = |p: &Path| {
             format!(
-                "Aborted: the default target folder '{}' for '{}' does not exist on disk. Create it first so restoring the registry value does not leave the folder broken.",
-                default_expanded.display(),
-                spec.display_name
+                "Aborted: the default target folder '{}' for '{name}' does not exist on disk. Create it first so restoring the registry value does not leave the folder broken.",
+                p.display()
             )
         };
         match &dead.eligibility {
-            RestoreEligibility::CanRestoreDefault(default_expanded) => {
-                // Re-confirm the canonical default target still exists before writing.
-                if (self.path_probe)(default_expanded) != PathState::Exists {
-                    return Err(missing_default_err(default_expanded));
-                }
+            RestoreEligibility::CanRestoreDefault(d)
+                if (self.path_probe)(d) != PathState::Exists =>
+            {
+                return Err(miss(d));
             }
-            RestoreEligibility::DefaultTargetMissing(default_expanded) => {
-                return Err(missing_default_err(default_expanded));
-            }
+            RestoreEligibility::CanRestoreDefault(_) => {}
+            RestoreEligibility::DefaultTargetMissing(d) => return Err(miss(d)),
             RestoreEligibility::AlreadyAtDefault => {
                 return Err(format!(
-                    "'{}' already resolves to its default path; recreate the missing folder on disk instead.",
-                    spec.display_name
+                    "'{name}' already resolves to its default path; recreate the missing folder on disk instead."
                 ));
             }
             RestoreEligibility::NoSafeCanonicalDefault => {
                 return Err(format!(
-                    "'{}' cannot be restored automatically because no safe canonical default on a local fixed drive could be verified.",
-                    spec.display_name
+                    "'{name}' cannot be restored automatically because no safe canonical default on a local fixed drive could be verified."
                 ));
             }
         }
-
-        let tx_opt = progress_tx.cloned();
+        let tx = progress_tx.cloned();
         if self.config.auto_backup_registry {
             send_fix_step(
-                &tx_opt,
+                &tx,
                 spec.issue_id,
                 "Backing up HKCU User Shell Folders key...",
             )
             .await;
         }
-
         send_fix_step(
-            &tx_opt,
+            &tx,
             spec.issue_id,
-            &format!(
-                "Restoring '{}' to {default_raw} (REG_EXPAND_SZ)...",
-                spec.display_name
-            ),
+            &format!("Restoring '{name}' to {def_raw} (REG_EXPAND_SZ)..."),
         )
         .await;
-
-        self.safe_registry()
+        let bk = BackupSpec::key(
+            USER_SHELL_FOLDERS_KEY,
+            RegView::Default,
+            format!("Before restoring User Shell Folder '{name}' ({val}) to default"),
+        );
+        self.safe_reg()
             .set_value_verified(
                 USER_SHELL_FOLDERS_KEY,
-                spec.value_name,
-                &RegData::ExpandSz(default_raw.to_string()),
+                val,
+                &RegData::ExpandSz(def_raw.into()),
                 RegView::Default,
-                Some(BackupSpec::key(
-                    USER_SHELL_FOLDERS_KEY,
-                    RegView::Default,
-                    format!(
-                        "Before restoring User Shell Folder '{}' ({}) to default",
-                        spec.display_name, spec.value_name
-                    ),
-                )),
+                Some(bk),
             )
             .await
             .map_err(|e| e.to_string())?;
-
+        let bnote = if self.config.auto_backup_registry {
+            " The previous User Shell Folders key was saved to the registry backups."
+        } else {
+            ""
+        };
         Ok(Repaired::Changed(format!(
-            "Restored '{}' ({}) from '{}' to '{}' (REG_EXPAND_SZ verified). Sign out and back in or restart Windows so File Explorer applies the change.{}",
-            spec.display_name,
-            spec.value_name,
-            dead.raw_value,
-            default_raw,
-            if self.config.auto_backup_registry {
-                " The previous User Shell Folders key was saved to the registry backups."
-            } else {
-                ""
-            }
+            "Restored '{name}' ({val}) from '{}' to '{def_raw}' (REG_EXPAND_SZ verified). Sign out and back in or restart Windows so File Explorer applies the change.{bnote}",
+            dead.raw_value
         )))
     }
 }
@@ -748,19 +551,15 @@ impl DiagnosticModule for ShellFoldersModule {
     fn id(&self) -> &'static str {
         "shell_folders"
     }
-
     fn name(&self) -> &'static str {
         "User Shell Folders"
     }
-
     fn description(&self) -> &'static str {
         "Checks per-user Desktop, Documents, Downloads, AppData, and media shell folders for broken local paths"
     }
-
     fn icon(&self) -> &'static str {
         "[SHF]"
     }
-
     fn not_checked(&self) -> Vec<String> {
         self.not_checked.notes()
     }
@@ -771,37 +570,28 @@ impl DiagnosticModule for ShellFoldersModule {
     ) -> Result<Vec<Issue>, String> {
         self.not_checked.clear();
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
-
-        send_progress(
-            &progress_tx,
-            self.id(),
+        let prog = async |pct, msg: &str, d: Option<&str>| {
+            send_progress(&progress_tx, self.id(), pct, msg, d).await
+        };
+        prog(
             20,
             "Reading HKCU User Shell Folders...",
             Some("Inspecting per-user Desktop, Documents, Downloads, and AppData paths..."),
         )
         .await;
-
-        let values = match self.read_shell_folder_values().await {
-            Ok(values) => values,
+        let values = match self.read_values().await {
+            Ok(v) => v,
             Err(err) => {
-                self.not_checked.push(SHELL_FOLDERS_NOT_CHECKED);
+                self.not_checked.push(NOT_CHECKED);
                 dbg.warn(format!("Could not read {USER_SHELL_FOLDERS_KEY}: {err}"))
                     .await;
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    100,
-                    "User Shell Folders not checked",
-                    Some(&err),
-                )
-                .await;
+                prog(100, "User Shell Folders not checked", Some(&err)).await;
                 return Ok(Vec::new());
             }
         };
-
         let mut issues = Vec::new();
         for &spec in MONITORED_SHELL_FOLDERS {
-            let Some(reg_val) = values
+            let Some(val) = values
                 .iter()
                 .find(|v| v.name.eq_ignore_ascii_case(spec.value_name))
             else {
@@ -809,7 +599,7 @@ impl DiagnosticModule for ShellFoldersModule {
             };
             if let Some(dead) = evaluate_shell_folder(
                 spec,
-                &reg_val.data,
+                &val.data,
                 &*self.env_lookup,
                 &*self.drive_type,
                 &*self.path_probe,
@@ -826,16 +616,7 @@ impl DiagnosticModule for ShellFoldersModule {
                 ));
             }
         }
-
-        send_progress(
-            &progress_tx,
-            self.id(),
-            100,
-            "User Shell Folders diagnostics complete",
-            None,
-        )
-        .await;
-
+        prog(100, "User Shell Folders diagnostics complete", None).await;
         Ok(issues)
     }
 
@@ -844,13 +625,10 @@ impl DiagnosticModule for ShellFoldersModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
-        self.repair(issue_id, progress_tx)
-            .await
-            .map(|repaired| match repaired {
-                Repaired::Changed(msg) | Repaired::NothingToRemove(msg) => msg,
-            })
+        self.repair(issue_id, progress_tx).await.map(|r| match r {
+            Repaired::Changed(m) | Repaired::NothingToRemove(m) => m,
+        })
     }
-
     async fn repair(
         &self,
         issue_id: &str,

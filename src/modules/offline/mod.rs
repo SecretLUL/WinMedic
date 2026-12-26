@@ -1,18 +1,4 @@
 //! Offline / WinRE diagnostic and repair module (`--offline <WindowsDir>`).
-//!
-//! Organized into vertical domain submodules rather than a horizontal
-//! parser/orchestrator split:
-//! - [`target`] — `OfflineTarget` validation and path normalization
-//! - [`hive`] — `MountedHiveGuard` RAII / drop / cancellation-safe `reg load`/`unload`
-//! - [`servicing`] — offline DISM (`/CheckHealth`, `/RestoreHealth`, `/Get-Packages`,
-//!   `/RevertPendingActions`), `pending.xml`, `CBS.log`, and pinned-ACL offline SFC
-//! - [`bcd`] — offline BCD store discovery, live-volume guard, scan, and repair
-//! - [`winlogon`] — offline `Winlogon\Shell` and `Winlogon\Userinit` repairs
-//! - [`system_hive`] — offline `SYSTEM` hive disabled services and recent boot drivers
-//! - [`software_hive`] — offline `SOFTWARE` hive policies, `ProfileList`, and Winlogon scans
-//!
-//! Shared Windows diagnostic rules (BCD, Winlogon, Profiles, Policies) live in
-//! [`crate::modules::windows_rules`].
 
 pub mod bcd;
 pub mod hive;
@@ -20,10 +6,9 @@ pub mod servicing;
 pub mod software_hive;
 pub mod system_hive;
 pub mod target;
-pub mod winlogon;
-
 #[cfg(test)]
 mod tests;
+pub mod winlogon;
 
 pub use bcd::{
     BcdStoreDiscovery, OFFLINE_BCD_ID_PREFIX, OFFLINE_BCD_NUMPROC_ID, OFFLINE_BCD_REMOVE_MEMORY_ID,
@@ -57,152 +42,164 @@ use crate::modules::{
     send_progress,
 };
 use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
+use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
-/// Diagnostic and servicing module for an offline Windows installation.
+pub(super) fn cmd_detail(out: &CmdOutput) -> String {
+    [out.stderr.trim(), out.stdout.trim()]
+        .join(" ")
+        .trim()
+        .to_string()
+}
+
+pub(super) fn first_line(out: &CmdOutput, fb: &str) -> String {
+    out.stderr
+        .lines()
+        .chain(out.stdout.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(fb)
+        .to_string()
+}
+
 pub struct OfflineModule {
     pub(super) target: OfflineTarget,
     pub(super) runner: Arc<dyn CommandRunner>,
-    /// Whether this module runs against the live OS (allowing sync Drop
-    /// fallback if a Tokio runtime is unavailable). Always `false` in tests.
+    /// `true` only on live OS runs to permit sync Drop fallback outside Tokio.
     live_runner: bool,
     pub(super) not_checked: Unchecked,
     pub(super) cancel: CancellationToken,
-    /// Optional deterministic mount prefix for unit tests so mocked `reg query`
-    /// headers match the exact mounted key path.
     mount_prefix: Option<String>,
-    /// Directory where offline `sfc.exe /OFFLOGFILE=...` writes its temporary
-    /// verification log (defaults to `%ProgramData%\WinMedic\offline_sfc` in
-    /// production so non-administrators cannot pre-create or swap log files).
     pub(super) sfc_log_dir: PathBuf,
-    /// Whether `sfc_log_dir` and the temporary `/OFFLOGFILE` must be owned and
-    /// modifiable by Administrators/SYSTEM only. Enabled in production
-    /// (`OfflineModule::real`), disabled in unit tests using user-owned temp dirs.
     pub(super) require_admin_sfc_log_dir: bool,
-    /// Whether to back up offline registry values / BCD stores before mutating.
     pub(super) auto_backup_registry: bool,
-    /// Directory used by [`RegBackupManager`] for offline backups.
     pub(super) backup_dir: PathBuf,
-    /// Optional explicit offline BCD store file path (overrides boot-root discovery).
     pub(super) bcd_store_override: Option<PathBuf>,
-    /// Running host's Windows root used to ensure offline BCD discovery never
-    /// touches the live host system volume (e.g. `--offline C:\Windows.old`).
     pub(super) live_windows_root: PathBuf,
-    /// Injectable clock for boot-start driver recency checks.
     pub(super) clock: ClockFn,
-    /// Injectable file mtime reader for boot-start driver recency checks.
     pub(super) file_mtime: FileMtimeFn,
 }
 
 impl OfflineModule {
-    /// Production constructor using [`SystemCommandRunner`].
     pub fn real(target: OfflineTarget, cancel: CancellationToken) -> Self {
-        Self {
+        Self::build(
             target,
-            runner: Arc::new(SystemCommandRunner::new()),
-            live_runner: true,
-            not_checked: Unchecked::default(),
+            Arc::new(SystemCommandRunner::new()),
+            true,
             cancel,
-            mount_prefix: None,
-            sfc_log_dir: servicing::default_offline_sfc_log_dir(),
-            require_admin_sfc_log_dir: true,
-            auto_backup_registry: true,
-            backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
-            bcd_store_override: None,
-            live_windows_root: crate::utils::cmd::windows_root(),
-            clock: default_clock(),
-            file_mtime: default_file_mtime(),
-        }
+            servicing::default_offline_sfc_log_dir(),
+            true,
+            crate::utils::cmd::windows_root(),
+        )
     }
 
-    /// Injectable constructor for unit and integration tests (never spawns real
-    /// `reg.exe` even on Drop).
     pub fn with_runner(
         target: OfflineTarget,
         runner: Arc<dyn CommandRunner>,
         cancel: CancellationToken,
     ) -> Self {
+        // Sentinel drive prevents TempDir fixtures under C:\ from matching the live volume.
+        Self::build(
+            target,
+            runner,
+            false,
+            cancel,
+            std::env::temp_dir(),
+            false,
+            PathBuf::from(r"Z:\WinMedicLiveTest"),
+        )
+    }
+
+    fn build(
+        target: OfflineTarget,
+        runner: Arc<dyn CommandRunner>,
+        live_runner: bool,
+        cancel: CancellationToken,
+        sfc_log_dir: PathBuf,
+        require_admin_sfc_log_dir: bool,
+        live_windows_root: PathBuf,
+    ) -> Self {
         Self {
             target,
             runner,
-            live_runner: false,
+            live_runner,
             not_checked: Unchecked::default(),
             cancel,
             mount_prefix: None,
-            sfc_log_dir: std::env::temp_dir(),
-            require_admin_sfc_log_dir: false,
+            sfc_log_dir,
+            require_admin_sfc_log_dir,
             auto_backup_registry: true,
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             bcd_store_override: None,
-            // Inert sentinel drive so TempDir fixtures under C:\Users\...\Temp
-            // are not mistaken for the live OS volume unless a test explicitly
-            // sets `with_live_windows_root`.
-            live_windows_root: PathBuf::from(r"Z:\WinMedicLiveTest"),
+            live_windows_root,
             clock: default_clock(),
             file_mtime: default_file_mtime(),
         }
     }
 
-    /// Override the directory used for temporary `/OFFLOGFILE=` logs (tests).
     pub fn with_sfc_log_dir(mut self, dir: PathBuf) -> Self {
         self.sfc_log_dir = dir;
         self
     }
-
-    /// Require admin-only ACL checks on `sfc_log_dir` even in tests.
     #[cfg(test)]
-    pub fn requiring_admin_sfc_log_dir(mut self, enabled: bool) -> Self {
-        self.require_admin_sfc_log_dir = enabled;
+    pub fn requiring_admin_sfc_log_dir(mut self, on: bool) -> Self {
+        self.require_admin_sfc_log_dir = on;
         self
     }
-
-    /// Configure whether offline registry and BCD repairs take backups first.
-    pub fn backing_up_registry(mut self, enabled: bool) -> Self {
-        self.auto_backup_registry = enabled;
+    pub fn backing_up_registry(mut self, on: bool) -> Self {
+        self.auto_backup_registry = on;
         self
     }
-
-    /// Override the backup directory used by [`RegBackupManager`] (tests).
     pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
         self.backup_dir = dir;
         self
     }
-
-    /// Explicitly point to an offline BCD store file (e.g. a mounted EFI
-    /// System Partition's `EFI\Microsoft\Boot\BCD` or a temp file in tests).
     pub fn with_bcd_store(mut self, path: PathBuf) -> Self {
         self.bcd_store_override = Some(path);
         self
     }
-
-    /// Override the running host's Windows root used to guard offline BCD
-    /// discovery against touching the live system volume (tests).
     pub fn with_live_windows_root(mut self, path: PathBuf) -> Self {
         self.live_windows_root = path;
         self
     }
-
-    /// Override the wall-clock source used for boot-start driver recency checks.
     pub fn with_clock(mut self, clock: ClockFn) -> Self {
         self.clock = clock;
         self
     }
-
-    /// Override the file modification-time reader used for boot-start driver
-    /// recency checks.
-    pub fn with_file_mtime(mut self, file_mtime: FileMtimeFn) -> Self {
-        self.file_mtime = file_mtime;
+    pub fn with_file_mtime(mut self, mt: FileMtimeFn) -> Self {
+        self.file_mtime = mt;
         self
     }
-
     #[cfg(test)]
-    pub(super) fn with_mount_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.mount_prefix = Some(prefix.into());
+    pub(super) fn with_mount_prefix(mut self, p: impl Into<String>) -> Self {
+        self.mount_prefix = Some(p.into());
         self
+    }
+    pub fn target(&self) -> &OfflineTarget {
+        &self.target
+    }
+
+    pub(super) async fn run_ok(
+        &self,
+        prog: &str,
+        args: &[&str],
+        timeout: Duration,
+        label: &str,
+    ) -> Result<CmdOutput, String> {
+        let out = self.runner.run(prog, args, timeout).await?;
+        if out.success {
+            Ok(out)
+        } else {
+            Err(format!(
+                "{label} failed (exit code {:?}): {}",
+                out.exit_code,
+                cmd_detail(&out)
+            ))
+        }
     }
 
     pub(super) async fn mount_hive(
@@ -211,10 +208,10 @@ impl OfflineModule {
         hive_path: &Path,
     ) -> Result<MountedHiveGuard, String> {
         match &self.mount_prefix {
-            Some(prefix) => {
+            Some(p) => {
                 MountedHiveGuard::load_at(
                     self.runner.clone(),
-                    format!(r"HKLM\{prefix}_{label}"),
+                    format!(r"HKLM\{p}_{label}"),
                     hive_path,
                     self.live_runner,
                 )
@@ -227,8 +224,51 @@ impl OfflineModule {
         }
     }
 
-    pub fn target(&self) -> &OfflineTarget {
-        &self.target
+    pub(super) async fn inspect_hive<F, Fut>(
+        &self,
+        label: &str,
+        hive_path: &Path,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+        pct: u8,
+        inspect: F,
+    ) -> Vec<Issue>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Vec<Issue>>,
+    {
+        send_progress(
+            progress_tx,
+            self.id(),
+            pct,
+            &format!("Inspecting offline {label} registry hive (read-only)..."),
+            Some(&format!("Loading {}...", hive_path.display())),
+        )
+        .await;
+        let guard = match self.mount_hive(label, hive_path).await {
+            Ok(g) => g,
+            Err(e) => {
+                self.not_checked.push(format!(
+                    "Offline {label} hive was not checked: could not mount hive ({e})."
+                ));
+                return Vec::new();
+            }
+        };
+        let mount = guard.mount_key().to_string();
+        let res = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            found = inspect(mount) => Some(found),
+        };
+        let (issues, ures) = match res {
+            Some(f) => (f, guard.unload().await),
+            None => (Vec::new(), guard.unload_after_cancel().await),
+        };
+        if let Err(e) = ures {
+            self.not_checked.push(format!(
+                "Warning: offline {label} hive unload failed ({e})."
+            ));
+        }
+        issues
     }
 }
 
@@ -237,19 +277,15 @@ impl DiagnosticModule for OfflineModule {
     fn id(&self) -> &'static str {
         "offline"
     }
-
     fn name(&self) -> &'static str {
         "Offline Windows Image (WinRE)"
     }
-
     fn description(&self) -> &'static str {
         "Diagnoses and safely repairs an offline Windows installation via DISM, SFC, and read-only registry hive inspection"
     }
-
     fn icon(&self) -> &'static str {
         "[OFF]"
     }
-
     fn not_checked(&self) -> Vec<String> {
         self.not_checked.notes()
     }
@@ -260,67 +296,43 @@ impl DiagnosticModule for OfflineModule {
     ) -> Result<Vec<Issue>, String> {
         self.not_checked.clear();
         let mut issues = Vec::new();
-
         if self.cancel.is_cancelled() {
             return Ok(issues);
         }
-
-        // 1. Offline stuck update boot-loop check (WinSxS\pending.xml + DISM /Get-Packages).
-        // Discovered before `offline_dism_corrupt` so within `RepairPhase::ComponentStore`,
-        // `/RevertPendingActions` runs before `/RestoreHealth`.
-        if let Some(pending_issue) = self.check_pending_updates(&progress_tx).await {
-            issues.push(pending_issue);
-        }
-
+        // Check pending updates before DISM so `/RevertPendingActions` runs before `/RestoreHealth`.
+        issues.extend(self.check_pending_updates(&progress_tx).await);
         if self.cancel.is_cancelled() {
             return Ok(issues);
         }
-
-        let dism_issue = self.check_dism(&progress_tx).await;
-        let dism_repairable = dism_issue
+        let dism = self.check_dism(&progress_tx).await;
+        let dism_rep = dism
             .as_ref()
             .is_some_and(|i| i.id == "offline_dism_corrupt");
-        if let Some(issue) = dism_issue {
-            issues.push(issue);
-        }
-
+        issues.extend(dism);
         if self.cancel.is_cancelled() {
             return Ok(issues);
         }
-
         send_progress(
             &progress_tx,
             self.id(),
             40,
-            "Checking offline CBS.log for system file corruption...",
+            "Checking offline CBS.log...",
             Some(&format!(
                 "Inspecting {}...",
                 self.target.cbs_log().display()
             )),
         )
         .await;
-        if let Some(sfc_issue) = self.check_cbs_log(dism_repairable) {
-            issues.push(sfc_issue);
+        issues.extend(self.check_cbs_log(dism_rep));
+        if !self.cancel.is_cancelled() {
+            issues.extend(self.check_offline_bcd(&progress_tx).await);
         }
-
-        if self.cancel.is_cancelled() {
-            return Ok(issues);
+        if !self.cancel.is_cancelled() {
+            issues.extend(self.check_system_hive(&progress_tx).await);
         }
-
-        issues.extend(self.check_offline_bcd(&progress_tx).await);
-
-        if self.cancel.is_cancelled() {
-            return Ok(issues);
+        if !self.cancel.is_cancelled() {
+            issues.extend(self.check_software_hive(&progress_tx).await);
         }
-
-        issues.extend(self.check_system_hive(&progress_tx).await);
-
-        if self.cancel.is_cancelled() {
-            return Ok(issues);
-        }
-
-        issues.extend(self.check_software_hive(&progress_tx).await);
-
         send_progress(
             &progress_tx,
             self.id(),
@@ -329,7 +341,6 @@ impl DiagnosticModule for OfflineModule {
             None,
         )
         .await;
-
         Ok(issues)
     }
 
@@ -383,7 +394,7 @@ impl DiagnosticModule for OfflineModule {
                     &cancel,
                 )
                 .await
-                .map(|res| res.map(Repaired::Changed)),
+                .map(|r| r.map(Repaired::Changed)),
             OFFLINE_WINLOGON_USERINIT_ID => self
                 .fix_offline_winlogon_cancellable(
                     "Userinit",
@@ -392,15 +403,13 @@ impl DiagnosticModule for OfflineModule {
                     &cancel,
                 )
                 .await
-                .map(|res| res.map(Repaired::Changed)),
-            _ => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => None,
-                    _ = self.cancel.cancelled() => None,
-                    res = self.repair(issue_id, progress_tx) => Some(res),
-                }
-            }
+                .map(|r| r.map(Repaired::Changed)),
+            _ => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                _ = self.cancel.cancelled() => None,
+                res = self.repair(issue_id, progress_tx) => Some(res),
+            },
         }
     }
 }

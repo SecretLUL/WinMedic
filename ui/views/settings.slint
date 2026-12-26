@@ -1,38 +1,35 @@
 import { Theme } from "../theme.slint";
-import { ArchivedRow, AuditRow, BackupRow, SettingRow, SettingsState } from "../types.slint";
+import { ArchivedRow, SettingRow, SettingsState } from "../types.slint";
 import {
+    CalloutBox,
+    EmptyState,
     FluentButton,
     FluentCard,
     FluentDivider,
     FluentProgressBar,
-    FluentSectionHeader,
     FluentSegmentedControl,
     FluentSwitch,
+    MonoBox,
+    NavTabItem,
     ScrollArea,
+    SectionHeaderRow,
     StatusPill,
 } from "../components/mod.slint";
 
-// Windows 11 Fluent Setting Card: elevated surface, crisp title + description,
-// and right-aligned toggle or numeric edit control.
 component SettingCard inherits FluentCard {
     in property <SettingRow> item;
     in property <bool> update-check-in-progress: false;
     in property <string> update-check-note: "";
     in property <int> update-check-tone: 0;
-    in property <bool> is-updating: false;
-
     callback toggle(int);
     callback edit(int);
     callback check-for-updates();
     callback open-usage-preview();
 
+    private property <bool> warns: root.item.is-caution && root.item.enabled && root.item.checked;
     card-padding: 14px;
     highlighted: root.item.selected;
-    private property <bool> warns: root.item.is-caution && root.item.enabled && root.item.checked;
-
-    background: root.warns
-        ? Theme.caution-bg
-        : (root.item.selected ? Theme.selected : Theme.card);
+    background: root.warns ? Theme.caution-bg : (root.item.selected ? Theme.selected : Theme.card);
     border-color: root.warns
         ? (root.item.selected ? Theme.amber : Theme.caution-border)
         : (root.item.selected ? Theme.accent : Theme.border);
@@ -44,176 +41,91 @@ component SettingCard inherits FluentCard {
 
     VerticalLayout {
         spacing: 10px;
-
         HorizontalLayout {
-            alignment: space-between;
-            spacing: 16px;
-
+            alignment: space-between; spacing: 16px;
             VerticalLayout {
-                spacing: 3px;
-                horizontal-stretch: 1;
-                alignment: center;
+                spacing: 3px; horizontal-stretch: 1; alignment: center;
                 opacity: root.item.enabled ? 1.0 : 0.45;
-
                 HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-
+                    spacing: 8px; alignment: start;
                     Text {
-                        text: root.item.label;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-body;
-                        font-weight: 600;
-                        color: root.warns ? Theme.amber : Theme.text;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
+                        text: root.item.label; font-size: Theme.font-body; font-weight: 600;
+                        color: root.warns ? Theme.amber : Theme.text; vertical-alignment: center; wrap: word-wrap;
                     }
-
                     if root.item.is-caution : StatusPill {
-                        text: "Experimental";
-                        tone: root.warns ? 2 : 0;
-                        bordered: root.warns;
+                        text: "Experimental"; tone: root.warns ? 2 : 0; bordered: root.warns;
                         y: (parent.height - self.height) / 2;
                     }
                 }
-
-                Text {
-                    text: root.item.description;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
+                if root.item.description != "" : Text { text: root.item.description; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
                 if root.item.is-usage-setting : HorizontalLayout {
-                    padding-top: 2px;
-                    alignment: start;
-
-                    FluentButton {
-                        text: "Show exactly what is sent";
-                        variant: "link";
-                        clicked => { root.open-usage-preview(); }
-                    }
+                    padding-top: 2px; alignment: start;
+                    FluentButton { text: "Show exactly what is sent"; variant: "link"; clicked => { root.open-usage-preview(); } }
                 }
             }
 
             if !root.item.is-numeric : HorizontalLayout {
-                spacing: 10px;
-                alignment: end;
-
+                spacing: 10px; alignment: end;
                 Text {
                     text: root.item.checked ? "On" : "Off";
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    font-weight: 600;
+                    font-size: Theme.font-caption; font-weight: 600;
                     color: root.item.checked && root.item.enabled
-                        ? (root.item.is-caution ? Theme.amber : Theme.accent)
-                        : Theme.muted;
+                        ? (root.item.is-caution ? Theme.amber : Theme.accent) : Theme.muted;
                     opacity: root.item.enabled ? 1.0 : 0.45;
-                    vertical-alignment: center;
-                    min-width: 22px;
-                    horizontal-alignment: right;
+                    vertical-alignment: center; min-width: 22px; horizontal-alignment: right;
                 }
-
                 FluentSwitch {
-                    checked: root.item.checked;
-                    enabled: root.item.enabled;
-                    caution: root.item.is-caution;
-                    accessible-name: root.item.label;
-                    y: (parent.height - self.height) / 2;
+                    checked: root.item.checked; enabled: root.item.enabled; caution: root.item.is-caution;
+                    accessible-name: root.item.label; y: (parent.height - self.height) / 2;
                     toggled(_) => { root.toggle(root.item.id-index); }
                 }
             }
 
             if root.item.is-numeric : HorizontalLayout {
-                spacing: 10px;
-                alignment: end;
-
+                spacing: 10px; alignment: end;
                 Rectangle {
-                    height: 28px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: Theme.radius-sm;
-                    background: Theme.subtle;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
+                    height: 28px; y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius-sm; background: Theme.subtle;
+                    border-width: 1px; border-color: Theme.border;
                     HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        alignment: center;
-
+                        padding-left: 10px; padding-right: 10px; alignment: center;
                         Text {
-                            text: root.item.value-text;
-                            font-family: Theme.mono-family;
-                            font-size: Theme.font-caption;
-                            font-weight: 600;
-                            color: Theme.text;
+                            text: root.item.value-text; font-family: Theme.mono-family;
+                            font-size: Theme.font-caption; font-weight: 600; color: Theme.text;
                             vertical-alignment: center;
                         }
                     }
                 }
-
-                VerticalLayout {
-                    alignment: center;
-
-                    FluentButton {
-                        text: "Change";
-                        variant: "secondary";
-                        accessible-label-override: "Change " + root.item.label;
-                        clicked => { root.edit(root.item.id-index); }
-                    }
+                FluentButton {
+                    text: "Change"; variant: "secondary"; height: 32px; y: (parent.height - self.height) / 2;
+                    accessible-label-override: "Change " + root.item.label;
+                    clicked => { root.edit(root.item.id-index); }
                 }
             }
         }
 
-        // Manual update check branch inside "Check for updates automatically"
         if root.item.is-update-setting : VerticalLayout {
             spacing: 10px;
-
             FluentDivider {}
-
             HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-
+                spacing: 10px; alignment: start;
                 FluentButton {
                     compact: true;
                     text: root.update-check-in-progress ? "Checking..." : "Check for updates";
-                    variant: "secondary";
-                    enabled: !root.update-check-in-progress && !root.is-updating;
+                    variant: "secondary"; enabled: !root.update-check-in-progress;
                     clicked => { root.check-for-updates(); }
                 }
-
                 if root.update-check-note != "" : HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-
-                    if root.update-check-tone > 0 : VerticalLayout {
-                        alignment: center;
-
-                        Rectangle {
-                            width: 6px;
-                            height: 6px;
-                            border-radius: 3px;
-                            background: root.update-check-tone == 1
-                                ? Theme.accent
-                                : (root.update-check-tone == 2 ? Theme.green : Theme.amber);
-                        }
+                    spacing: 6px; alignment: start;
+                    if root.update-check-tone > 0 : Rectangle {
+                        width: 6px; height: 6px; border-radius: 3px;
+                        y: (parent.height - self.height) / 2;
+                        background: root.update-check-tone == 1 ? Theme.accent : (root.update-check-tone == 2 ? Theme.green : Theme.amber);
                     }
-
                     Text {
-                        text: root.update-check-note;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        font-weight: 600;
-                        color: root.update-check-tone == 1
-                            ? Theme.accent
-                            : (root.update-check-tone == 2
-                                ? Theme.green
-                                : (root.update-check-tone == 3 ? Theme.amber : Theme.muted));
-                        vertical-alignment: center;
-                        accessible-role: text;
-                        accessible-live-region: polite;
+                        text: root.update-check-note; font-size: Theme.font-caption; font-weight: 600;
+                        color: root.update-check-tone == 1 ? Theme.accent : Theme.tone-color(root.update-check-tone == 3 ? 2 : (root.update-check-tone == 2 ? 1 : 0));
+                        vertical-alignment: center; accessible-role: text; accessible-live-region: polite;
                     }
                 }
             }
@@ -224,98 +136,33 @@ component SettingCard inherits FluentCard {
 component ArchivedFindingsSection inherits VerticalLayout {
     in property <[ArchivedRow]> items;
     in property <bool> show-empty-card: true;
-
     callback show-again(string);
 
     spacing: 8px;
+    SectionHeaderRow { title: "Archived findings"; count: root.items.length > 0 ? root.items.length : -1; }
 
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: start;
-
-        FluentSectionHeader {
-            text: "Archived findings";
-            vertical-alignment: center;
-        }
-
-        if root.items.length > 0 : StatusPill {
-            text: root.items.length + "";
-            tone: 0;
-            y: (parent.height - self.height) / 2;
-        }
+    if root.items.length == 0 && root.show-empty-card : EmptyState {
+        title: "No archived findings.";
+        body: "Findings you archive in Advanced mode are hidden from scan results and listed here so you can restore them anytime.";
     }
-
-    if root.items.length == 0 && root.show-empty-card : FluentCard {
-        card-padding: 14px;
-
-        Text {
-            text: "No archived findings.";
-            font-family: Theme.font-family;
-            font-size: Theme.font-body;
-            font-weight: 600;
-            color: Theme.text;
-        }
-
-        Text {
-            text: "Findings you archive in Advanced mode are hidden from scan results and listed here so you can restore them anytime.";
-            font-family: Theme.font-family;
-            font-size: Theme.font-caption;
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-    }
-
     if root.items.length > 0 : FluentCard {
         card-padding: 10px;
-
         VerticalLayout {
-            spacing: 4px;
-            accessible-role: list;
-            accessible-label: "Archived findings";
-
+            spacing: 4px; accessible-role: list; accessible-label: "Archived findings";
             for item[idx] in root.items : VerticalLayout {
                 spacing: 4px;
-
                 if idx > 0 : FluentDivider {}
-
                 HorizontalLayout {
-                    padding-top: 4px;
-                    padding-bottom: 4px;
-                    padding-left: 4px;
-                    padding-right: 4px;
-                    spacing: 12px;
-                    alignment: space-between;
-
+                    padding: 4px; spacing: 12px; alignment: space-between;
                     VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-
-                        Text {
-                            text: item.title;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            font-weight: 600;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                        }
-
-                        Text {
-                            text: "Archived " + item.archived-at;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                        }
+                        spacing: 2px; horizontal-stretch: 1;
+                        Text { text: item.title; font-size: Theme.font-body; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                        Text { text: "Archived " + item.archived-at; font-size: Theme.font-caption; color: Theme.muted; }
                     }
-
-                    VerticalLayout {
-                        alignment: center;
-
-                        FluentButton {
-                            text: "Show again";
-                            variant: "secondary";
-                            accessible-label-override: "Restore archived finding " + item.title;
-                            clicked => { root.show-again(item.id); }
-                        }
+                    FluentButton {
+                        text: "Show again"; variant: "secondary"; height: 32px; y: (parent.height - self.height) / 2;
+                        accessible-label-override: "Restore archived finding " + item.title;
+                        clicked => { root.show-again(item.id); }
                     }
                 }
             }
@@ -323,10 +170,9 @@ component ArchivedFindingsSection inherits VerticalLayout {
     }
 }
 
-// Settings & Safety view: Windows 11 Left Navigation Rail + scrollable Fluent Setting Cards.
+// Settings & Safety view: left navigation rail + scrollable cards.
 export component SettingsView inherits Rectangle {
     in property <SettingsState> state;
-
     callback select-page(int);
     callback set-theme(int);
     callback toggle-setting(int);
@@ -338,703 +184,253 @@ export component SettingsView inherits Rectangle {
     callback refresh-restore-points();
     callback show-archived-again(string);
     callback request-remove();
-    // Optional OS seam callback wired by app.slint/bridge.rs during integration.
     callback open-log-folder();
-    // The page rail gained or lost the keyboard focus.
     callback rail-focus-changed(bool);
 
     private property <bool> backups-have-focus: false;
-
     background: Theme.canvas;
 
     HorizontalLayout {
         spacing: 0px;
 
-        // Windows 11 Left Navigation Rail (5 pages)
         Rectangle {
-            width: 196px;
-            background: Theme.chrome;
-
+            width: 196px; background: Theme.chrome;
             VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
-                alignment: start;
-
-                VerticalLayout {
-                    spacing: 4px;
-                    accessible-role: tab-list;
-                    accessible-label: "Settings pages";
-
-                    for page-label[idx] in ["Repairs", "Undo changes", "Scans", "Logs", "General"] : nav-item := Rectangle {
-                        private property <bool> active: idx == root.state.active-page;
-
-                        height: 36px;
-                        border-radius: Theme.radius-md;
-                        border-width: nav-focus.has-focus ? 2px : (self.active ? 1px : 0px);
-                        border-color: nav-focus.has-focus ? Theme.accent : Theme.border;
-                        background: self.active
-                            ? Theme.card
-                            : (nav-touch.has-hover ? Theme.hover : Colors.transparent);
-
-                        animate background { duration: Theme.anim-fast; }
-
-                        nav-focus := FocusScope {
-                            enabled: !Theme.modal-open;
-                            accessible-role: tab;
-                            accessible-label: page-label;
-                            accessible-item-selectable: true;
-                            accessible-item-selected: nav-item.active;
-                            accessible-action-default => { root.select-page(idx); }
-
-                            changed has-focus => { root.rail-focus-changed(self.has-focus); }
-
-                            key-pressed(event) => {
-                                if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
-                                    root.select-page(idx);
-                                    accept
-                                } else {
-                                    reject
-                                }
-                            }
-                        }
-
-                        nav-touch := TouchArea {
-                            enabled: !Theme.modal-open;
-                            mouse-cursor: pointer;
-                            clicked => { root.select-page(idx); }
-                        }
-
-                        // Active Petrol/Teal left rail accent bar (height/opacity only)
-                        Rectangle {
-                            x: 3px;
-                            y: (parent.height - self.height) / 2;
-                            width: 3px;
-                            height: nav-item.active ? 18px : 0px;
-                            border-radius: 1.5px;
-                            background: Theme.accent;
-                            opacity: nav-item.active ? 1.0 : 0.0;
-
-                            animate height { duration: Theme.anim-normal; easing: ease-out; }
-                            animate opacity { duration: Theme.anim-fast; }
-                        }
-
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 10px;
-                            spacing: 6px;
-                            alignment: space-between;
-
-                            Text {
-                                text: page-label;
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-body;
-                                font-weight: nav-item.active ? 600 : 400;
-                                color: nav-item.active ? Theme.text : Theme.muted;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-
-                        }
-                    }
+                padding: 12px; spacing: 4px; alignment: start;
+                accessible-role: tab-list; accessible-label: "Settings pages";
+                for page-label[idx] in ["Repairs", "Undo changes", "Scans", "Logs", "General"] : NavTabItem {
+                    label: page-label; selected: idx == root.state.active-page; show-left-bar: true;
+                    clicked => { root.select-page(idx); }
+                    focus-changed(f) => { root.rail-focus-changed(f); }
                 }
             }
         }
+        Rectangle { width: 1px; background: Theme.border; }
 
-        // Subtle vertical divider between rail and content
-        Rectangle {
-            width: 1px;
-            background: Theme.border;
-        }
-
-        // Right scrollable column of Windows 11 Fluent Setting Cards
         page-scroll := ScrollArea {
             private property <int> page: root.state.active-page;
-
-            // Every page starts at its heading.
             changed page => { self.content-y = 0px; }
-            horizontal-stretch: 1;
-            vertical-stretch: 1;
+            horizontal-stretch: 1; vertical-stretch: 1;
 
             VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-                alignment: start;
+                padding: 20px; spacing: 12px; alignment: start;
 
-                // Page heading
                 VerticalLayout {
-                    spacing: 4px;
-                    padding-bottom: 4px;
-
+                    spacing: 4px; padding-bottom: 4px;
                     Text {
-                        text: root.state.page-title;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-title;
-                        font-weight: 600;
-                        color: Theme.text;
-                        accessible-role: text;
-                        accessible-label: root.state.page-title;
+                        text: root.state.page-title; font-size: Theme.font-title; font-weight: 600;
+                        color: Theme.text; accessible-role: text; accessible-label: root.state.page-title;
                     }
-
-                    Text {
-                        text: root.state.page-summary;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-body;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
+                    Text { text: root.state.page-summary; font-size: Theme.font-body; color: Theme.muted; wrap: word-wrap; }
                 }
 
-                // General page: Appearance selector card (System / Light / Dark)
                 if root.state.active-page == 4 : FluentCard {
                     card-padding: 14px;
-
                     HorizontalLayout {
-                        alignment: space-between;
-                        spacing: 16px;
-
+                        alignment: space-between; spacing: 16px;
                         VerticalLayout {
-                            spacing: 3px;
-                            horizontal-stretch: 1;
-                            alignment: center;
-
-                            Text {
-                                text: "Appearance";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-body;
-                                font-weight: 600;
-                                color: Theme.text;
-                            }
-
-                            Text {
-                                text: "Follow Windows light or dark mode, or choose a theme directly.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
+                            spacing: 3px; horizontal-stretch: 1; alignment: center;
+                            Text { text: "Appearance"; font-size: Theme.font-body; font-weight: 600; color: Theme.text; }
+                            Text { text: "Follow Windows or pick a theme"; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
                         }
-
                         FluentSegmentedControl {
-                            options: ["System", "Light", "Dark"];
-                            icons: ["monitor", "sun", "moon"];
-                            selected-index: root.state.theme-index;
-                            y: (parent.height - self.height) / 2;
+                            options: ["System", "Light", "Dark"]; icons: ["monitor", "sun", "moon"];
+                            selected-index: root.state.theme-index; y: (parent.height - self.height) / 2;
                             selected(idx) => { root.set-theme(idx); }
                         }
                     }
                 }
 
-                // Active page setting cards (Repairs, Scans, Logs, General)
                 for row in root.state.settings : SettingCard {
                     item: row;
                     update-check-in-progress: root.state.update-check-in-progress;
                     update-check-note: root.state.update-check-note;
                     update-check-tone: root.state.update-check-tone;
-                    is-updating: root.state.is-updating;
                     toggle(id) => { root.toggle-setting(id); }
                     edit(id) => { root.edit-setting(id); }
                     check-for-updates => { root.check-for-updates(); }
                     open-usage-preview => { root.open-usage-preview(); }
                 }
 
-                // Page 0 (Repairs): Safety & dry-run guidance card
-                if root.state.active-page == 0 : Rectangle {
-                    border-radius: Theme.radius-lg;
-                    background: Theme.info-bg;
-                    border-width: 1px;
-                    border-color: Theme.info-border;
-
-                    HorizontalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-
-                        Rectangle {
-                            width: 3px;
-                            border-radius: 1.5px;
-                            background: Theme.accent;
-                        }
-
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-
-                            Text {
-                                text: "Safety net & simulation";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                font-weight: 600;
-                                color: Theme.text;
-                            }
-
-                            Text {
-                                text: "Scans are always read-only. In Advanced mode (F7), press D to simulate repairs and preview changes without modifying Windows.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                        }
+                if root.state.active-page == 0 : CalloutBox {
+                    tone: 4; accent-bar: true; inset-bar: true; box-padding: 12px; content-spacing: 2px; radius: Theme.radius-lg;
+                    Text { text: "Safety net & simulation"; font-size: Theme.font-caption; font-weight: 600; color: Theme.text; }
+                    Text {
+                        text: "Scans are read-only. Press F7 → D to simulate repairs without changes.";
+                        font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
                     }
                 }
 
-                // Page 1 (Undo changes): Registry Backups, restore points, and Archived Findings
                 if root.state.active-page == 1 : VerticalLayout {
                     spacing: 16px;
 
-                    // Registry Backups section
                     VerticalLayout {
                         spacing: 8px;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: space-between;
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-
-                                FluentSectionHeader {
-                                    text: "Registry backups";
-                                    vertical-alignment: center;
-                                }
-
-                                if root.state.backups.length > 0 : StatusPill {
-                                    text: root.state.backups.length + "";
-                                    tone: 0;
-                                    y: (parent.height - self.height) / 2;
-                                }
-
-                                if (root.state.backups-focused || root.backups-have-focus) && root.state.backups.length > 0 : Text {
-                                    text: "Choose with the arrow keys";
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.muted;
-                                    vertical-alignment: center;
-                                }
-                            }
-
+                        SectionHeaderRow {
+                            title: "Registry backups";
+                            count: root.state.backups.length > 0 ? root.state.backups.length : -1;
                             FluentButton {
-                                text: "Restore selected";
-                                shortcut: "U";
+                                text: "Restore selected"; shortcut: "U";
                                 variant: root.state.backups.length > 0 ? "primary" : "secondary";
                                 enabled: root.state.backups.length > 0 && !root.state.is-busy;
                                 clicked => { root.restore-backup(); }
                             }
                         }
 
-                        if root.state.backups.length == 0 : FluentCard {
-                            card-padding: 14px;
-
-                            Text {
-                                text: "No registry backups yet.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-body;
-                                font-weight: 600;
-                                color: Theme.text;
-                            }
-
-                            Text {
-                                text: "When WinMedic repairs a registry setting, it exports a .reg backup first so you can roll it back here.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
+                        if root.state.backups.length == 0 : EmptyState {
+                            title: "No registry backups yet.";
+                            body: "When WinMedic repairs a registry setting, it exports a .reg backup first so you can roll it back here.";
                         }
-
                         if root.state.backups.length > 0 : FluentCard {
                             card-padding: 8px;
-                            border-color: root.state.backups-focused || root.backups-have-focus
-                                ? Theme.accent
-                                : Theme.border;
-
+                            border-color: root.state.backups-focused || root.backups-have-focus ? Theme.accent : Theme.border;
                             Rectangle {
-                                // One Tab stop for the list; the arrow keys choose in it.
                                 FocusScope {
                                     enabled: !Theme.modal-open;
                                     changed has-focus => { root.backups-have-focus = self.has-focus; }
-
                                     key-pressed(event) => {
                                         if (event.text == Key.UpArrow) {
-                                            root.select-backup(Math.max(0, root.state.selected-backup - 1));
-                                            accept
+                                            root.select-backup(Math.max(0, root.state.selected-backup - 1)); accept
                                         } else if (event.text == Key.DownArrow) {
-                                            root.select-backup(Math.min(
-                                                root.state.backups.length - 1,
-                                                root.state.selected-backup + 1
-                                            ));
-                                            accept
+                                            root.select-backup(Math.min(root.state.backups.length - 1, root.state.selected-backup + 1)); accept
                                         } else if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
-                                            if (!root.state.is-busy) {
-                                                root.restore-backup();
+                                            if (!root.state.is-busy) { root.restore-backup(); } accept
+                                        } else { reject }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 4px; accessible-role: list; accessible-label: "Registry backups";
+                                    for backup in root.state.backups : Rectangle {
+                                        private property <bool> current: backup.selected;
+                                        changed current => {
+                                            if (self.current) {
+                                                let top = self.absolute-position.y - page-scroll.absolute-position.y;
+                                                if (top < 0px) { page-scroll.content-y -= top - 8px; }
+                                                else if (top + self.height > page-scroll.visible-height) {
+                                                    page-scroll.content-y -= top + self.height - page-scroll.visible-height + 8px;
+                                                }
                                             }
-                                            accept
-                                        } else {
-                                            reject
+                                        }
+                                        border-radius: Theme.radius-md;
+                                        background: backup.selected ? Theme.selected : (bk-touch.has-hover ? Theme.hover : Colors.transparent);
+                                        border-width: backup.selected ? 1px : 0px; border-color: Theme.accent;
+                                        animate background { duration: Theme.anim-fast; }
+                                        accessible-role: list-item;
+                                        accessible-label: backup.description + " (" + backup.timestamp + ")";
+                                        accessible-item-selectable: true; accessible-item-selected: backup.selected;
+                                        accessible-action-default => { root.select-backup(backup.position); }
+                                        bk-touch := TouchArea { mouse-cursor: pointer; clicked => { root.select-backup(backup.position); } }
+                                        HorizontalLayout {
+                                            padding-left: 10px; padding-right: 10px; padding-top: 8px; padding-bottom: 8px;
+                                            spacing: 12px; alignment: space-between;
+                                            VerticalLayout {
+                                                spacing: 2px; horizontal-stretch: 1;
+                                                Text { text: backup.description; font-size: Theme.font-body; font-weight: 600; color: Theme.text; overflow: elide; }
+                                                Text { text: backup.key-path; font-family: Theme.mono-family; font-size: Theme.font-caption; color: Theme.muted; overflow: elide; }
+                                            }
+                                            Text { text: backup.timestamp; font-family: Theme.mono-family; font-size: Theme.font-caption; color: Theme.muted; vertical-alignment: center; }
                                         }
                                     }
                                 }
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                accessible-role: list;
-                                accessible-label: "Registry backups";
-
-                                for backup in root.state.backups : Rectangle {
-                                    // The page follows the selection.
-                                    private property <bool> current: backup.selected;
-                                    changed current => {
-                                        if (self.current) {
-                                            let top = self.absolute-position.y - page-scroll.absolute-position.y;
-                                            if (top < 0px) {
-                                                page-scroll.content-y -= top - 8px;
-                                            } else if (top + self.height > page-scroll.visible-height) {
-                                                page-scroll.content-y -= top + self.height - page-scroll.visible-height + 8px;
-                                            }
-                                        }
-                                    }
-
-                                    border-radius: Theme.radius-md;
-                                    background: backup.selected
-                                        ? Theme.selected
-                                        : (bk-touch.has-hover ? Theme.hover : Colors.transparent);
-                                    border-width: backup.selected ? 1px : 0px;
-                                    border-color: Theme.accent;
-
-                                    animate background { duration: Theme.anim-fast; }
-
-                                    accessible-role: list-item;
-                                    accessible-label: backup.description + " (" + backup.timestamp + ")";
-                                    accessible-item-selectable: true;
-                                    accessible-item-selected: backup.selected;
-                                    accessible-action-default => { root.select-backup(backup.position); }
-
-                                    bk-touch := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.select-backup(backup.position); }
-                                    }
-
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        padding-top: 8px;
-                                        padding-bottom: 8px;
-                                        spacing: 12px;
-                                        alignment: space-between;
-
-                                        VerticalLayout {
-                                            spacing: 2px;
-                                            horizontal-stretch: 1;
-
-                                            Text {
-                                                text: backup.description;
-                                                font-family: Theme.font-family;
-                                                font-size: Theme.font-body;
-                                                font-weight: 600;
-                                                color: Theme.text;
-                                                overflow: elide;
-                                            }
-
-                                            Text {
-                                                text: backup.key-path;
-                                                font-family: Theme.mono-family;
-                                                font-size: Theme.font-caption;
-                                                color: Theme.muted;
-                                                overflow: elide;
-                                            }
-                                        }
-
-                                        Text {
-                                            text: backup.timestamp;
-                                            font-family: Theme.mono-family;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.muted;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                            }
                             }
                         }
                     }
 
-                    // Windows restore points section
                     VerticalLayout {
                         spacing: 8px;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: space-between;
-
-                            FluentSectionHeader {
-                                text: "Windows restore points";
-                                vertical-alignment: center;
-                            }
-
+                        SectionHeaderRow {
+                            title: "Windows restore points";
                             FluentButton {
                                 text: root.state.restore-points-loading ? "Refreshing..." : "Refresh";
-                                shortcut: "R";
-                                variant: "secondary";
+                                shortcut: "R"; variant: "secondary";
                                 enabled: !root.state.restore-points-loading && !root.state.is-busy;
                                 clicked => { root.refresh-restore-points(); }
                             }
                         }
-
                         if root.state.restore-points-loading : FluentCard {
                             card-padding: 14px;
-
-                            Text {
-                                text: "Asking Windows for its restore points...";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                            }
-
-                            FluentProgressBar {
-                                indeterminate: true;
-                                bar-height: 4px;
-                            }
+                            Text { text: "Asking Windows for its restore points..."; font-size: Theme.font-caption; color: Theme.muted; }
+                            FluentProgressBar { indeterminate: true; bar-height: 4px; }
                         }
-
-                        if !root.state.restore-points-loading && root.state.restore-points.length == 0 : FluentCard {
-                            card-padding: 14px;
-
-                            Text {
-                                text: "No System Restore points found.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-body;
-                                font-weight: 600;
-                                color: Theme.text;
-                            }
-
-                            Text {
-                                text: "Windows creates restore points only while System Protection is turned on for the system drive.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
+                        if !root.state.restore-points-loading && root.state.restore-points.length == 0 : EmptyState {
+                            title: "No System Restore points found.";
+                            body: "Windows creates restore points only while System Protection is turned on for the system drive.";
                         }
-
                         if !root.state.restore-points-loading && root.state.restore-points.length > 0 : FluentCard {
                             card-padding: 12px;
-
                             VerticalLayout {
-                                spacing: 6px;
-                                accessible-role: list;
-                                accessible-label: "System Restore points";
-
+                                spacing: 6px; accessible-role: list; accessible-label: "System Restore points";
                                 for rp[idx] in root.state.restore-points : VerticalLayout {
                                     spacing: 6px;
-
                                     if idx > 0 : FluentDivider {}
-
                                     HorizontalLayout {
                                         spacing: 8px;
-
-                                        Rectangle {
-                                            width: 6px;
-                                            height: 6px;
-                                            border-radius: 3px;
-                                            y: (parent.height - self.height) / 2;
-                                            background: Theme.accent;
-                                        }
-
-                                        Text {
-                                            text: rp;
-                                            font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text;
-                                            wrap: word-wrap;
-                                            horizontal-stretch: 1;
-                                        }
+                                        Rectangle { width: 6px; height: 6px; border-radius: 3px; y: (parent.height - self.height) / 2; background: Theme.accent; }
+                                        Text { text: rp; font-size: Theme.font-caption; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Archived findings list with unarchive / restore actions
-                    ArchivedFindingsSection {
-                        items: root.state.archived;
-                        show-empty-card: true;
-                        show-again(id) => { root.show-archived-again(id); }
-                    }
+                    ArchivedFindingsSection { items: root.state.archived; show-empty-card: true; show-again(id) => { root.show-archived-again(id); } }
                 }
 
-                // Page 2 (Scans): Show archived findings below scan preferences when any exist
                 if root.state.active-page == 2 && root.state.archived.length > 0 : ArchivedFindingsSection {
-                    items: root.state.archived;
-                    show-empty-card: false;
-                    show-again(id) => { root.show-archived-again(id); }
+                    items: root.state.archived; show-empty-card: false; show-again(id) => { root.show-archived-again(id); }
                 }
 
-                // Page 3 (Logs): Log folder card + Recent activity entries
                 if root.state.active-page == 3 : VerticalLayout {
                     spacing: 14px;
-
-                    // Log folder card
                     FluentCard {
                         card-padding: 14px;
-
                         HorizontalLayout {
-                            spacing: 12px;
-                            alignment: space-between;
-
+                            spacing: 12px; alignment: space-between;
                             VerticalLayout {
-                                spacing: 4px;
-                                horizontal-stretch: 1;
-
-                                Text {
-                                    text: "Log folder";
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-body;
-                                    font-weight: 600;
-                                    color: Theme.text;
-                                }
-
-                                Rectangle {
-                                    border-radius: Theme.radius-sm;
-                                    background: Theme.log-bg;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        padding-top: 6px;
-                                        padding-bottom: 6px;
-
-                                        Text {
-                                            text: root.state.log-folder;
-                                            font-family: Theme.mono-family;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.text;
-                                            overflow: elide;
-                                            horizontal-stretch: 1;
-                                        }
-                                    }
-                                }
+                                spacing: 4px; horizontal-stretch: 1;
+                                Text { text: "Log folder"; font-size: Theme.font-body; font-weight: 600; color: Theme.text; }
+                                MonoBox { text: root.state.log-folder; single-line: true; }
                             }
-
-                            VerticalLayout {
-                                alignment: center;
-
-                                FluentButton {
-                                    text: "Open log folder";
-                                    variant: "secondary";
-                                    enabled: root.state.log-folder != "" && root.state.log-folder != "Not recorded";
-                                    clicked => { root.open-log-folder(); }
-                                }
+                            FluentButton {
+                                text: "Open log folder"; variant: "secondary"; height: 32px; y: (parent.height - self.height) / 2;
+                                enabled: root.state.log-folder != "" && root.state.log-folder != "Not recorded";
+                                clicked => { root.open-log-folder(); }
                             }
                         }
                     }
-
-                    // Activity log entries
                     VerticalLayout {
                         spacing: 8px;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-
-                            FluentSectionHeader {
-                                text: "Recent activity";
-                                vertical-alignment: center;
-                            }
-
-                            if root.state.audit-entries.length > 0 : StatusPill {
-                                text: root.state.audit-entries.length + "";
-                                tone: 0;
-                                y: (parent.height - self.height) / 2;
-                            }
+                        SectionHeaderRow { title: "Recent activity"; count: root.state.audit-entries.length > 0 ? root.state.audit-entries.length : -1; }
+                        if root.state.audit-entries.length == 0 : EmptyState {
+                            title: "No activity recorded yet.";
+                            body: "Completed scans, repairs, and registry rollbacks are listed here.";
                         }
-
-                        if root.state.audit-entries.length == 0 : FluentCard {
-                            card-padding: 14px;
-
-                            Text {
-                                text: "No activity recorded yet.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-body;
-                                font-weight: 600;
-                                color: Theme.text;
-                            }
-
-                            Text {
-                                text: "Completed scans, repairs, and registry rollbacks are listed here.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                        }
-
                         if root.state.audit-entries.length > 0 : FluentCard {
                             card-padding: 10px;
-
                             VerticalLayout {
-                                spacing: 6px;
-                                accessible-role: list;
-                                accessible-label: "Recent activity log";
-
+                                spacing: 6px; accessible-role: list; accessible-label: "Recent activity log";
                                 for entry[idx] in root.state.audit-entries : VerticalLayout {
                                     spacing: 6px;
-
                                     if idx > 0 : FluentDivider {}
-
                                     VerticalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
-                                        padding-top: 2px;
-                                        padding-bottom: 2px;
-                                        spacing: 3px;
-
+                                        padding-left: 4px; padding-right: 4px; padding-top: 2px; padding-bottom: 2px; spacing: 3px;
                                         HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: space-between;
-
+                                            spacing: 8px; alignment: space-between;
                                             HorizontalLayout {
-                                                spacing: 8px;
-                                                horizontal-stretch: 1;
-
+                                                spacing: 8px; horizontal-stretch: 1;
                                                 StatusPill {
                                                     text: entry.status;
-                                                    // Map AuditRow status_tone (0=muted, 1=green, 2=red)
-                                                    // to StatusPill tone (0=muted, 1=green, 3=red).
                                                     tone: entry.status-tone == 2 ? 3 : entry.status-tone;
                                                     y: (parent.height - self.height) / 2;
                                                 }
-
                                                 Text {
-                                                    text: entry.title;
-                                                    font-family: Theme.font-family;
-                                                    font-size: Theme.font-body;
-                                                    font-weight: 600;
-                                                    color: Theme.text;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                    horizontal-stretch: 1;
+                                                    text: entry.title; font-size: Theme.font-body; font-weight: 600;
+                                                    color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                                                 }
                                             }
-
-                                            Text {
-                                                text: entry.timestamp;
-                                                font-family: Theme.mono-family;
-                                                font-size: Theme.font-caption;
-                                                color: Theme.muted;
-                                                vertical-alignment: center;
-                                            }
+                                            Text { text: entry.timestamp; font-family: Theme.mono-family; font-size: Theme.font-caption; color: Theme.muted; vertical-alignment: center; }
                                         }
-
-                                        if entry.details != "" : Text {
-                                            text: entry.details;
-                                            font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.muted;
-                                            wrap: word-wrap;
-                                        }
+                                        if entry.details != "" : Text { text: entry.details; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
                                     }
                                 }
                             }
@@ -1042,59 +438,22 @@ export component SettingsView inherits Rectangle {
                     }
                 }
 
-                // Page 4 (General): Red Danger Card for removing WinMedic
-                if root.state.active-page == 4 : Rectangle {
-                    border-radius: Theme.radius-lg;
-                    background: Theme.danger-bg;
-                    border-width: 1px;
-                    border-color: Theme.danger-border;
-
+                if root.state.active-page == 4 : CalloutBox {
+                    tone: 3; accent-bar: true; bar-width: 4px; box-padding: 14px; radius: Theme.radius-lg;
                     HorizontalLayout {
-                        spacing: 0px;
-
-                        Rectangle {
-                            width: 4px;
-                            border-radius: 2px;
-                            background: Theme.danger;
+                        spacing: 16px; alignment: space-between;
+                        VerticalLayout {
+                            spacing: 4px; horizontal-stretch: 1;
+                            Text { text: "Remove WinMedic"; font-size: Theme.font-body; font-weight: 600; color: Theme.red; }
+                            Text {
+                                text: "Removes WinMedic's data folder, registry backups, and legacy tasks. Delete the .exe yourself (or via WinGet/Chocolatey); Windows restore points stay.";
+                                font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
+                            }
                         }
-
-                        HorizontalLayout {
-                            horizontal-stretch: 1;
-                            padding: 14px;
-                            spacing: 16px;
-                            alignment: space-between;
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                horizontal-stretch: 1;
-
-                                Text {
-                                    text: "Remove WinMedic from this PC";
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-body;
-                                    font-weight: 600;
-                                    color: Theme.red;
-                                }
-
-                                Text {
-                                    text: "Deletes WinMedic and everything it keeps on this PC: the program, settings, logs, reports, and registry backups. Windows restore points stay.";
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-caption;
-                                    color: Theme.muted;
-                                    wrap: word-wrap;
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-
-                                FluentButton {
-                                    text: "Remove WinMedic from this PC";
-                                    variant: "danger";
-                                    enabled: !root.state.is-busy;
-                                    clicked => { root.request-remove(); }
-                                }
-                            }
+                        FluentButton {
+                            text: "Remove WinMedic"; variant: "danger"; height: 32px;
+                            y: (parent.height - self.height) / 2; enabled: !root.state.is-busy;
+                            clicked => { root.request-remove(); }
                         }
                     }
                 }

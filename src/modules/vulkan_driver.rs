@@ -1,27 +1,4 @@
 //! Khronos Vulkan ICD driver health and stale registry cleanup.
-//!
-//! Windows' Vulkan loader reads registered Installable Client Drivers (ICDs)
-//! from two registry keys:
-//! - `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (64-bit)
-//! - `HKLM\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers` (32-bit / WOW64)
-//!
-//! Per the Khronos Vulkan Loader specification, each value name is the full
-//! path to an ICD `.json` manifest and its `REG_DWORD` data is `0` when
-//! active; any non-zero DWORD disables the entry and is ignored here.
-//!
-//! When an active entry's `.json` manifest or the `ICD.library_path` DLL it
-//! references is provably missing on a local fixed drive, we cross-check
-//! connected graphics adapters' driver keys (`VulkanDriverName`,
-//! `VulkanDriverNameWow`, and active DriverStore package folders):
-//! - If the broken entry belongs to an active GPU's driver package, emit an
-//!   advice-only finding advising a clean GPU driver reinstall.
-//! - If it is a dead leftover from an uninstalled/old GPU driver, offer a
-//!   `RiskScore::High` (unticked) cleanup repair that backs up the value via
-//!   [`SafeRegistry`], deletes the registry value, and verifies removal by
-//!   reading it back.
-//!
-//! Entries on network shares, removable/mapped drives, or inaccessible/locked
-//! volumes are never flagged.
 
 use crate::engine::issue::{
     BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
@@ -38,24 +15,13 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// 64-bit Khronos Vulkan ICD registry key.
 pub const VULKAN_DRIVERS_KEY_X64: &str = r"HKLM\SOFTWARE\Khronos\Vulkan\Drivers";
-/// 32-bit (WOW64) Khronos Vulkan ICD registry key.
 pub const VULKAN_DRIVERS_KEY_X86: &str = r"HKLM\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers";
-
-/// Finding ID prefix for dead/orphaned Khronos Vulkan ICD entries (repairable).
 pub const ORPHAN_ID_PREFIX: &str = "dev_vulkan_orphan_";
-/// Finding ID prefix for broken Vulkan drivers belonging to an active GPU (advice-only).
 pub const ACTIVE_ID_PREFIX: &str = "dev_vulkan_driver_";
-
 pub const VULKAN_NOT_CHECKED: &str = "Vulkan ICD driver entries were not checked: the Khronos Vulkan or GPU driver registry keys could not be read.";
-
-/// Setup class GUID of Windows display adapters (same as `opengl_driver`).
 const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
 const CLASS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
-
-/// Registry values in a display adapter's driver key that hold DriverStore
-/// package paths.
 const GPU_PATH_VALUES: &[&str] = &[
     "VulkanDriverName",
     "VulkanDriverNameWow",
@@ -69,79 +35,51 @@ const GPU_PATH_VALUES: &[&str] = &[
     "OpenGLVendorNameWow",
 ];
 
-/// Architecture view of a Khronos Vulkan `Drivers` key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VulkanArch {
     X64,
     X86,
 }
-
 impl VulkanArch {
     pub fn key(self) -> &'static str {
-        match self {
-            Self::X64 => VULKAN_DRIVERS_KEY_X64,
-            Self::X86 => VULKAN_DRIVERS_KEY_X86,
-        }
+        [VULKAN_DRIVERS_KEY_X64, VULKAN_DRIVERS_KEY_X86][self as usize]
     }
-
     pub fn label(self) -> &'static str {
-        match self {
-            Self::X64 => "64-bit",
-            Self::X86 => "32-bit",
-        }
+        ["64-bit", "32-bit"][self as usize]
     }
-
     fn id_tag(self) -> &'static str {
-        match self {
-            Self::X64 => "x64",
-            Self::X86 => "x86",
-        }
+        ["x64", "x86"][self as usize]
     }
-
-    fn system_dir_name(self) -> &'static str {
-        match self {
-            Self::X64 => "System32",
-            Self::X86 => "SysWOW64",
-        }
+    fn sys_dir(self) -> &'static str {
+        ["System32", "SysWOW64"][self as usize]
     }
 }
 
-/// Result of probing a file on disk without confusing volume/access errors
-/// with a genuinely missing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCheck {
     Present,
     Missing,
     Inaccessible,
 }
-
-/// Injectable filesystem seam so tests inspect temp dirs or simulated
-/// inaccessible volumes with zero host OS side effects.
 pub trait VulkanFs: Send + Sync {
     fn check_file(&self, path: &Path) -> FileCheck;
     fn read_to_string(&self, path: &Path) -> Result<String, String>;
 }
-
-/// Production [`VulkanFs`] using `Path::try_exists` (so locked/damaged volumes
-/// return [`FileCheck::Inaccessible`], never [`FileCheck::Missing`]).
 #[derive(Debug, Default)]
 pub struct RealVulkanFs;
-
 impl VulkanFs for RealVulkanFs {
-    fn check_file(&self, path: &Path) -> FileCheck {
-        match path.try_exists() {
+    fn check_file(&self, p: &Path) -> FileCheck {
+        match p.try_exists() {
             Ok(true) => FileCheck::Present,
             Ok(false) => FileCheck::Missing,
             Err(_) => FileCheck::Inaccessible,
         }
     }
-
-    fn read_to_string(&self, path: &Path) -> Result<String, String> {
-        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+    fn read_to_string(&self, p: &Path) -> Result<String, String> {
+        std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
     }
 }
 
-/// Host environment dependencies injected into Vulkan ICD scanning and repair.
 #[derive(Clone)]
 pub struct VulkanEnv {
     pub drive_type: DriveTypeSource,
@@ -149,20 +87,10 @@ pub struct VulkanEnv {
     pub fs: Arc<dyn VulkanFs>,
     registry: Option<Arc<dyn RegistryStore>>,
 }
-
 impl VulkanEnv {
-    /// Environment backed by this Windows PC's real drive table, `%SystemRoot%`,
-    /// and filesystem.
     pub fn for_this_pc() -> Self {
-        Self {
-            drive_type: real_drive_type(),
-            windows_root: windows_root(),
-            fs: Arc::new(RealVulkanFs),
-            registry: None,
-        }
+        Self::custom(real_drive_type(), windows_root(), Arc::new(RealVulkanFs))
     }
-
-    /// Construct a custom environment for deterministic tests.
     pub fn custom(
         drive_type: DriveTypeSource,
         windows_root: PathBuf,
@@ -175,49 +103,36 @@ impl VulkanEnv {
             registry: None,
         }
     }
-
-    /// Inject a custom [`RegistryStore`] (for tests exercising native UTF-16
-    /// registry reads, WOW64 views, and read-back verification without
-    /// touching host HKLM).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = Some(registry);
         self
     }
-
-    /// Resolve the [`SafeRegistry`] to use for Vulkan operations: prefers an
-    /// explicit override attached to [`VulkanEnv`], otherwise uses `fallback`.
-    fn safe_registry(&self, fallback: &SafeRegistry) -> SafeRegistry {
-        match &self.registry {
-            Some(store) => SafeRegistry::new(Arc::clone(store))
-                .with_backup_dir(fallback.backup_dir().to_path_buf())
-                .with_auto_backup(fallback.auto_backup()),
-            None => fallback.clone(),
-        }
+    fn safe_reg(&self, fb: &SafeRegistry) -> SafeRegistry {
+        self.registry.as_ref().map_or_else(
+            || fb.clone(),
+            |s| {
+                SafeRegistry::new(Arc::clone(s))
+                    .with_backup_dir(fb.backup_dir().into())
+                    .with_auto_backup(fb.auto_backup())
+            },
+        )
     }
 }
 
-/// Why an active Khronos Vulkan ICD registry entry is broken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokenReason {
-    /// The registered `.json` manifest file does not exist on a fixed drive.
     ManifestMissing,
-    /// The `.json` manifest exists, but its `ICD.library_path` DLL does not
-    /// exist on a fixed drive.
     LibraryMissing {
         library_path_raw: String,
         resolved_path: PathBuf,
     },
 }
-
-/// One broken active Khronos Vulkan ICD entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokenVulkanIcd {
     pub arch: VulkanArch,
-    /// Exact registry value name (the manifest path as stored in the registry).
     pub manifest_path: String,
     pub reason: BrokenReason,
 }
-
 impl BrokenVulkanIcd {
     pub fn manifest_file_name(&self) -> &str {
         self.manifest_path
@@ -225,18 +140,14 @@ impl BrokenVulkanIcd {
             .next()
             .unwrap_or(&self.manifest_path)
     }
-
     pub fn orphan_issue_id(&self) -> String {
         orphan_issue_id(self.arch, &self.manifest_path)
     }
 }
 
-pub fn orphan_issue_id(arch: VulkanArch, manifest_path: &str) -> String {
-    let file = manifest_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(manifest_path);
-    let file_slug: String = file
+pub fn orphan_issue_id(arch: VulkanArch, path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let slug: String = file
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -246,259 +157,176 @@ pub fn orphan_issue_id(arch: VulkanArch, manifest_path: &str) -> String {
             }
         })
         .collect();
-    let digest = Sha256::digest(manifest_path.to_lowercase().as_bytes());
-    let short_hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!(
-        "{ORPHAN_ID_PREFIX}{}_{file_slug}_{short_hash}",
-        arch.id_tag()
-    )
+    let hash: String = Sha256::digest(path.to_lowercase().as_bytes())[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{ORPHAN_ID_PREFIX}{}_{slug}_{hash}", arch.id_tag())
 }
-
 pub fn active_gpu_issue_id(card: &PnpDevice) -> String {
     format!("{ACTIVE_ID_PREFIX}{}", slug(&card.instance_id))
 }
-
-/// Parse the `ICD.library_path` string from a Khronos Vulkan ICD JSON manifest.
 pub fn parse_icd_library_path(json_text: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(json_text).ok()?;
-    let raw = value
-        .get("ICD")
-        .and_then(|icd| icd.get("library_path"))
-        .and_then(|lp| lp.as_str())?
-        .trim();
-    (!raw.is_empty()).then(|| raw.to_string())
+    let raw = serde_json::from_str::<serde_json::Value>(json_text)
+        .ok()?
+        .get("ICD")?
+        .get("library_path")?
+        .as_str()?
+        .trim()
+        .to_string();
+    (!raw.is_empty()).then_some(raw)
 }
 
-/// Normalize a Windows path lexically (collapsing `.` and `..` components) so
-/// relative paths like `C:\Dir\.\amdvlk64.dll` or `C:\Dir\sub\..\amdvlk64.dll`
-/// compare and display cleanly without touching the filesystem.
-fn normalize_lexical(path: &Path) -> PathBuf {
+fn norm_lex(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
+    for c in path.components() {
+        match c {
             Component::CurDir => {}
             Component::ParentDir => {
                 if !out.pop() {
-                    out.push(comp.as_os_str());
+                    out.push(c.as_os_str());
                 }
             }
-            other => out.push(other.as_os_str()),
+            x => out.push(x.as_os_str()),
         }
     }
     out
 }
-
-fn path_has_unjudgeable_chars(raw: &str) -> bool {
+fn bad_chars(raw: &str) -> bool {
     raw.contains(['%', '?', '\0'])
 }
-
-/// Whether a relative path inside `<SystemRoot>\System32` is exempt from
-/// Windows WOW64 file-system redirection.
-///
-/// Per Microsoft's WOW64 File System Redirector rules, 32-bit processes
-/// accessing `%windir%\System32` are redirected to `SysWOW64` except for these
-/// shared subdirectories (notably `DriverStore`, where DCH 32-bit and 64-bit
-/// GPU drivers both live).
-fn is_wow64_exempt_system32_subpath(rest: &[&std::ffi::OsStr]) -> bool {
-    let Some(first) = rest.first().and_then(|s| s.to_str()) else {
+/// Shared `System32` subdirectories exempt from WOW64 redirection.
+fn wow64_exempt(rest: &[&std::ffi::OsStr]) -> bool {
+    let Some(f) = rest.first().and_then(|s| s.to_str()) else {
         return false;
     };
-    if first.eq_ignore_ascii_case("driverstore")
-        || first.eq_ignore_ascii_case("catroot")
-        || first.eq_ignore_ascii_case("catroot2")
-        || first.eq_ignore_ascii_case("logfiles")
-        || first.eq_ignore_ascii_case("spool")
-    {
-        return true;
-    }
-    first.eq_ignore_ascii_case("drivers")
-        && rest
-            .get(1)
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("etc"))
+    ["driverstore", "catroot", "catroot2", "logfiles", "spool"]
+        .iter()
+        .any(|e| f.eq_ignore_ascii_case(e))
+        || (f.eq_ignore_ascii_case("drivers")
+            && rest
+                .get(1)
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("etc")))
 }
-
-fn component_eq_ignore_ascii_case(a: Component<'_>, b: Component<'_>) -> bool {
+fn comp_eq(a: Component<'_>, b: Component<'_>) -> bool {
     match (a, b) {
-        (Component::Prefix(pa), Component::Prefix(pb)) => {
-            let sa = pa.as_os_str().to_string_lossy();
-            let sb = pb.as_os_str().to_string_lossy();
-            let sa = sa.strip_prefix(r"\\?\").unwrap_or(&sa);
-            let sb = sb.strip_prefix(r"\\?\").unwrap_or(&sb);
-            sa.eq_ignore_ascii_case(sb)
+        (Component::Prefix(x), Component::Prefix(y)) => {
+            let (sx, sy) = (
+                x.as_os_str().to_string_lossy(),
+                y.as_os_str().to_string_lossy(),
+            );
+            sx.strip_prefix(r"\\?\")
+                .unwrap_or(&sx)
+                .eq_ignore_ascii_case(sy.strip_prefix(r"\\?\").unwrap_or(&sy))
         }
         (Component::RootDir, Component::RootDir) => true,
-        (Component::Normal(na), Component::Normal(nb)) => na
+        (Component::Normal(x), Component::Normal(y)) => x
             .to_string_lossy()
-            .eq_ignore_ascii_case(&nb.to_string_lossy()),
+            .eq_ignore_ascii_case(&y.to_string_lossy()),
         _ => a == b,
     }
 }
-
-/// Apply Windows WOW64 file-system redirection for 32-bit (`VulkanArch::X86`)
-/// paths under `<SystemRoot>\System32\...` (redirected to `SysWOW64\...`,
-/// excluding WOW64-exempt subdirectories such as `DriverStore`) and
-/// `<SystemRoot>\Sysnative\...` (resolved to `System32\...`).
-///
-/// Returns `None` for 64-bit entries or paths not subject to WOW64 redirection.
-fn wow64_redirected_path(windows_root: &Path, arch: VulkanArch, path: &Path) -> Option<PathBuf> {
+/// Apply WOW64 redirection for 32-bit paths under `System32` or `Sysnative`.
+fn wow64_redirect(root: &Path, arch: VulkanArch, path: &Path) -> Option<PathBuf> {
     if arch != VulkanArch::X86 {
         return None;
     }
-    let norm_root = normalize_lexical(windows_root);
-    let norm_path = normalize_lexical(path);
-    let root_comps: Vec<Component<'_>> = norm_root.components().collect();
-    let path_comps: Vec<Component<'_>> = norm_path.components().collect();
-
-    if root_comps.is_empty() || path_comps.len() <= root_comps.len() + 1 {
-        return None;
-    }
-    if !root_comps
-        .iter()
-        .zip(&path_comps)
-        .all(|(&rc, &pc)| component_eq_ignore_ascii_case(rc, pc))
+    let (nr, np) = (norm_lex(root), norm_lex(path));
+    let (rc, pc): (Vec<_>, Vec<_>) = (nr.components().collect(), np.components().collect());
+    if rc.is_empty()
+        || pc.len() <= rc.len() + 1
+        || !rc.iter().zip(&pc).all(|(&r, &p)| comp_eq(r, p))
     {
         return None;
     }
-
-    let Component::Normal(sys_seg) = path_comps[root_comps.len()] else {
+    let Component::Normal(seg) = pc[rc.len()] else {
         return None;
     };
-    let sys_seg = sys_seg.to_string_lossy();
-    let tail: Vec<&std::ffi::OsStr> = path_comps[root_comps.len() + 1..]
+    let seg = seg.to_string_lossy();
+    let tail: Vec<_> = pc[rc.len() + 1..]
         .iter()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(*s),
-            _ => None,
+        .filter_map(|c| {
+            if let Component::Normal(s) = c {
+                Some(*s)
+            } else {
+                None
+            }
         })
         .collect();
-    if tail.is_empty() || tail.len() != path_comps.len() - (root_comps.len() + 1) {
+    if tail.is_empty() || tail.len() != pc.len() - rc.len() - 1 {
         return None;
     }
-
-    let target_dir = if sys_seg.eq_ignore_ascii_case("system32") {
-        if is_wow64_exempt_system32_subpath(&tail) {
-            return None;
-        }
+    let dst = if seg.eq_ignore_ascii_case("system32") && !wow64_exempt(&tail) {
         "SysWOW64"
-    } else if sys_seg.eq_ignore_ascii_case("sysnative") {
+    } else if seg.eq_ignore_ascii_case("sysnative") {
         "System32"
     } else {
         return None;
     };
-
-    let mut redirected = norm_root.join(target_dir);
-    for seg in tail {
-        redirected.push(seg);
-    }
-    Some(redirected)
+    Some(tail.into_iter().fold(nr.join(dst), |p, s| p.join(s)))
+}
+fn eff_path(env: &VulkanEnv, arch: VulkanArch, path: &Path) -> PathBuf {
+    let n = norm_lex(path);
+    wow64_redirect(&env.windows_root, arch, &n).unwrap_or(n)
 }
 
-/// Resolve `path` as seen by a process of `arch`, applying WOW64 redirection
-/// for 32-bit entries referencing `<SystemRoot>\System32\...` or `Sysnative\...`.
-fn effective_icd_path(env: &VulkanEnv, arch: VulkanArch, path: &Path) -> PathBuf {
-    let normalized = normalize_lexical(path);
-    wow64_redirected_path(&env.windows_root, arch, &normalized).unwrap_or(normalized)
-}
-
-/// Inspect a single active (`DWORD == 0`) Khronos Vulkan ICD entry against
-/// `env`. Returns `Some(BrokenReason)` only when the manifest or its target
-/// DLL is provably missing on a local fixed drive.
+/// Returns `Some(BrokenReason)` only when the manifest or DLL is provably missing on a fixed drive.
 pub fn check_icd_entry(
     env: &VulkanEnv,
     arch: VulkanArch,
     manifest_path: &str,
 ) -> Option<BrokenReason> {
-    let trimmed = manifest_path.trim();
-    if trimmed.is_empty() || path_has_unjudgeable_chars(trimmed) {
+    let t = manifest_path.trim();
+    if t.is_empty() || bad_chars(t) {
         return None;
     }
-    let manifest = Path::new(trimmed);
-    if !manifest.is_absolute() || !on_fixed_drive(manifest, &*env.drive_type) {
+    let mp = Path::new(t);
+    if !mp.is_absolute() || !on_fixed_drive(mp, &*env.drive_type) {
         return None;
     }
-    let effective_manifest = effective_icd_path(env, arch, manifest);
-    if !on_fixed_drive(&effective_manifest, &*env.drive_type) {
+    let eff = eff_path(env, arch, mp);
+    if !on_fixed_drive(&eff, &*env.drive_type) {
         return None;
     }
-
-    match env.fs.check_file(&effective_manifest) {
+    match env.fs.check_file(&eff) {
         FileCheck::Missing => return Some(BrokenReason::ManifestMissing),
         FileCheck::Inaccessible => return None,
         FileCheck::Present => {}
     }
-
-    let Ok(json_text) = env.fs.read_to_string(&effective_manifest) else {
-        // Locked/unreadable manifest file: never flag as missing.
+    let raw = parse_icd_library_path(&env.fs.read_to_string(&eff).ok()?)?;
+    if bad_chars(&raw) {
         return None;
+    }
+    let (sep, lp) = (raw.contains(['\\', '/']), Path::new(&raw));
+    let miss = |p: PathBuf| BrokenReason::LibraryMissing {
+        library_path_raw: raw.clone(),
+        resolved_path: p,
     };
-    let library_raw = parse_icd_library_path(&json_text)?;
-    if path_has_unjudgeable_chars(&library_raw) {
-        return None;
-    }
-
-    let has_separator = library_raw.contains(['\\', '/']);
-    let lib_as_path = Path::new(&library_raw);
-
-    if has_separator && lib_as_path.is_absolute() {
-        if !on_fixed_drive(lib_as_path, &*env.drive_type) {
+    if sep && lp.is_absolute() {
+        if !on_fixed_drive(lp, &*env.drive_type) {
             return None;
         }
-        let effective_lib = effective_icd_path(env, arch, lib_as_path);
-        if !on_fixed_drive(&effective_lib, &*env.drive_type) {
-            return None;
-        }
-        return match env.fs.check_file(&effective_lib) {
-            FileCheck::Missing => Some(BrokenReason::LibraryMissing {
-                library_path_raw: library_raw,
-                resolved_path: effective_lib,
-            }),
-            FileCheck::Present | FileCheck::Inaccessible => None,
-        };
+        let el = eff_path(env, arch, lp);
+        return (on_fixed_drive(&el, &*env.drive_type)
+            && env.fs.check_file(&el) == FileCheck::Missing)
+            .then(|| miss(el));
     }
-
-    let manifest_dir = effective_manifest.parent()?;
-    let beside_manifest = effective_icd_path(env, arch, &manifest_dir.join(&library_raw));
-    if !on_fixed_drive(&beside_manifest, &*env.drive_type) {
+    let beside = eff_path(env, arch, &eff.parent()?.join(&raw));
+    if !on_fixed_drive(&beside, &*env.drive_type) {
         return None;
     }
-
-    if has_separator {
-        return match env.fs.check_file(&beside_manifest) {
-            FileCheck::Missing => Some(BrokenReason::LibraryMissing {
-                library_path_raw: library_raw,
-                resolved_path: beside_manifest,
-            }),
-            FileCheck::Present | FileCheck::Inaccessible => None,
-        };
+    if sep {
+        return (env.fs.check_file(&beside) == FileCheck::Missing).then(|| miss(beside));
     }
-
-    // Bare filename (e.g. "nvoglv64.dll"): Windows LoadLibrary searches both
-    // the manifest directory and System32 / SysWOW64. Only flag when provably
-    // missing from both locations on fixed drives.
-    let system_candidate = normalize_lexical(
-        &env.windows_root
-            .join(arch.system_dir_name())
-            .join(&library_raw),
-    );
-    if !on_fixed_drive(&system_candidate, &*env.drive_type) {
-        return None;
-    }
-    match (
-        env.fs.check_file(&beside_manifest),
-        env.fs.check_file(&system_candidate),
-    ) {
-        (FileCheck::Missing, FileCheck::Missing) => Some(BrokenReason::LibraryMissing {
-            library_path_raw: library_raw,
-            resolved_path: beside_manifest,
-        }),
-        _ => None,
-    }
+    // Bare filenames resolve against both the manifest directory and System32/SysWOW64.
+    let sys = norm_lex(&env.windows_root.join(arch.sys_dir()).join(&raw));
+    (on_fixed_drive(&sys, &*env.drive_type)
+        && env.fs.check_file(&beside) == FileCheck::Missing
+        && env.fs.check_file(&sys) == FileCheck::Missing)
+        .then(|| miss(beside))
 }
 
-/// Filter `values` from a Khronos `Drivers` key to active (`REG_DWORD == 0`)
-/// manifest paths, ignoring disabled (non-zero), non-DWORD, empty, and
-/// `(Default)` placeholder entries.
 pub fn active_icd_paths(values: &[RegValue]) -> Vec<String> {
     values
         .iter()
@@ -512,70 +340,47 @@ pub fn active_icd_paths(values: &[RegValue]) -> Vec<String> {
         .collect()
 }
 
-/// Read all values under one Khronos Vulkan `Drivers` key through
-/// [`SafeRegistry`] in the 64-bit view (`KEY_WOW64_64KEY` on live Win32, with
-/// `WOW6432Node` addressed explicitly for 32-bit ICDs).
 async fn read_vulkan_key_values(
     reg: &SafeRegistry,
     env: &VulkanEnv,
     arch: VulkanArch,
 ) -> Result<Vec<RegValue>, String> {
     let key = arch.key();
-    let effective = env.safe_registry(reg);
-    let Some(keys) = effective
+    let Some(keys) = env
+        .safe_reg(reg)
         .query_key(key, RegView::Wow64_64, false)
         .await
         .map_err(|e| e.to_string())?
     else {
         return Ok(Vec::new());
     };
-    let wanted = registry::expand_hive(key);
+    let want = registry::expand_hive(key);
     Ok(keys
         .into_iter()
-        .find(|k| registry::expand_hive(&k.key).eq_ignore_ascii_case(&wanted))
+        .find(|k| registry::expand_hive(&k.key).eq_ignore_ascii_case(&want))
         .map(|k| k.values)
         .unwrap_or_default())
 }
 
-/// Whether `device` is a connected display adapter (graphics card), regardless
-/// of whether Device Manager currently reports a problem code for it.
-fn is_display_adapter(device: &PnpDevice) -> bool {
-    device.class.eq_ignore_ascii_case("Display") || has_display_driver_key(&device.driver)
-}
-
-fn has_display_driver_key(driver: &str) -> bool {
-    driver.split_once('\\').is_some_and(|(class, number)| {
-        class.eq_ignore_ascii_case(DISPLAY_CLASS)
-            && number.len() == 4
-            && number.bytes().all(|b| b.is_ascii_digit())
+fn has_display_driver_key(d: &str) -> bool {
+    d.split_once('\\').is_some_and(|(c, n)| {
+        c.eq_ignore_ascii_case(DISPLAY_CLASS)
+            && n.len() == 4
+            && n.bytes().all(|b| b.is_ascii_digit())
     })
 }
-
-/// Extract the lowercase `...\DriverStore\FileRepository\<package>` folder
-/// prefix from a path inside the Windows Driver Store, if applicable.
-fn driver_store_package_dir(path: &str) -> Option<String> {
-    let normalized = path.trim().replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    let marker = r"\driverstore\filerepository\";
-    let idx = lower.find(marker)?;
-    let after_marker = idx + marker.len();
-    let rest = &lower[after_marker..];
-    let pkg_end = rest.find('\\').unwrap_or(rest.len());
-    if pkg_end == 0 {
-        return None;
-    }
-    Some(lower[..after_marker + pkg_end].to_string())
+fn ds_pkg(path: &str) -> Option<String> {
+    let l = path.trim().replace('/', "\\").to_ascii_lowercase();
+    let a = l.find(r"\driverstore\filerepository\")? + r"\driverstore\filerepository\".len();
+    let e = l[a..].find('\\').unwrap_or(l.len() - a);
+    (e > 0).then(|| l[..a + e].to_string())
 }
-
-fn canonical_compare_path(path: &str) -> String {
-    normalize_lexical(Path::new(&path.trim().replace('/', "\\")))
+fn canonical_compare_path(p: &str) -> String {
+    norm_lex(Path::new(&p.trim().replace('/', "\\")))
         .to_string_lossy()
         .to_ascii_lowercase()
 }
 
-/// Active GPU driver metadata used to tell whether a broken Vulkan ICD belongs
-/// to an installed graphics card or is a stale leftover.
-#[derive(Debug, Clone)]
 struct ActiveGpuContext {
     card: PnpDevice,
     driver_key: String,
@@ -585,103 +390,82 @@ struct ActiveGpuContext {
     vulkan_manifests: Vec<String>,
     driver_store_packages: Vec<String>,
 }
-
 impl ActiveGpuContext {
-    fn from_driver_key(card: &PnpDevice, driver_key: String, values: &RegKeyValues) -> Self {
-        let get_str = |name: &str| {
-            values
-                .value(name)
+    fn from_key(card: &PnpDevice, driver_key: String, vals: &RegKeyValues) -> Self {
+        let get = |n: &str, fb: &str| {
+            vals.value(n)
                 .map(|v| v.data.trim())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("?")
+                .unwrap_or(fb)
                 .to_string()
         };
-        let provider = values
-            .value("ProviderName")
-            .map(|v| v.data.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("the graphics card's maker")
-            .to_string();
-
         let mut vulkan_manifests = Vec::new();
-        for name in ["VulkanDriverName", "VulkanDriverNameWow"] {
-            if let Some(val) = values.value(name) {
-                for entry in val.data.split(r"\0") {
-                    let trimmed = entry.trim();
-                    if !trimmed.is_empty() {
-                        vulkan_manifests.push(canonical_compare_path(trimmed));
-                    }
-                }
+        for n in ["VulkanDriverName", "VulkanDriverNameWow"] {
+            if let Some(v) = vals.value(n) {
+                vulkan_manifests.extend(
+                    v.data
+                        .split(r"\0")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(canonical_compare_path),
+                );
             }
         }
-
         let mut driver_store_packages = Vec::new();
-        for &name in GPU_PATH_VALUES {
-            if let Some(val) = values.value(name) {
-                for entry in val.data.split(r"\0") {
-                    if let Some(pkg) = driver_store_package_dir(entry)
-                        && !driver_store_packages.contains(&pkg)
-                    {
-                        driver_store_packages.push(pkg);
+        for n in GPU_PATH_VALUES {
+            if let Some(v) = vals.value(n) {
+                for p in v.data.split(r"\0").filter_map(ds_pkg) {
+                    if !driver_store_packages.contains(&p) {
+                        driver_store_packages.push(p);
                     }
                 }
             }
         }
-
         Self {
             card: card.clone(),
             driver_key,
-            provider,
-            driver_version: get_str("DriverVersion"),
-            inf_path: get_str("InfPath"),
+            provider: get("ProviderName", "the graphics card's maker"),
+            driver_version: get("DriverVersion", "?"),
+            inf_path: get("InfPath", "?"),
             vulkan_manifests,
             driver_store_packages,
         }
     }
-
-    fn owns_broken_icd(&self, broken: &BrokenVulkanIcd, windows_root: &Path) -> bool {
-        let canonical_for_arch = |raw: &str| {
-            let trimmed = raw.trim().replace('/', "\\");
-            let path = Path::new(&trimmed);
-            let resolved = wow64_redirected_path(windows_root, broken.arch, path)
-                .unwrap_or_else(|| normalize_lexical(path));
-            resolved.to_string_lossy().to_ascii_lowercase()
+    fn owns_broken_icd(&self, b: &BrokenVulkanIcd, root: &Path) -> bool {
+        let ca = |r: &str| {
+            let t = r.trim().replace('/', "\\");
+            let p = Path::new(&t);
+            wow64_redirect(root, b.arch, p)
+                .unwrap_or_else(|| norm_lex(p))
+                .to_string_lossy()
+                .to_ascii_lowercase()
         };
-        let manifest_norm = canonical_compare_path(&broken.manifest_path);
-        let manifest_effective = canonical_for_arch(&broken.manifest_path);
-        if self.vulkan_manifests.iter().any(|m| {
-            m == &manifest_norm
-                || m == &manifest_effective
-                || canonical_for_arch(m) == manifest_effective
-        }) {
-            return true;
-        }
-        if let Some(pkg) = driver_store_package_dir(&broken.manifest_path)
-            && self.driver_store_packages.iter().any(|p| p == &pkg)
+        let (mn, me) = (
+            canonical_compare_path(&b.manifest_path),
+            ca(&b.manifest_path),
+        );
+        if self
+            .vulkan_manifests
+            .iter()
+            .any(|m| m == &mn || m == &me || ca(m) == me)
         {
             return true;
         }
-        if let BrokenReason::LibraryMissing { resolved_path, .. } = &broken.reason
-            && let Some(pkg) = driver_store_package_dir(&resolved_path.to_string_lossy())
-            && self.driver_store_packages.iter().any(|p| p == &pkg)
-        {
-            return true;
-        }
-        false
+        let hp =
+            |p: &str| ds_pkg(p).is_some_and(|k| self.driver_store_packages.iter().any(|s| s == &k));
+        hp(&b.manifest_path)
+            || matches!(&b.reason, BrokenReason::LibraryMissing { resolved_path, .. } if hp(&resolved_path.to_string_lossy()))
     }
 }
 
-async fn load_active_gpus(
+async fn load_gpus(
     reg: &SafeRegistry,
     devices: &[PnpDevice],
 ) -> Result<Vec<ActiveGpuContext>, String> {
     let mut gpus = Vec::new();
-    for card in devices.iter().filter(|d| is_display_adapter(d)) {
-        if !has_display_driver_key(&card.driver) {
-            continue;
-        }
+    for card in devices.iter().filter(|d| has_display_driver_key(&d.driver)) {
         let key = format!(r"{CLASS_KEY}\{}", card.driver);
-        let wanted = registry::expand_hive(&key);
+        let want = registry::expand_hive(&key);
         let Some(keys) = reg
             .query_key(&key, RegView::Default, false)
             .await
@@ -689,148 +473,124 @@ async fn load_active_gpus(
         else {
             continue;
         };
-        if let Some(values) = keys
+        if let Some(v) = keys
             .into_iter()
-            .find(|found| registry::expand_hive(&found.key).eq_ignore_ascii_case(&wanted))
+            .find(|f| registry::expand_hive(&f.key).eq_ignore_ascii_case(&want))
         {
-            gpus.push(ActiveGpuContext::from_driver_key(card, key, &values));
+            gpus.push(ActiveGpuContext::from_key(card, key, &v));
         }
     }
     Ok(gpus)
 }
 
-fn describe_broken_reason(broken: &BrokenVulkanIcd) -> String {
-    match &broken.reason {
-        BrokenReason::ManifestMissing => {
-            format!(
-                "{} ({}): {} - manifest JSON does not exist",
-                broken.arch.key(),
-                broken.arch.label(),
-                broken.manifest_path
-            )
-        }
+fn describe_broken(b: &BrokenVulkanIcd) -> String {
+    let (k, l, m) = (b.arch.key(), b.arch.label(), &b.manifest_path);
+    match &b.reason {
+        BrokenReason::ManifestMissing => format!("{k} ({l}): {m} - manifest JSON does not exist"),
         BrokenReason::LibraryMissing {
             library_path_raw,
             resolved_path,
-        } => {
-            format!(
-                "{} ({}): {} - ICD.library_path \"{}\" -> {} does not exist",
-                broken.arch.key(),
-                broken.arch.label(),
-                broken.manifest_path,
-                library_path_raw,
-                resolved_path.display()
-            )
-        }
+        } => format!(
+            "{k} ({l}): {m} - ICD.library_path \"{library_path_raw}\" -> {} does not exist",
+            resolved_path.display()
+        ),
     }
 }
 
-fn active_gpu_finding(
-    module_id: &str,
-    gpu: &ActiveGpuContext,
-    broken_list: &[&BrokenVulkanIcd],
-) -> Issue {
+fn active_gpu_finding(mod_id: &str, gpu: &ActiveGpuContext, list: &[&BrokenVulkanIcd]) -> Issue {
     let label = gpu.card.label();
+    let name = if gpu.card.name.is_empty() {
+        "(no name)"
+    } else {
+        &gpu.card.name
+    };
     let mut details = format!(
-        "Graphics card: {}\nInstance ID: {}\nDriver: {} {} ({})\nDriver key: {}",
-        if gpu.card.name.is_empty() {
-            "(no name)"
-        } else {
-            &gpu.card.name
-        },
-        gpu.card.instance_id,
-        gpu.provider,
-        gpu.driver_version,
-        gpu.inf_path,
-        gpu.driver_key
+        "Graphics card: {name}\nInstance ID: {}\nDriver: {} {} ({})\nDriver key: {}",
+        gpu.card.instance_id, gpu.provider, gpu.driver_version, gpu.inf_path, gpu.driver_key
     );
-    for broken in broken_list {
+    for b in list {
         details.push('\n');
-        details.push_str(&describe_broken_reason(broken));
+        details.push_str(&describe_broken(b));
     }
-
+    let steps = vec![
+        format!(
+            "{BY_HAND}Download the latest graphics driver for {label} from {}",
+            gpu.provider
+        ),
+        format!(
+            "{BY_HAND}Perform a clean graphics driver reinstall (optionally removing the broken driver package with DDU in Safe Mode first) so the Vulkan ICD manifest and DLL are restored"
+        ),
+        format!("{BY_HAND}Restart Windows after reinstalling the graphics driver"),
+    ];
+    let desc = format!(
+        "An active Khronos Vulkan ICD registry entry for {label} points to a missing manifest JSON or missing Vulkan driver DLL. Games and programs that use Vulkan may fail to start or fall back unexpectedly, even while Direct3D still works."
+    );
     Issue::new(
         active_gpu_issue_id(&gpu.card),
-        module_id,
+        mod_id,
         format!("Windows cannot load the Vulkan driver of {label}"),
         "Devices & Drivers",
         Severity::Warning,
         RiskScore::High,
-        format!(
-            "An active Khronos Vulkan ICD registry entry for {label} points to a missing manifest JSON or missing Vulkan driver DLL. Games and programs that use Vulkan may fail to start or fall back unexpectedly, even while Direct3D still works."
-        ),
+        desc,
         details,
         format!(
             "Perform a clean reinstall of the graphics driver from {}",
             gpu.provider
         ),
-        vec![
-            format!(
-                "{BY_HAND}Download the latest graphics driver for {label} from {}",
-                gpu.provider
-            ),
-            format!(
-                "{BY_HAND}Perform a clean graphics driver reinstall (optionally removing the broken driver package with DDU in Safe Mode first) so the Vulkan ICD manifest and DLL are restored"
-            ),
-            format!("{BY_HAND}Restart Windows after reinstalling the graphics driver"),
-        ],
+        steps,
     )
     .with_advice_only()
 }
 
-fn orphan_icd_finding(module_id: &str, broken: &BrokenVulkanIcd, backing_up: bool) -> Issue {
-    let key = broken.arch.key();
-    let file = broken.manifest_file_name();
-    let reason_summary = match &broken.reason {
-        BrokenReason::ManifestMissing => {
-            format!(
-                "the manifest file {} does not exist on disk",
-                broken.manifest_path
-            )
-        }
-        BrokenReason::LibraryMissing { resolved_path, .. } => {
-            format!(
-                "its manifest {} points to a missing Vulkan DLL ({})",
-                broken.manifest_path,
-                resolved_path.display()
-            )
-        }
+fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue {
+    let (key, label, file) = (b.arch.key(), b.arch.label(), b.manifest_file_name());
+    let why = match &b.reason {
+        BrokenReason::ManifestMissing => format!(
+            "the manifest file {} does not exist on disk",
+            b.manifest_path
+        ),
+        BrokenReason::LibraryMissing { resolved_path, .. } => format!(
+            "its manifest {} points to a missing Vulkan DLL ({})",
+            b.manifest_path,
+            resolved_path.display()
+        ),
     };
-
-    let mut steps = Vec::new();
-    if backing_up {
-        steps.push(format!(
+    let mut steps = if backup {
+        vec![format!(
             "Back up \"{}\" of {key} to the registry backups",
-            broken.manifest_path
-        ));
-    }
-    steps.push(format!(
-        "reg delete \"{key}\" /v \"{}\" /f",
-        broken.manifest_path
-    ));
-    steps.push("Read the Vulkan Drivers registry key back to confirm removal".to_string());
-
+            b.manifest_path
+        )]
+    } else {
+        Vec::new()
+    };
+    steps.extend([
+        format!("reg delete \"{key}\" /v \"{}\" /f", b.manifest_path),
+        "Read the Vulkan Drivers registry key back to confirm removal".into(),
+    ]);
+    let rec = if backup {
+        "Back up and remove the dead Vulkan ICD registry entry"
+    } else {
+        "Remove the dead Vulkan ICD registry entry"
+    };
+    let desc = format!(
+        "An active {label} Khronos Vulkan driver entry ({file}) points to a leftover from an uninstalled or old graphics driver where {why}. Stale Vulkan ICD entries can cause Vulkan loader errors or startup delays in games and graphics applications."
+    );
+    let details = format!(
+        "{}\nRegistry value: \"{}\" = REG_DWORD 0x0 (active)\nActive GPU match: none (stale/orphaned leftover)",
+        describe_broken(b),
+        b.manifest_path
+    );
     let mut issue = Issue::new(
-        broken.orphan_issue_id(),
-        module_id,
-        format!("Dead Vulkan ICD registry entry ({}): {file}", broken.arch.label()),
+        b.orphan_issue_id(),
+        mod_id,
+        format!("Dead Vulkan ICD registry entry ({label}): {file}"),
         "Devices & Drivers",
         Severity::Warning,
         RiskScore::High,
-        format!(
-            "An active {} Khronos Vulkan driver entry ({file}) points to a leftover from an uninstalled or old graphics driver where {reason_summary}. Stale Vulkan ICD entries can cause Vulkan loader errors or startup delays in games and graphics applications.",
-            broken.arch.label()
-        ),
-        format!(
-            "{}\nRegistry value: \"{}\" = REG_DWORD 0x0 (active)\nActive GPU match: none (stale/orphaned leftover)",
-            describe_broken_reason(broken),
-            broken.manifest_path
-        ),
-        if backing_up {
-            "Back up and remove the dead Vulkan ICD registry entry".to_string()
-        } else {
-            "Remove the dead Vulkan ICD registry entry".to_string()
-        },
+        desc,
+        details,
+        rec,
         steps,
     )
     .with_repair_phase(RepairPhase::PoliciesAndServices)
@@ -840,75 +600,54 @@ fn orphan_icd_finding(module_id: &str, broken: &BrokenVulkanIcd, backing_up: boo
     issue
 }
 
-async fn collect_broken_icds(
+pub async fn findings(
     reg: &SafeRegistry,
     env: &VulkanEnv,
-) -> Result<Vec<BrokenVulkanIcd>, String> {
+    devices: &[PnpDevice],
+    mod_id: &str,
+    backing_up: bool,
+) -> Result<Vec<Issue>, String> {
     let mut broken = Vec::new();
     for arch in [VulkanArch::X64, VulkanArch::X86] {
-        let values = read_vulkan_key_values(reg, env, arch).await?;
-        for manifest_path in active_icd_paths(&values) {
-            if let Some(reason) = check_icd_entry(env, arch, &manifest_path) {
+        for mp in active_icd_paths(&read_vulkan_key_values(reg, env, arch).await?) {
+            if let Some(reason) = check_icd_entry(env, arch, &mp) {
                 broken.push(BrokenVulkanIcd {
                     arch,
-                    manifest_path,
+                    manifest_path: mp,
                     reason,
                 });
             }
         }
     }
-    Ok(broken)
-}
-
-/// Inspect both 64-bit and 32-bit Khronos Vulkan ICD registry keys and return
-/// findings for broken entries (advice-only for active GPUs, repairable high-risk
-/// unticked findings for stale/orphaned leftovers).
-pub async fn findings(
-    reg: &SafeRegistry,
-    env: &VulkanEnv,
-    devices: &[PnpDevice],
-    module_id: &str,
-    backing_up: bool,
-) -> Result<Vec<Issue>, String> {
-    let broken = collect_broken_icds(reg, env).await?;
     if broken.is_empty() {
         return Ok(Vec::new());
     }
-
-    let active_gpus = load_active_gpus(reg, devices).await?;
-    let mut issues = Vec::new();
-    let mut by_gpu: BTreeMap<usize, Vec<&BrokenVulkanIcd>> = BTreeMap::new();
-    let mut orphans: Vec<&BrokenVulkanIcd> = Vec::new();
-
-    for entry in &broken {
-        if let Some(gpu_idx) = active_gpus
+    let gpus = load_gpus(reg, devices).await?;
+    let (mut by_gpu, mut orphans): (
+        BTreeMap<usize, Vec<&BrokenVulkanIcd>>,
+        Vec<&BrokenVulkanIcd>,
+    ) = (BTreeMap::new(), Vec::new());
+    for e in &broken {
+        match gpus
             .iter()
-            .position(|gpu| gpu.owns_broken_icd(entry, &env.windows_root))
+            .position(|g| g.owns_broken_icd(e, &env.windows_root))
         {
-            by_gpu.entry(gpu_idx).or_default().push(entry);
-        } else {
-            orphans.push(entry);
+            Some(i) => by_gpu.entry(i).or_default().push(e),
+            None => orphans.push(e),
         }
     }
-
-    for (gpu_idx, entries) in by_gpu {
-        issues.push(active_gpu_finding(
-            module_id,
-            &active_gpus[gpu_idx],
-            &entries,
-        ));
-    }
-    for entry in orphans {
-        issues.push(orphan_icd_finding(module_id, entry, backing_up));
-    }
-
+    let mut issues: Vec<Issue> = by_gpu
+        .into_iter()
+        .map(|(i, e)| active_gpu_finding(mod_id, &gpus[i], &e))
+        .collect();
+    issues.extend(
+        orphans
+            .into_iter()
+            .map(|e| orphan_icd_finding(mod_id, e, backing_up)),
+    );
     Ok(issues)
 }
 
-/// Remove a dead/orphaned Khronos Vulkan ICD registry value after re-verifying
-/// it is still active (`DWORD 0`), broken on a fixed drive, and not owned by an
-/// active GPU; backs up via [`SafeRegistry`] when `backups` is `Some` and
-/// verifies deletion via read-back.
 pub async fn repair_status(
     runner: &dyn CommandRunner,
     reg: &SafeRegistry,
@@ -923,52 +662,44 @@ pub async fn repair_status(
     } else {
         return Err(format!("Unknown repairable Vulkan issue id: {issue_id}"));
     };
-
     let key = arch.key();
-    let values = read_vulkan_key_values(reg, env, arch).await?;
-    let Some(manifest_path) = active_icd_paths(&values)
+    let Some(mp) = active_icd_paths(&read_vulkan_key_values(reg, env, arch).await?)
         .into_iter()
-        .find(|path| orphan_issue_id(arch, path) == issue_id)
+        .find(|p| orphan_issue_id(arch, p) == issue_id)
     else {
         return Ok(Repaired::NothingToRemove(format!(
             "The Vulkan ICD entry is no longer active in {key} - nothing was changed."
         )));
     };
-
-    let Some(reason) = check_icd_entry(env, arch, &manifest_path) else {
+    let Some(reason) = check_icd_entry(env, arch, &mp) else {
         return Ok(Repaired::NothingToRemove(format!(
-            "The Vulkan ICD files for '{manifest_path}' are present or not provably missing now - nothing was changed."
+            "The Vulkan ICD files for '{mp}' are present or not provably missing now - nothing was changed."
         )));
     };
-
     let broken = BrokenVulkanIcd {
         arch,
-        manifest_path: manifest_path.clone(),
+        manifest_path: mp.clone(),
         reason,
     };
-
     let devices = runner.connected_devices().await?;
-    let active_gpus = load_active_gpus(reg, &devices).await?;
-    if let Some(gpu) = active_gpus
+    if let Some(g) = load_gpus(reg, &devices)
+        .await?
         .iter()
-        .find(|gpu| gpu.owns_broken_icd(&broken, &env.windows_root))
+        .find(|g| g.owns_broken_icd(&broken, &env.windows_root))
     {
         return Err(format!(
-            "The Vulkan ICD entry '{manifest_path}' belongs to active graphics card {} now. Reinstall the graphics driver from {} instead. Nothing was changed.",
-            gpu.card.label(),
-            gpu.provider
+            "The Vulkan ICD entry '{mp}' belongs to active graphics card {} now. Reinstall the graphics driver from {} instead. Nothing was changed.",
+            g.card.label(),
+            g.provider
         ));
     }
-
-    let mut effective = env.safe_registry(reg);
-    let backup_spec = match backups {
+    let mut eff = env.safe_reg(reg);
+    let spec = match backups {
         Some(dir) => {
-            effective = effective
-                .with_backup_dir(dir.to_path_buf())
-                .with_auto_backup(true);
+            eff = eff.with_backup_dir(dir.into()).with_auto_backup(true);
             Some(BackupSpec::value(
                 key,
-                &manifest_path,
+                &mp,
                 RegView::Wow64_64,
                 format!(
                     "Before removing dead {} Vulkan ICD entry {}",
@@ -978,25 +709,22 @@ pub async fn repair_status(
             ))
         }
         None => {
-            effective = effective.with_auto_backup(false);
+            eff = eff.with_auto_backup(false);
             None
         }
     };
-
-    effective
-        .delete_value_verified(key, &manifest_path, RegView::Wow64_64, backup_spec)
+    eff.delete_value_verified(key, &mp, RegView::Wow64_64, spec)
         .await
         .map_err(|e| e.to_string())?;
-
+    let note = if backups.is_some() {
+        " The removed entry was saved to the registry backups."
+    } else {
+        ""
+    };
     Ok(Repaired::Changed(format!(
-        "Removed dead {} Vulkan ICD entry '{}' from {key}.{}",
+        "Removed dead {} Vulkan ICD entry '{}' from {key}.{note}",
         arch.label(),
-        broken.manifest_file_name(),
-        if backups.is_some() {
-            " The removed entry was saved to the registry backups."
-        } else {
-            ""
-        }
+        broken.manifest_file_name()
     )))
 }
 
@@ -1009,8 +737,8 @@ pub async fn repair(
 ) -> Result<String, String> {
     repair_status(runner, reg, env, issue_id, backups)
         .await
-        .map(|repaired| match repaired {
-            Repaired::Changed(msg) | Repaired::NothingToRemove(msg) => msg,
+        .map(|r| match r {
+            Repaired::Changed(m) | Repaired::NothingToRemove(m) => m,
         })
 }
 

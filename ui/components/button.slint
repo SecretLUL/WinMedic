@@ -1,9 +1,6 @@
 import { Theme } from "../theme.slint";
+import { FluentIcon } from "icons.slint";
 
-// Reusable Windows 11 Fluent button supporting primary, secondary, subtle,
-// danger, link, success, and ai appearances with optional keyboard shortcut
-// cap, full keyboard focusability (Tab + Enter/Space), crisp 2px focus ring
-// that also shows on filled buttons, and modal focus-trap awareness.
 export component FluentButton inherits Rectangle {
     in property <string> text;
     in property <string> shortcut: "";
@@ -13,13 +10,9 @@ export component FluentButton inherits Rectangle {
     in property <bool> large: false;
     in property <bool> compact: false;
     in property <string> accessible-label-override: "";
-    // Set true for buttons inside ModalOverlay so they stay focusable when
-    // Theme.modal-open disables background controls.
     in property <bool> in-modal: false;
-    // Optional disclosure state (e.g. "Logs", "Show/Hide details").
     in property <bool> expandable: false;
     in property <bool> expanded: false;
-
     callback clicked();
 
     private property <bool> is-primary: root.variant == "primary";
@@ -31,138 +24,67 @@ export component FluentButton inherits Rectangle {
     private property <bool> is-filled: root.is-primary || root.is-danger;
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
     private property <bool> show-focus-ring: focus.has-focus && root.interactive;
-    // Snap the AI border width and outer/inner radii to whole physical pixels
-    // so all four sides and corners have identical thickness at every Windows
-    // DPI scale (100%, 125%, 150%, 175%, 200%).
+    // Snap AI border to whole physical pixels so all four sides match at every DPI.
     private property <int> ai-border-phx: Math.max(1, Math.floor(2px / 1phx + 0.001));
     private property <length> ai-border-width: root.ai-border-phx * 1phx;
     private property <int> ai-outer-radius-phx: Math.floor(root.border-radius / 1phx + 0.001);
     private property <length> ai-outer-radius: (root.ai-outer-radius-phx + 0.01) * 1phx;
     private property <length> ai-inner-radius: (Math.max(0, root.ai-outer-radius-phx - root.ai-border-phx) + 0.01) * 1phx;
-    private property <bool> ai-animating: root.is-ai
-        && !root.show-focus-ring
-        && touch.has-hover
-        && root.interactive
-        && !Theme.reduced-motion;
-    // Persisted Aurora/RGB rotation angle: pauses in place on hover-exit (0%
-    // idle CPU) and resumes seamlessly from the paused angle on hover-enter.
+    private property <bool> ai-animating: root.is-ai && !root.show-focus-ring && touch.has-hover && root.interactive && !Theme.reduced-motion;
     private property <angle> ai-saved-angle: 135deg;
     private property <angle> ai-current-angle: 135deg;
 
     changed ai-animating => {
-        if (!root.ai-animating) {
-            root.ai-saved-angle = root.ai-current-angle;
-        }
+        if (!root.ai-animating) { root.ai-saved-angle = root.ai-current-angle; }
     }
 
     min-height: root.is-link ? 24px : (root.large ? 40px : (root.compact ? 28px : 32px));
     min-width: root.is-link || root.compact ? 0px : (root.large ? 120px : 72px);
     border-radius: root.large ? Theme.radius-lg : Theme.radius-md;
-    border-width: root.show-focus-ring
-        ? 2px
-        : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link || root.is-ai) ? 0px : 1px);
+    border-width: root.show-focus-ring ? 2px : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link || root.is-ai) ? 0px : 1px);
     border-color: root.show-focus-ring
         ? (root.is-filled ? Theme.text : Theme.accent)
-        : (root.is-success
-            ? Theme.success-border
-            : (touch.has-hover && root.interactive ? Theme.accent : Theme.border));
+        : (root.is-success ? Theme.success-border : (touch.has-hover && root.interactive ? Theme.accent : Theme.border));
     opacity: root.enabled ? 1.0 : 0.45;
-
-    background: {
-        if (root.is-link) {
-            Colors.transparent
-        } else if (root.is-ai) {
-            root.show-focus-ring ? Theme.accent : Colors.transparent
-        } else if (root.is-primary) {
-            touch.pressed && root.interactive ? Theme.accent : (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
-        } else if (root.is-danger) {
-            touch.pressed && root.interactive ? Theme.danger : (touch.has-hover && root.interactive ? Theme.danger-hover : Theme.danger)
-        } else if (root.is-success) {
-            Theme.success-bg
-        } else if (root.is-subtle) {
-            touch.has-hover && root.interactive ? Theme.hover : Colors.transparent
-        } else {
-            touch.pressed && root.interactive ? Theme.subtle : (touch.has-hover && root.interactive ? Theme.hover : Theme.card)
-        }
-    };
-
+    background: root.is-link ? Colors.transparent
+        : (root.is-ai ? (root.show-focus-ring ? Theme.accent : Colors.transparent)
+        : (root.is-primary ? (touch.has-hover && !touch.pressed && root.interactive ? Theme.accent-hover : Theme.accent)
+        : (root.is-danger ? (touch.has-hover && !touch.pressed && root.interactive ? Theme.danger-hover : Theme.danger)
+        : (root.is-success ? Theme.success-bg
+        : (root.is-subtle ? (touch.has-hover && root.interactive ? Theme.hover : Colors.transparent)
+        : (touch.pressed && root.interactive ? Theme.subtle : (touch.has-hover && root.interactive ? Theme.hover : Theme.card)))))));
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    // Paused/at-rest Aurora/RGB border for the "ai" variant (0% idle CPU;
-    // stays frozen at `ai-saved-angle` instead of resetting on hover-exit).
     if root.is-ai && !root.show-focus-ring && !root.ai-animating : Rectangle {
-        width: parent.width;
-        height: parent.height;
+        width: parent.width; height: parent.height;
         border-radius: root.ai-outer-radius;
-        background: @linear-gradient(
-            root.ai-saved-angle,
-            Theme.ai-aurora-1 0%,
-            Theme.ai-aurora-2 34%,
-            Theme.ai-aurora-3 68%,
-            Theme.ai-aurora-4 100%
-        );
+        background: @linear-gradient(root.ai-saved-angle, Theme.ai-aurora-1 0%, Theme.ai-aurora-2 34%, Theme.ai-aurora-3 68%, Theme.ai-aurora-4 100%);
     }
-
-    // Animated rotating Aurora/RGB border mounted strictly while hovered,
-    // interactive, unfocused, and animations are enabled so idle CPU is 0%.
-    // Captures the first live tick as the session origin so resuming after any
-    // idle gap continues seamlessly from `ai-saved-angle` without jumping.
     if root.ai-animating : Rectangle {
         private property <duration> tick: animation-tick();
         private property <duration> start-tick: 0ms;
         private property <bool> has-start: false;
-        private property <float> elapsed-ms: Math.max(
-            0.0,
-            (self.has-start ? self.tick - self.start-tick : self.tick - self.tick) / 1ms
-        );
-        private property <angle> angle: Math.mod(
-            root.ai-saved-angle / 1deg + (self.elapsed-ms / 3200.0) * 360.0,
-            360.0
-        ) * 1deg;
-
+        private property <float> elapsed-ms: Math.max(0.0, (self.has-start ? self.tick - self.start-tick : self.tick - self.tick) / 1ms);
+        private property <angle> angle: Math.mod(root.ai-saved-angle / 1deg + (self.elapsed-ms / 3200.0) * 360.0, 360.0) * 1deg;
         changed tick => {
-            if (!self.has-start) {
-                self.start-tick = self.tick;
-                self.has-start = true;
-            }
+            if (!self.has-start) { self.start-tick = self.tick; self.has-start = true; }
             root.ai-current-angle = self.angle;
         }
-
-        width: parent.width;
-        height: parent.height;
+        width: parent.width; height: parent.height;
         border-radius: root.ai-outer-radius;
-        background: @linear-gradient(
-            self.angle,
-            Theme.ai-aurora-1 0%,
-            Theme.ai-aurora-2 34%,
-            Theme.ai-aurora-3 68%,
-            Theme.ai-aurora-4 100%
-        );
+        background: @linear-gradient(self.angle, Theme.ai-aurora-1 0%, Theme.ai-aurora-2 34%, Theme.ai-aurora-3 68%, Theme.ai-aurora-4 100%);
     }
-
-    // Inner button surface for the "ai" variant preserving standard card/hover
-    // fill and full WCAG text & shortcut-cap contrast.
     if root.is-ai : Rectangle {
-        x: root.ai-border-width;
-        y: root.ai-border-width;
+        x: root.ai-border-width; y: root.ai-border-width;
         width: Math.max(0px, parent.width - root.ai-border-width * 2);
         height: Math.max(0px, parent.height - root.ai-border-width * 2);
         border-radius: root.ai-inner-radius;
-        background: touch.pressed && root.interactive
-            ? Theme.subtle
-            : (touch.has-hover && root.interactive ? Theme.hover : Theme.card);
-
+        background: touch.pressed && root.interactive ? Theme.subtle : (touch.has-hover && root.interactive ? Theme.hover : Theme.card);
         animate background { duration: Theme.anim-fast; }
     }
-
-    // An accent ring would vanish on the accent fill, so filled buttons get
-    // the text colour outside and a contrasting line inside.
     if root.is-filled && root.show-focus-ring : Rectangle {
-        x: 2px;
-        y: 2px;
-        width: parent.width - 4px;
-        height: parent.height - 4px;
+        x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
         border-radius: root.border-radius - 2px;
         border-width: 1px;
         border-color: root.is-danger ? Theme.on-danger : Theme.on-accent;
@@ -170,35 +92,23 @@ export component FluentButton inherits Rectangle {
 
     focus := FocusScope {
         enabled: root.interactive;
-
         accessible-role: button;
         accessible-label: root.accessible-label-override != "" ? root.accessible-label-override : root.text;
         accessible-enabled: root.enabled;
         accessible-expandable: root.expandable;
         accessible-expanded: root.expanded;
-        accessible-action-default => {
-            if (root.interactive) {
-                root.clicked();
-            }
-        }
-
+        accessible-action-default => { if (root.interactive) { root.clicked(); } }
         key-pressed(event) => {
             if (root.interactive && !event.repeat && (event.text == Key.Return || event.text == " ")) {
-                root.clicked();
-                return accept;
+                root.clicked(); return accept;
             }
-            // Reject all other keys so global shortcuts (S, F, ?, F7, Esc)
-            // bubble cleanly up to root-focus while a button holds Tab focus.
             return reject;
         }
     }
-
     touch := TouchArea {
         enabled: root.interactive;
         mouse-cursor: root.interactive ? pointer : default;
-        clicked => {
-            root.clicked();
-        }
+        clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
@@ -206,55 +116,97 @@ export component FluentButton inherits Rectangle {
         padding-right: root.is-link ? 4px : (root.large ? 20px : (root.compact ? 10px : 12px));
         padding-top: root.is-link ? 2px : (root.large ? 8px : (root.compact ? 3px : 5px));
         padding-bottom: root.is-link ? 2px : (root.large ? 8px : (root.compact ? 3px : 5px));
-        spacing: 8px;
-        alignment: center;
+        spacing: 8px; alignment: center;
 
         Text {
             text: root.text;
-            font-family: Theme.font-family;
             font-size: root.large ? Theme.font-body-lg : (root.compact ? Theme.font-caption : Theme.font-body);
             font-weight: (root.is-primary || root.is-danger || root.large) ? 600 : 400;
-            color: {
-                if (root.is-primary) {
-                    Theme.on-accent
-                } else if (root.is-danger) {
-                    Theme.on-danger
-                } else if (root.is-success) {
-                    Theme.green
-                } else if (root.is-link) {
-                    touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent
-                } else {
-                    Theme.text
-                }
-            };
-            vertical-alignment: center;
-            horizontal-alignment: center;
+            color: root.is-primary ? Theme.on-accent
+                : (root.is-danger ? Theme.on-danger
+                : (root.is-success ? Theme.green
+                : (root.is-link ? (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent) : Theme.text)));
+            vertical-alignment: center; horizontal-alignment: center;
         }
-
         if root.shortcut != "" && !root.is-link : Rectangle {
-            height: 20px;
-            min-width: 20px;
-            y: (parent.height - self.height) / 2;
+            height: 20px; min-width: 20px; y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-sm;
             background: root.is-primary ? #00000024 : Theme.subtle;
             border-width: root.is-primary ? 0px : 1px;
             border-color: Theme.border;
-
             HorizontalLayout {
-                padding-left: 5px;
-                padding-right: 5px;
-                alignment: center;
-
+                padding-left: 5px; padding-right: 5px; alignment: center;
                 Text {
-                    text: root.shortcut;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    font-weight: 600;
+                    text: root.shortcut; font-size: Theme.font-caption; font-weight: 600;
                     color: root.is-primary ? Theme.on-accent : Theme.muted;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
+                    vertical-alignment: center; horizontal-alignment: center;
                 }
             }
+        }
+    }
+}
+
+// Compact icon-only (or icon + counter) button with focus ring and modal gating.
+export component IconButton inherits Rectangle {
+    in property <string> icon-kind;
+    in property <length> icon-size: 12px;
+    in property <length> btn-size: 24px;
+    in property <color> icon-color: Theme.muted;
+    in property <string> accessible-name;
+    in property <bool> in-modal: false;
+    in property <bool> badge-active: false;
+    in property <string> count-text: "";
+    callback clicked();
+
+    private property <bool> interactive: root.in-modal || !Theme.modal-open;
+
+    height: root.btn-size;
+    min-width: root.btn-size;
+    border-radius: Theme.radius-sm;
+    border-width: focus.has-focus && root.interactive ? 2px : (root.badge-active ? 1px : 0px);
+    border-color: focus.has-focus && root.interactive ? Theme.accent : Theme.info-border;
+    background: touch.pressed && root.interactive ? Theme.subtle
+        : (root.badge-active ? Theme.icon-info-bg
+        : (touch.has-hover && root.interactive ? Theme.hover : Colors.transparent));
+    animate background { duration: Theme.anim-fast; }
+
+    focus := FocusScope {
+        enabled: root.interactive;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        accessible-action-default => { if (root.interactive) { root.clicked(); } }
+        key-pressed(event) => {
+            if (root.interactive && !event.repeat && (event.text == Key.Return || event.text == " ")) {
+                root.clicked(); return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.count-text != "" ? 6px : 0px;
+        padding-right: root.count-text != "" ? 6px : 0px;
+        spacing: 4px; alignment: center;
+
+        FluentIcon {
+            kind: root.icon-kind;
+            icon-size: root.icon-size;
+            stroke-w: 1.5px;
+            icon-color: root.badge-active ? Theme.accent : root.icon-color;
+            y: (parent.height - self.height) / 2;
+        }
+        if root.count-text != "" : Text {
+            text: root.count-text;
+            font-family: Theme.mono-family;
+            font-size: Theme.font-caption;
+            font-weight: 600;
+            color: Theme.accent;
+            vertical-alignment: center;
         }
     }
 }

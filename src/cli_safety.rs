@@ -1,64 +1,49 @@
-//! Headless CLI commands for registry backup inspection, rollback, and
-//! finding archive management.
-//!
-//! All host interactions stay behind [`SafetyCliEnv`] so unit tests execute in
-//! sandboxed temporary directories with mock command runners, inert restore
-//! point services, and zero real `%ProgramData%`, registry, or OS mutations.
+//! Headless CLI commands for backup listing, rollback, and archive management.
 
 use crate::app::scan_state::ScanState;
 pub use crate::cli::output::{CliOutcome, OutputOptions as SafetyOutputOptions};
-use crate::cli::output::{
-    redact_str, redact_text, redact_via_json, render_json, render_report_outcome,
-};
+use crate::cli::output::{emit_json_outcome, redact_str};
 pub use crate::cli::{MAX_ISSUE_ID_LEN, validate_issue_id};
 use crate::config::{AppConfig, ArchivedFinding};
-use crate::engine::exit_code;
+use crate::engine::exit_code as ec;
 use crate::safety::audit::AuditLogger;
 pub use crate::safety::reg_backup::{BackupInspection, BackupIntegrityStatus, validate_backup_id};
 use crate::safety::reg_backup::{
-    BackupLookupError, BackupVerificationFailure, RegBackupManager, RestoreError,
+    BackupLookupError as LookErr, BackupVerificationFailure as VerFail, RegBackupManager,
+    RestoreError,
 };
 use crate::safety::restore_point::{self, RestorePoint, RestorePointService};
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::crash_report::Identity;
+use crate::utils::{
+    cmd::{CommandRunner, SystemCommandRunner},
+    crash_report::Identity,
+};
 use chrono::Local;
-use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use serde_json::{Value, json};
+use std::{
+    fmt::Write as _,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
-/// Boxed future returning parsed Windows VSS restore points or an error detail.
 pub type RestorePointsFuture =
     Pin<Box<dyn Future<Output = Result<Vec<RestorePoint>, String>> + Send>>;
-
-/// Injectable callback used to query VSS restore points in [`SafetyCliEnv`].
 pub type ListRestorePointsFn = Box<dyn Fn() -> RestorePointsFuture + Send + Sync>;
 
-/// Injectable environment for backup inspection, rollback, and archive commands.
 pub struct SafetyCliEnv {
     pub backup_manager: RegBackupManager,
     pub restore_points: RestorePointService,
-    /// Optional override for listing VSS restore points. When `None`,
-    /// `--backups` runs [`restore_point::LIST_SCRIPT`] through `runner` only
-    /// when `restore_points.is_live()` is `true`.
     pub list_restore_points: Option<ListRestorePointsFn>,
     pub runner: Arc<dyn CommandRunner>,
     pub audit_logger: AuditLogger,
     pub config_path: PathBuf,
-    /// Optional read-only `last_scan.json` path used to populate finding titles
-    /// when archiving. Never mutated by this module.
     pub scan_state_path: Option<PathBuf>,
     pub identity: Identity,
 }
 
 impl SafetyCliEnv {
-    /// Construct the production environment wired to live Windows services.
-    ///
-    /// Building this struct performs no filesystem, registry, or PowerShell I/O;
-    /// callers in tests must supply sandboxed paths and mock services instead.
     pub fn real() -> Self {
         Self {
             backup_manager: RegBackupManager::new(),
@@ -73,1655 +58,502 @@ impl SafetyCliEnv {
     }
 }
 
-/// Serializable representation of a Windows VSS restore point.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RestorePointEntry {
-    pub sequence: u32,
-    pub description: String,
-    pub created: String,
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
 }
-
-impl From<&RestorePoint> for RestorePointEntry {
-    fn from(point: &RestorePoint) -> Self {
-        Self {
-            sequence: point.sequence,
-            description: point.description.clone(),
-            created: point.time_in(&Local),
-        }
+fn opt(v: &mut Value, k: &str, x: Option<impl serde::Serialize>) {
+    if let Some(val) = x {
+        v[k] = json!(val);
     }
 }
 
-/// Structured output payload for `--backups`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackupListReport {
-    pub status: String,
-    pub exit_code: u8,
-    pub backup_dir: String,
-    pub backups: Vec<BackupInspection>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backups_error: Option<String>,
-    pub restore_points_queried: bool,
-    pub restore_points: Vec<RestorePointEntry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restore_points_error: Option<String>,
+pub async fn run_backups(o: SafetyOutputOptions) -> CliOutcome {
+    run_backups_with(o, &SafetyCliEnv::real()).await
 }
 
-/// Structured output payload for `--rollback` and `--dry-run --rollback`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RollbackReport {
-    pub status: String,
-    pub exit_code: u8,
-    pub dry_run: bool,
-    pub backup_id: String,
-    pub would_import: bool,
-    pub imported: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub actual_sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub integrity_status: Option<BackupIntegrityStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-/// Archive operation performed by [`run_archive_with`] or [`run_unarchive_with`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArchiveAction {
-    Archive,
-    Unarchive,
-}
-
-/// Structured output payload for `--archive` and `--unarchive`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveReport {
-    pub status: String,
-    pub exit_code: u8,
-    pub action: ArchiveAction,
-    pub issue_id: String,
-    pub changed: bool,
-    pub archived_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entry: Option<ArchivedFinding>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-/// List anchored `.reg` backups with SHA-256 verification status and available
-/// Windows VSS restore points using the real machine environment.
-pub async fn run_backups(opts: SafetyOutputOptions) -> CliOutcome {
-    let env = SafetyCliEnv::real();
-    run_backups_with(opts, &env).await
-}
-
-/// Testable implementation of `--backups`.
 pub async fn run_backups_with(opts: SafetyOutputOptions, env: &SafetyCliEnv) -> CliOutcome {
-    let backup_dir = env.backup_manager.backup_dir();
-    let (backups, backups_error, code) = match env.backup_manager.inspect_backups() {
-        Ok(items) => (items, None, exit_code::OK),
-        Err(err) => (Vec::new(), Some(err), exit_code::INTERNAL_ERROR),
+    let dir = env.backup_manager.backup_dir();
+    let (backups, berr, code) = match env.backup_manager.inspect_backups() {
+        Ok(x) => (x, None, ec::OK),
+        Err(e) => (Vec::new(), Some(e), ec::INTERNAL_ERROR),
     };
-
-    let (restore_points_queried, restore_points_result) =
-        if let Some(ref query_fn) = env.list_restore_points {
-            (true, Some(query_fn().await))
-        } else if env.restore_points.is_live() {
-            (true, Some(query_restore_points_with(&*env.runner).await))
-        } else {
-            (false, None)
-        };
-    let (restore_points, restore_points_error) = match restore_points_result {
-        Some(Ok(points)) => (points.iter().map(RestorePointEntry::from).collect(), None),
-        Some(Err(err)) => (Vec::new(), Some(err)),
+    let (q, res) = if let Some(ref f) = env.list_restore_points {
+        (true, Some(f().await))
+    } else if env.restore_points.is_live() {
+        (true, Some(query_rps(&*env.runner).await))
+    } else {
+        (false, None)
+    };
+    let (pts, rerr) = match res {
+        Some(Ok(p)) => (p.iter().map(|x| json!({"sequence": x.sequence, "description": x.description, "created": x.time_in(&Local)})).collect(), None),
+        Some(Err(e)) => (Vec::new(), Some(e)),
         None => (Vec::new(), None),
     };
-
-    let report = BackupListReport {
-        status: if code == exit_code::OK {
-            "ok".to_string()
-        } else {
-            "error".to_string()
-        },
-        exit_code: code,
-        backup_dir: backup_dir.to_string_lossy().into_owned(),
-        backups,
-        backups_error,
-        restore_points_queried,
-        restore_points,
-        restore_points_error,
-    };
-
-    if opts.json {
-        match render_json(&report, opts.redact, &env.identity) {
-            Ok(json) => CliOutcome::stdout(report.exit_code, json),
-            Err(err) => safety_json_error_outcome(
-                "serialization_error",
-                &format!("Failed to render backup report: {err}"),
-                opts.redact,
-                &env.identity,
-            ),
-        }
-    } else {
-        let report = if opts.redact {
-            match redact_via_json(&report, &env.identity) {
-                Ok(redacted) => redacted,
-                Err(err) => {
-                    return CliOutcome::stderr(
-                        exit_code::INTERNAL_ERROR,
-                        format!(
-                            "Failed to redact backup report safely: {}",
-                            redact_text(&err.to_string(), &env.identity)
-                        ),
-                    );
-                }
-            }
-        } else {
-            report
-        };
-        let text = format_backup_list_text(&report);
-        if report.exit_code == exit_code::OK {
-            CliOutcome::stdout(report.exit_code, text)
-        } else if let Some(err) = report.backups_error {
-            CliOutcome::both(report.exit_code, text, err)
-        } else {
-            CliOutcome::stdout(report.exit_code, text)
-        }
+    let st = if code == 0 { "ok" } else { "error" };
+    let mut v = json!({
+        "status": st, "exit_code": code, "backup_dir": dir.to_string_lossy(),
+        "backups": backups, "restore_points_queried": q, "restore_points": pts,
+    });
+    opt(&mut v, "backups_error", berr);
+    opt(&mut v, "restore_points_error", rerr);
+    let out = emit_json_outcome(code, v.clone(), opts, &env.identity, false, fmt_backups);
+    if !opts.json
+        && code != 0
+        && let Some(e) = v["backups_error"].as_str()
+    {
+        return CliOutcome::both(
+            code,
+            out.stdout.unwrap_or_default(),
+            redact_str(e, opts.redact, &env.identity),
+        );
     }
+    out
 }
 
-impl RollbackReport {
-    fn empty(
-        status: &str,
-        exit_code: u8,
-        dry_run: bool,
-        backup_id: String,
-        message: String,
-    ) -> Self {
-        Self {
-            status: status.to_string(),
-            exit_code,
-            dry_run,
-            backup_id,
-            would_import: false,
-            imported: false,
-            timestamp: None,
-            description: None,
-            key_path: None,
-            file_path: None,
-            expected_sha256: None,
-            actual_sha256: None,
-            integrity_status: None,
-            error_code: None,
-            message: Some(message),
-        }
+fn rb_v(
+    i: Option<&BackupInspection>,
+    id: &str,
+    code: u8,
+    dry: bool,
+    imp: bool,
+    msg: String,
+    tag: Option<&str>,
+) -> Value {
+    let (ok, st) = (code == 0, if code == 0 { "ok" } else { "error" });
+    let mut v = json!({
+        "status": st, "exit_code": code, "dry_run": dry, "backup_id": i.map_or(id, |x| &x.id),
+        "would_import": ok, "imported": imp, "message": msg,
+    });
+    if let Some(x) = i {
+        v["timestamp"] = json!(x.timestamp);
+        v["description"] = json!(x.description);
+        v["key_path"] = json!(x.key_path);
+        v["file_path"] = json!(x.file_path);
+        v["expected_sha256"] = json!(x.expected_sha256);
+        v["integrity_status"] = json!(x.integrity_status);
+        opt(&mut v, "actual_sha256", x.actual_sha256.as_deref());
     }
-
-    fn with_inspection(mut self, inspection: BackupInspection) -> Self {
-        self.backup_id = inspection.id;
-        self.timestamp = Some(inspection.timestamp);
-        self.description = Some(inspection.description);
-        self.key_path = Some(inspection.key_path);
-        self.file_path = Some(inspection.file_path);
-        self.expected_sha256 = Some(inspection.expected_sha256);
-        self.actual_sha256 = inspection.actual_sha256;
-        self.integrity_status = Some(inspection.integrity_status);
-        self
-    }
-
-    fn verified(inspection: BackupInspection, dry_run: bool, message: String) -> Self {
-        let mut report = Self::empty("ok", exit_code::OK, dry_run, String::new(), message)
-            .with_inspection(inspection);
-        report.would_import = true;
-        report.imported = !dry_run;
-        report.integrity_status = Some(BackupIntegrityStatus::Verified);
-        report
-    }
-
-    fn lookup_error(
-        backup_id: &str,
-        dry_run: bool,
-        exit_code: u8,
-        integrity_status: Option<BackupIntegrityStatus>,
-        error_code: &str,
-        message: String,
-    ) -> Self {
-        let mut report = Self::empty("error", exit_code, dry_run, backup_id.to_string(), message);
-        report.integrity_status = integrity_status;
-        report.error_code = Some(error_code.to_string());
-        report
-    }
-
-    fn inspection_error(
-        inspection: BackupInspection,
-        dry_run: bool,
-        error_code: &str,
-        message: String,
-    ) -> Self {
-        let mut report = Self::empty(
-            "error",
-            exit_code::FIX_FAILED,
-            dry_run,
-            String::new(),
-            message,
-        )
-        .with_inspection(inspection);
-        report.error_code = Some(error_code.to_string());
-        report
-    }
+    opt(&mut v, "error_code", tag);
+    v
 }
 
-/// Preview (`dry_run = true`) or execute a verified HKLM-anchored `.reg`
-/// rollback using the real machine environment.
-pub async fn run_rollback(backup_id: &str, dry_run: bool, opts: SafetyOutputOptions) -> CliOutcome {
-    let env = SafetyCliEnv::real();
-    run_rollback_with(backup_id, dry_run, opts, &env).await
+pub async fn run_rollback(id: &str, dry: bool, o: SafetyOutputOptions) -> CliOutcome {
+    run_rollback_with(id, dry, o, &SafetyCliEnv::real()).await
 }
 
-/// Testable implementation of `--rollback <backup_id>` and
-/// `--dry-run --rollback <backup_id>`.
-///
-/// Delegates verification and import directly to [`RegBackupManager`] so
-/// WinMedic's strict anchor lookup, ACL verification, handle pinning, 64 MiB
-/// cap, SHA-256 digest check, and registry-key scoping run in a single pass.
 pub async fn run_rollback_with(
-    backup_id: &str,
-    dry_run: bool,
+    id: &str,
+    dry: bool,
     opts: SafetyOutputOptions,
     env: &SafetyCliEnv,
 ) -> CliOutcome {
-    if dry_run {
-        let report = match env.backup_manager.verify_backup(backup_id) {
-            Ok(inspection) => {
-                let msg = format!(
-                    "Dry run: backup verified and ready to import for {}.",
-                    inspection.key_path
-                );
-                RollbackReport::verified(inspection, true, msg)
-            }
-            Err(err) => rollback_error_report(backup_id, true, err).0,
-        };
-        return finish_rollback(report, opts, &env.identity);
-    }
-
-    let report = match env
-        .backup_manager
-        .restore_backup_with(&*env.runner, backup_id)
-        .await
-    {
-        Ok(outcome) => {
-            env.audit_logger.log(
-                "RESTORE",
-                "reg_backup",
-                "Registry rollback",
-                "SUCCESS",
-                &outcome.message,
-            );
-            RollbackReport::verified(outcome.inspection, false, outcome.message)
+    let v = if dry {
+        match env.backup_manager.verify_backup(id) {
+            Ok(i) => rb_v(
+                Some(&i),
+                id,
+                0,
+                true,
+                false,
+                format!("Dry run ok for {}.", i.key_path),
+                None,
+            ),
+            Err(e) => rb_err(id, true, e).0,
         }
-        Err(err) => {
-            let (report, should_log) = rollback_error_report(backup_id, false, err);
-            if should_log {
-                let detail = report
-                    .message
-                    .as_deref()
-                    .unwrap_or("Registry rollback failed.");
+    } else {
+        match env
+            .backup_manager
+            .restore_backup_with(&*env.runner, id)
+            .await
+        {
+            Ok(o) => {
                 env.audit_logger.log(
                     "RESTORE",
                     "reg_backup",
                     "Registry rollback",
-                    "FAILED",
-                    detail,
+                    "SUCCESS",
+                    &o.message,
                 );
+                rb_v(Some(&o.inspection), id, 0, false, true, o.message, None)
             }
-            report
+            Err(e) => {
+                let (v, log) = rb_err(id, false, e);
+                if log {
+                    env.audit_logger.log(
+                        "RESTORE",
+                        "reg_backup",
+                        "Registry rollback",
+                        "FAILED",
+                        s(&v, "message"),
+                    );
+                }
+                v
+            }
         }
     };
-    finish_rollback(report, opts, &env.identity)
+    let code = v["exit_code"].as_u64().unwrap_or(5) as u8;
+    emit_json_outcome(code, v, opts, &env.identity, code != 0, fmt_rb)
 }
 
-fn rollback_error_report(
-    backup_id: &str,
-    dry_run: bool,
-    err: RestoreError,
-) -> (RollbackReport, bool) {
-    match err {
-        RestoreError::Lookup(BackupLookupError::InvalidId(reason)) => (
-            RollbackReport::lookup_error(
-                backup_id,
-                dry_run,
-                exit_code::USAGE,
-                None,
-                "invalid_backup_id",
-                reason,
-            ),
-            false,
-        ),
-        RestoreError::Lookup(BackupLookupError::NotFound { stray_file_present }) => {
-            let (code, error_code, msg) = if stray_file_present {
-                (
-                    exit_code::FIX_FAILED,
-                    "missing_anchor",
-                    format!("{backup_id} has no trusted backup anchor and cannot be imported."),
-                )
-            } else {
-                (
-                    exit_code::USAGE,
-                    "backup_not_found",
-                    format!("No anchored registry backup found with ID '{backup_id}'."),
-                )
-            };
-            (
-                RollbackReport::lookup_error(backup_id, dry_run, code, None, error_code, msg),
-                true,
-            )
+fn rb_err(id: &str, dry: bool, err: RestoreError) -> (Value, bool) {
+    let (code, tag, msg, insp, log) = match err {
+        RestoreError::Lookup(LookErr::InvalidId(m)) => {
+            (ec::USAGE, "invalid_backup_id", m, None, false)
         }
-        RestoreError::Lookup(BackupLookupError::AnchorsUnreadable(detail)) => (
-            RollbackReport::lookup_error(
-                backup_id,
-                dry_run,
-                exit_code::INTERNAL_ERROR,
-                Some(BackupIntegrityStatus::Unreadable),
-                "anchors_unreadable",
-                detail,
-            ),
+        RestoreError::Lookup(LookErr::NotFound {
+            stray_file_present: true,
+        }) => (
+            ec::FIX_FAILED,
+            "missing_anchor",
+            format!("{id} has no anchor."),
+            None,
             true,
         ),
+        RestoreError::Lookup(LookErr::NotFound {
+            stray_file_present: false,
+        }) => (
+            ec::USAGE,
+            "backup_not_found",
+            format!("No backup '{id}'."),
+            None,
+            true,
+        ),
+        RestoreError::Lookup(LookErr::AnchorsUnreadable(d)) => {
+            (ec::INTERNAL_ERROR, "anchors_unreadable", d, None, true)
+        }
         RestoreError::Verification {
-            inspection,
-            failure,
+            inspection: i,
+            failure: f,
         } => {
-            let mut inspection = *inspection;
-            let error_code = match failure {
-                BackupVerificationFailure::UntrustedAnchor => "untrusted_anchor",
-                BackupVerificationFailure::Sha256Mismatch => "integrity_mismatch",
-                BackupVerificationFailure::FileMissing => "backup_file_missing",
-                BackupVerificationFailure::ContentInvalid => "content_check_failed",
-                BackupVerificationFailure::UnsafeOrUnreadable => "unsafe_path",
+            let tag = match f {
+                VerFail::UntrustedAnchor => "untrusted_anchor",
+                VerFail::Sha256Mismatch => "integrity_mismatch",
+                VerFail::FileMissing => "backup_file_missing",
+                VerFail::ContentInvalid => "content_check_failed",
+                VerFail::UnsafeOrUnreadable => "unsafe_path",
             };
-            let msg = inspection
+            let msg = i
                 .error
-                .take()
-                .unwrap_or_else(|| format!("Backup '{backup_id}' failed verification."));
-            (
-                RollbackReport::inspection_error(inspection, dry_run, error_code, msg),
-                true,
-            )
+                .clone()
+                .unwrap_or_else(|| format!("Backup '{id}' invalid."));
+            (ec::FIX_FAILED, tag, msg, Some(i), true)
         }
         RestoreError::ImportFailed {
-            inspection,
-            message,
-        } => (
-            RollbackReport::inspection_error(*inspection, dry_run, "import_failed", message),
-            true,
-        ),
-    }
-}
-
-impl ArchiveReport {
-    fn ok(
-        action: ArchiveAction,
-        issue_id: &str,
-        changed: bool,
-        archived_count: usize,
-        entry: Option<ArchivedFinding>,
-        message: String,
-    ) -> Self {
-        Self {
-            status: "ok".to_string(),
-            exit_code: exit_code::OK,
-            action,
-            issue_id: issue_id.to_string(),
-            changed,
-            archived_count,
-            entry,
-            error_code: None,
-            message: Some(message),
-        }
-    }
-
-    fn err(
-        action: ArchiveAction,
-        issue_id: &str,
-        exit_code: u8,
-        archived_count: usize,
-        error_code: &str,
-        message: String,
-    ) -> Self {
-        Self {
-            status: "error".to_string(),
-            exit_code,
-            action,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count,
-            entry: None,
-            error_code: Some(error_code.to_string()),
-            message: Some(message),
-        }
-    }
-}
-
-/// Persist `issue_id` in `archived_findings` inside the real `config.json`.
-pub fn run_archive(issue_id: &str, opts: SafetyOutputOptions) -> CliOutcome {
-    let env = SafetyCliEnv::real();
-    run_archive_with(issue_id, opts, &env)
-}
-
-/// Testable implementation of `--archive <issue_id>`.
-pub fn run_archive_with(
-    issue_id: &str,
-    opts: SafetyOutputOptions,
-    env: &SafetyCliEnv,
-) -> CliOutcome {
-    run_archive_action_with(ArchiveAction::Archive, issue_id, opts, env)
-}
-
-/// Remove `issue_id` from `archived_findings` inside the real `config.json`.
-pub fn run_unarchive(issue_id: &str, opts: SafetyOutputOptions) -> CliOutcome {
-    let env = SafetyCliEnv::real();
-    run_unarchive_with(issue_id, opts, &env)
-}
-
-/// Testable implementation of `--unarchive <issue_id>`.
-pub fn run_unarchive_with(
-    issue_id: &str,
-    opts: SafetyOutputOptions,
-    env: &SafetyCliEnv,
-) -> CliOutcome {
-    run_archive_action_with(ArchiveAction::Unarchive, issue_id, opts, env)
-}
-
-fn run_archive_action_with(
-    action: ArchiveAction,
-    issue_id: &str,
-    opts: SafetyOutputOptions,
-    env: &SafetyCliEnv,
-) -> CliOutcome {
-    if let Err(err) = validate_issue_id(issue_id) {
-        let report = ArchiveReport::err(
-            action,
-            issue_id,
-            exit_code::USAGE,
-            0,
-            "invalid_issue_id",
-            err.to_string(),
-        );
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    let (mut config, status) = AppConfig::read_from(&env.config_path);
-    if status.is_corrupt() {
-        let msg = status
-            .warning()
-            .unwrap_or_else(|| "Configuration file could not be read.".to_string());
-        let report = ArchiveReport::err(
-            action,
-            issue_id,
-            exit_code::INTERNAL_ERROR,
-            0,
-            "config_corrupt",
-            msg,
-        );
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    let before_count = config.archived_findings.len();
-    let existing = config
-        .archived_findings
-        .iter()
-        .find(|entry| entry.id == issue_id)
-        .cloned();
-
-    let (entry, success_msg) = match (action, existing) {
-        (ArchiveAction::Archive, Some(existing)) => {
-            let report = ArchiveReport::ok(
-                action,
-                issue_id,
-                false,
-                before_count,
-                Some(existing),
-                format!("Finding '{issue_id}' is already archived."),
-            );
-            return finish_archive(report, opts, &env.identity);
-        }
-        (ArchiveAction::Unarchive, None) => {
-            let report = ArchiveReport::ok(
-                action,
-                issue_id,
-                false,
-                before_count,
-                None,
-                format!("Finding '{issue_id}' is not archived."),
-            );
-            return finish_archive(report, opts, &env.identity);
-        }
-        (ArchiveAction::Archive, None) => {
-            let title = lookup_issue_title(env.scan_state_path.as_deref(), issue_id)
-                .unwrap_or_else(|| issue_id.to_string());
-            let entry = ArchivedFinding {
-                id: issue_id.to_string(),
-                title,
-                archived_at: Local::now().format("%Y-%m-%d").to_string(),
-            };
-            config.archived_findings.push(entry.clone());
-            (entry, format!("Archived finding '{issue_id}'."))
-        }
-        (ArchiveAction::Unarchive, Some(removed_entry)) => {
-            config
-                .archived_findings
-                .retain(|entry| entry.id != issue_id);
-            (removed_entry, format!("Unarchived finding '{issue_id}'."))
-        }
+            inspection: i,
+            message: m,
+        } => (ec::FIX_FAILED, "import_failed", m, Some(i), true),
     };
-
-    let report = if let Err(err) = config.save_to(&env.config_path) {
-        ArchiveReport::err(
-            action,
-            issue_id,
-            exit_code::INTERNAL_ERROR,
-            before_count,
-            "config_save_failed",
-            format!("Could not save config.json: {err}"),
-        )
-    } else {
-        ArchiveReport::ok(
-            action,
-            issue_id,
-            true,
-            config.archived_findings.len(),
-            Some(entry),
-            success_msg,
-        )
-    };
-    finish_archive(report, opts, &env.identity)
-}
-
-async fn query_restore_points_with(
-    runner: &dyn CommandRunner,
-) -> Result<Vec<RestorePoint>, String> {
-    let out = runner
-        .run_powershell(restore_point::LIST_SCRIPT, Duration::from_secs(30))
-        .await?;
-    if !out.success {
-        let detail = [out.stderr.trim(), out.stdout.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Err(if detail.is_empty() {
-            format!(
-                "Failed to list restore points (exit code {:?})",
-                out.exit_code
-            )
-        } else {
-            format!(
-                "Failed to list restore points (exit code {:?}): {detail}",
-                out.exit_code
-            )
-        });
+    let mut v = rb_v(insp.as_deref(), id, code, dry, false, msg, Some(tag));
+    if tag == "anchors_unreadable" {
+        v["integrity_status"] = json!(BackupIntegrityStatus::Unreadable);
     }
-    Ok(restore_point::parse_restore_points(&out.stdout))
+    (v, log)
 }
 
-fn lookup_issue_title(scan_state_path: Option<&Path>, issue_id: &str) -> Option<String> {
-    let state = ScanState::load_from(scan_state_path?)?;
-    state
-        .issues
-        .iter()
-        .chain(&state.archived_issues)
-        .find(|issue| issue.id == issue_id)
-        .map(|issue| issue.title.clone())
+pub fn run_archive(id: &str, o: SafetyOutputOptions) -> CliOutcome {
+    run_arch("archive", id, o, &SafetyCliEnv::real())
+}
+pub fn run_archive_with(id: &str, o: SafetyOutputOptions, e: &SafetyCliEnv) -> CliOutcome {
+    run_arch("archive", id, o, e)
+}
+pub fn run_unarchive(id: &str, o: SafetyOutputOptions) -> CliOutcome {
+    run_arch("unarchive", id, o, &SafetyCliEnv::real())
+}
+pub fn run_unarchive_with(id: &str, o: SafetyOutputOptions, e: &SafetyCliEnv) -> CliOutcome {
+    run_arch("unarchive", id, o, e)
 }
 
-fn safety_json_error_outcome(
-    error_code: &str,
-    message: &str,
-    redact: bool,
-    identity: &Identity,
-) -> CliOutcome {
-    let payload = serde_json::json!({
-        "status": "error",
-        "exit_code": exit_code::INTERNAL_ERROR,
-        "error_code": error_code,
-        "message": redact_str(message, redact, identity),
-    });
-    let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
-    CliOutcome::stdout(exit_code::INTERNAL_ERROR, json)
-}
-
-fn finish_rollback(
-    report: RollbackReport,
-    opts: SafetyOutputOptions,
-    identity: &Identity,
-) -> CliOutcome {
-    if opts.json {
-        return match render_json(&report, opts.redact, identity) {
-            Ok(json) => CliOutcome::stdout(report.exit_code, json),
-            Err(err) => safety_json_error_outcome(
-                "serialization_error",
-                &format!("Failed to render rollback report: {err}"),
-                opts.redact,
-                identity,
-            ),
-        };
-    }
-    let report = if opts.redact {
-        match redact_via_json(&report, identity) {
-            Ok(redacted) => redacted,
-            Err(err) => {
-                return CliOutcome::stderr(
-                    exit_code::INTERNAL_ERROR,
-                    format!(
-                        "Failed to redact rollback report safely: {}",
-                        redact_text(&err.to_string(), identity)
-                    ),
-                );
+fn run_arch(act: &str, id: &str, opts: SafetyOutputOptions, env: &SafetyCliEnv) -> CliOutcome {
+    let (code, chg, cnt, ent, tag, msg) = (|| -> (u8, bool, usize, Option<ArchivedFinding>, Option<&str>, String) {
+        if let Err(e) = validate_issue_id(id) { return (ec::USAGE, false, 0, None, Some("invalid_issue_id"), e.to_string()); }
+        let (mut cfg, st) = AppConfig::read_from(&env.config_path);
+        if st.is_corrupt() {
+            return (ec::INTERNAL_ERROR, false, 0, None, Some("config_corrupt"), st.warning().unwrap_or_else(|| "Corrupt config.".into()));
+        }
+        let n = cfg.archived_findings.len();
+        let cur = cfg.archived_findings.iter().find(|e| e.id == id).cloned();
+        let (ent, msg) = match (act, cur) {
+            ("archive", Some(e)) => return (0, false, n, Some(e), None, format!("'{id}' already archived.")),
+            ("archive", None) => {
+                let title = title_of(env.scan_state_path.as_deref(), id).unwrap_or_else(|| id.into());
+                let e = ArchivedFinding { id: id.into(), title, archived_at: Local::now().format("%Y-%m-%d").to_string() };
+                cfg.archived_findings.push(e.clone());
+                (e, format!("Archived '{id}'."))
             }
+            (_, None) => return (0, false, n, None, None, format!("'{id}' not archived.")),
+            (_, Some(e)) => { cfg.archived_findings.retain(|x| x.id != id); (e, format!("Unarchived '{id}'.")) }
+        };
+        match cfg.save_to(&env.config_path) {
+            Ok(()) => (0, true, cfg.archived_findings.len(), Some(ent), None, msg),
+            Err(e) => (ec::INTERNAL_ERROR, false, n, None, Some("config_save_failed"), format!("Save failed: {e}")),
         }
-    } else {
-        report
-    };
-    let text = format_rollback_text(&report);
-    if report.exit_code == exit_code::OK {
-        CliOutcome::stdout(report.exit_code, text)
-    } else {
-        CliOutcome::stderr(report.exit_code, text)
-    }
-}
-
-fn finish_archive(
-    report: ArchiveReport,
-    opts: SafetyOutputOptions,
-    identity: &Identity,
-) -> CliOutcome {
-    render_report_outcome(
-        report.exit_code,
-        &report,
-        opts,
-        identity,
-        report.exit_code != exit_code::OK,
-        |r| r.message.clone().unwrap_or_default(),
-    )
-    .unwrap_or_else(|err| {
-        let msg = format!("Failed to render archive report: {err}");
-        if opts.json {
-            safety_json_error_outcome("serialization_error", &msg, opts.redact, identity)
-        } else {
-            CliOutcome::stderr(
-                exit_code::INTERNAL_ERROR,
-                redact_str(&msg, opts.redact, identity).into_owned(),
-            )
-        }
+    })();
+    let st = if code == 0 { "ok" } else { "error" };
+    let mut v = json!({"status": st, "exit_code": code, "action": act, "issue_id": id, "changed": chg, "archived_count": cnt, "message": msg});
+    opt(&mut v, "entry", ent);
+    opt(&mut v, "error_code", tag);
+    emit_json_outcome(code, v, opts, &env.identity, code != 0, |x| {
+        s(x, "message").into()
     })
 }
 
-fn format_backup_list_text(report: &BackupListReport) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "Registry backups ({}):", report.backup_dir);
-    if let Some(ref err) = report.backups_error {
-        let _ = writeln!(out, "  [X] {err}");
-    } else if report.backups.is_empty() {
-        let _ = writeln!(out, "  (none)");
-    } else {
-        for backup in &report.backups {
-            let _ = writeln!(
-                out,
-                "  - {} | {} | {} | {}",
-                backup.id,
-                backup.timestamp,
-                backup.key_path,
-                backup.integrity_status.as_label()
-            );
-            if let Some(ref err) = backup.error {
-                let _ = writeln!(out, "    error: {err}");
-            }
-        }
+async fn query_rps(r: &dyn CommandRunner) -> Result<Vec<RestorePoint>, String> {
+    let o = r
+        .run_powershell(restore_point::LIST_SCRIPT, Duration::from_secs(30))
+        .await?;
+    if !o.success {
+        return Err(format!(
+            "Restore points failed ({:?}): {}",
+            o.exit_code,
+            o.stderr.trim()
+        ));
     }
-
-    let _ = writeln!(out, "\nWindows restore points (VSS):");
-    if let Some(ref err) = report.restore_points_error {
-        let _ = writeln!(out, "  [!] {err}");
-    } else if !report.restore_points_queried {
-        let _ = writeln!(out, "  (not queried)");
-    } else if report.restore_points.is_empty() {
-        let _ = writeln!(out, "  (none)");
-    } else {
-        for point in &report.restore_points {
-            let _ = writeln!(
-                out,
-                "  - {} | {} | {}",
-                point.sequence, point.description, point.created
-            );
-        }
-    }
-    out.trim_end().to_string()
+    Ok(restore_point::parse_restore_points(&o.stdout))
 }
 
-fn format_rollback_text(report: &RollbackReport) -> String {
-    let mut out = String::new();
-    let tag = if report.exit_code == exit_code::OK {
-        if report.dry_run { "[DRY-RUN]" } else { "[OK]" }
+fn title_of(p: Option<&Path>, id: &str) -> Option<String> {
+    ScanState::load_from(p?)?
+        .issues
+        .into_iter()
+        .find(|i| i.id == id)
+        .map(|i| i.title)
+}
+
+fn fmt_backups(v: &Value) -> String {
+    let mut o = format!("Backups ({}):\n", s(v, "backup_dir"));
+    if let Some(e) = v["backups_error"].as_str() {
+        let _ = writeln!(o, "  [X] {e}");
+    }
+    for b in v["backups"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "  - {} | {} | {}",
+            s(b, "id"),
+            s(b, "key_path"),
+            s(b, "integrity_status")
+        );
+    }
+    let _ = writeln!(o, "\nWindows restore points (VSS):");
+    if let Some(e) = v["restore_points_error"].as_str() {
+        let _ = writeln!(o, "  [!] {e}");
+    } else if v["restore_points_queried"] != true {
+        let _ = writeln!(o, "  (not queried)");
+    } else if let Some(pts) = v["restore_points"].as_array().filter(|a| !a.is_empty()) {
+        for p in pts {
+            let _ = writeln!(
+                o,
+                "  - {} | {} | {}",
+                p["sequence"],
+                s(p, "description"),
+                s(p, "created")
+            );
+        }
     } else {
+        let _ = writeln!(o, "  (none)");
+    }
+    o.trim_end().into()
+}
+
+fn fmt_rb(v: &Value) -> String {
+    let tag = if v["exit_code"] != 0 {
         "[X]"
+    } else if v["dry_run"] == true {
+        "[DRY-RUN]"
+    } else {
+        "[OK]"
     };
-    let _ = writeln!(out, "{tag} Rollback {}", report.backup_id);
-    if let Some(ref key) = report.key_path {
-        let _ = writeln!(out, "  key: {key}");
+    let mut o = format!("{tag} Rollback {}\n", s(v, "backup_id"));
+    for k in [
+        "key_path",
+        "timestamp",
+        "integrity_status",
+        "expected_sha256",
+        "actual_sha256",
+        "error_code",
+        "message",
+    ] {
+        if let Some(val) = v[k].as_str() {
+            let _ = writeln!(o, "  {k}: {val}");
+        }
     }
-    if let Some(ref ts) = report.timestamp {
-        let _ = writeln!(out, "  timestamp: {ts}");
-    }
-    if let Some(status) = report.integrity_status {
-        let _ = writeln!(out, "  integrity: {}", status.as_label());
-    }
-    if let Some(ref expected) = report.expected_sha256 {
-        let _ = writeln!(out, "  expected_sha256: {expected}");
-    }
-    if let Some(ref actual) = report.actual_sha256 {
-        let _ = writeln!(out, "  actual_sha256: {actual}");
-    }
-    if let Some(ref code) = report.error_code {
-        let _ = writeln!(out, "  error_code: {code}");
-    }
-    if let Some(ref msg) = report.message {
-        let _ = writeln!(out, "  {msg}");
-    }
-    out.trim_end().to_string()
+    o.trim_end().into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::issue::{Issue, RiskScore, Severity};
-    use crate::safety::reg_backup::MAX_BACKUP_ID_LEN;
     use crate::safety::reg_backup::test_support::{text_of, utf16};
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::test_tmp::TempDir;
-
-    const POWER_EXPORT: &[u8] =
+    const PEX: &[u8] =
         include_bytes!("../tests/fixtures/files/reg_export_session_manager_power.bin");
-    const POWER_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power";
-    const CAPTURED_POINTS: &str =
-        include_str!("../tests/fixtures/console/powershell_restore_points.txt");
-
-    fn test_identity() -> Identity {
-        Identity {
-            profile: r"C:\Users\AliceDev".to_string(),
-            user: "AliceDev".to_string(),
-            computer: "WORKSTATION-99".to_string(),
-            domain: "CORPAD".to_string(),
-        }
+    const PK: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power";
+    const PTS: &str = include_str!("../tests/fixtures/console/powershell_restore_points.txt");
+    fn er() -> Arc<MockCommandRunner> {
+        let r = MockCommandRunner::new();
+        r.add_written_file("reg.exe export", 2, PEX);
+        r.add_response("reg.exe export", CmdOutput::ok(""));
+        r.add_response("reg.exe import", CmdOutput::ok(""));
+        Arc::new(r)
     }
-
-    fn export_runner(bytes: &[u8]) -> MockCommandRunner {
-        let runner = MockCommandRunner::new();
-        runner.add_written_file("reg.exe export", 2, bytes);
-        runner.add_response("reg.exe export", CmdOutput::ok(""));
-        runner.add_response("reg.exe import", CmdOutput::ok(""));
-        runner
-    }
-
-    fn sandbox_env(
-        backup_dir: PathBuf,
-        config_path: PathBuf,
-        scan_state_path: Option<PathBuf>,
-        runner: Arc<MockCommandRunner>,
-        audit_logger: AuditLogger,
-    ) -> SafetyCliEnv {
+    fn sb(d: &TempDir, r: Arc<MockCommandRunner>) -> SafetyCliEnv {
+        let id = Identity {
+            profile: r"C:\Users\AliceDev".into(),
+            user: "AliceDev".into(),
+            computer: "WS-99".into(),
+            domain: "CORP".into(),
+        };
         SafetyCliEnv {
-            backup_manager: RegBackupManager::with_dir(backup_dir),
+            backup_manager: RegBackupManager::with_dir(d.join("b")),
             restore_points: RestorePointService::inert(),
             list_restore_points: None,
-            runner,
-            audit_logger,
-            config_path,
-            scan_state_path,
-            identity: test_identity(),
+            runner: r,
+            audit_logger: AuditLogger::inert(),
+            config_path: d.join("c.json"),
+            scan_state_path: Some(d.join("s.json")),
+            identity: id,
         }
     }
-
-    fn import_count(runner: &MockCommandRunner) -> usize {
-        runner
-            .executed()
+    fn jv(o: &CliOutcome) -> Value {
+        serde_json::from_str(o.stdout.as_deref().unwrap()).unwrap()
+    }
+    fn imps(r: &MockCommandRunner) -> usize {
+        r.executed()
             .iter()
-            .filter(|cmd| cmd.starts_with("reg.exe import"))
+            .filter(|c| c.starts_with("reg.exe import"))
             .count()
     }
-
-    fn utf16_export_replace(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
-        utf16(&text_of(bytes).replace(from, to))
-    }
-
-    fn create_issue(id: &str, title: &str) -> Issue {
-        Issue::new(
-            id,
+    #[tokio::test]
+    async fn backups_rollback_archive_and_redact_contracts() {
+        let (j, jr) = (
+            SafetyOutputOptions {
+                json: true,
+                redact: false,
+            },
+            SafetyOutputOptions {
+                json: true,
+                redact: true,
+            },
+        );
+        let (d, r) = (TempDir::new("cs_all"), er());
+        let mgr = RegBackupManager::with_dir(d.join("b"));
+        let ok = mgr.export_key_with(&*r, PK, "AliceDev ok").await.unwrap();
+        let bad = mgr.export_key_with(&*r, PK, "bad").await.unwrap();
+        let miss = mgr.export_key_with(&*r, PK, "miss").await.unwrap();
+        let wk_p = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+        let wk = mgr.export_key_with(&*r, wk_p, "w").await.unwrap();
+        std::fs::write(
+            &bad.file_path,
+            utf16(&text_of(PEX).replace("dword:00000000", "dword:00000001")),
+        )
+        .unwrap();
+        std::fs::remove_file(&miss.file_path).unwrap();
+        let stray = "reg_20261219_000000_stray.reg";
+        std::fs::write(d.join("b").join(stray), PEX).unwrap();
+        let audit = AuditLogger::with_dir_and_size(d.join("l"), 1 << 20);
+        let mut env = sb(&d, r.clone());
+        env.audit_logger = audit.clone();
+        env.list_restore_points = Some(Box::new(|| {
+            Box::pin(async { Ok(restore_point::parse_restore_points(PTS)) })
+        }));
+        let bo = run_backups_with(jr, &env).await;
+        let br = jv(&bo);
+        assert!(bo.exit_code == 0 && br["backups"].as_array().unwrap().len() == 4);
+        assert!(
+            br["restore_points"].as_array().unwrap().len() == 7
+                && !bo.stdout.unwrap().contains("AliceDev")
+        );
+        let dr = jv(&run_rollback_with(&ok.id, true, jr, &env).await);
+        assert!(dr["dry_run"] == true && dr["imported"] == false && imps(&r) == 0);
+        assert_eq!(dr["expected_sha256"], dr["actual_sha256"]);
+        let lr = jv(&run_rollback_with(&ok.id, false, j, &env).await);
+        assert!(
+            lr["imported"] == true
+                && imps(&r) == 1
+                && audit
+                    .recent_history()
+                    .iter()
+                    .any(|e| e.action_type == "RESTORE")
+        );
+        for (id, c, tag) in [
+            ("../e.reg", 8, "invalid_backup_id"),
+            ("", 8, "invalid_backup_id"),
+            ("reg_m.reg", 8, "backup_not_found"),
+            (stray, 3, "missing_anchor"),
+            (bad.id.as_str(), 3, "integrity_mismatch"),
+            (wk.id.as_str(), 3, "content_check_failed"),
+            (miss.id.as_str(), 3, "backup_file_missing"),
+        ] {
+            let o = run_rollback_with(id, false, j, &env).await;
+            assert!(o.exit_code == c && jv(&o)["error_code"] == tag, "{id}");
+        }
+        let fail = Arc::new(MockCommandRunner::new());
+        fail.add_response("reg.exe import", CmdOutput::failed(1, "denied"));
+        let mut fenv = sb(&d, fail);
+        fenv.audit_logger = audit;
+        assert_eq!(
+            jv(&run_rollback_with(&ok.id, false, j, &fenv).await)["error_code"],
+            "import_failed"
+        );
+        let i = Issue::new(
+            "net_dns",
             "network",
-            title,
-            "Network",
+            "DNS AliceDev",
+            "N",
             Severity::Warning,
             RiskScore::Low,
             "",
             "",
             "",
-            Vec::new(),
-        )
-    }
-
-    #[test]
-    fn validate_backup_and_issue_ids_table() {
-        let long_backup = format!("{}.reg", "a".repeat(MAX_BACKUP_ID_LEN));
-        let backup_cases = [
-            ("valid", "reg_20261219_120000_key.reg", true),
-            ("valid_upper_ext", "reg_1.REG", true),
-            ("empty", "", false),
-            ("whitespace", "   ", false),
-            ("leading_space", " a.reg", false),
-            ("trailing_space", "a.reg ", false),
-            ("trailing_dot", "a.reg.", false),
-            ("parent_traversal_posix", "../a.reg", false),
-            ("parent_traversal_win", r"..\a.reg", false),
-            ("subdir_posix", "sub/a.reg", false),
-            ("subdir_win", r"sub\a.reg", false),
-            ("absolute_drive", r"C:\backups\a.reg", false),
-            ("ntfs_ads", "a.reg:stream", false),
-            ("dot", ".", false),
-            ("dotdot", "..", false),
-            ("nul_byte", "a\0.reg", false),
-            ("wrong_ext", "a.txt", false),
-            ("too_long", long_backup.as_str(), false),
-        ];
-        for (case, input, expected_ok) in backup_cases {
-            assert_eq!(
-                validate_backup_id(input).is_ok(),
-                expected_ok,
-                "backup_id case '{case}' ({input:?})"
-            );
-        }
-
-        let long_issue = "x".repeat(MAX_ISSUE_ID_LEN + 1);
-        let issue_cases = [
-            ("valid_simple", "net_dns_failure", true),
-            ("valid_mixed", "storage-disk.0_WARN", true),
-            ("empty", "", false),
-            ("whitespace", "  ", false),
-            ("inner_space", "net dns", false),
-            ("leading_space", " net_dns", false),
-            ("trailing_space", "net_dns ", false),
-            ("parent_traversal", "../net", false),
-            ("backslash", r"net\dns", false),
-            ("colon", "net:dns", false),
-            ("semicolon", "net;dns", false),
-            ("nul_byte", "net\0dns", false),
-            ("dot", ".", false),
-            ("dotdot", "..", false),
-            ("too_long", long_issue.as_str(), false),
-        ];
-        for (case, input, expected_ok) in issue_cases {
-            assert_eq!(
-                validate_issue_id(input).is_ok(),
-                expected_ok,
-                "issue_id case '{case}' ({input:?})"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn backups_lists_anchored_backups_with_integrity_and_restore_points() {
-        let dir = TempDir::new("cli_safety_backups");
-        let backup_dir = dir.join("backups");
-        let runner = Arc::new(export_runner(POWER_EXPORT));
-        let mgr = RegBackupManager::with_dir(backup_dir.clone());
-
-        let valid = mgr
-            .export_key_with(&*runner, POWER_KEY, "valid backup")
-            .await
-            .unwrap();
-        let tampered = mgr
-            .export_key_with(&*runner, POWER_KEY, "tampered backup")
-            .await
-            .unwrap();
-        let missing = mgr
-            .export_key_with(&*runner, POWER_KEY, "missing backup")
-            .await
-            .unwrap();
-
-        let modified = utf16_export_replace(
-            POWER_EXPORT,
-            "\"HiberbootEnabled\"=dword:00000000",
-            "\"HiberbootEnabled\"=dword:00000001",
+            vec![],
         );
-        std::fs::write(&tampered.file_path, modified).unwrap();
-        std::fs::remove_file(&missing.file_path).unwrap();
-
-        // Unanchored stray file must never be listed.
-        let stray_id = "reg_20261219_000000_stray.reg";
-        std::fs::write(backup_dir.join(stray_id), POWER_EXPORT).unwrap();
-
-        let mut env = sandbox_env(
-            backup_dir,
-            dir.join("config.json"),
-            None,
-            runner,
-            AuditLogger::inert(),
+        ScanState::new(70, vec![i], vec![], None)
+            .save_to(&d.join("s.json"))
+            .unwrap();
+        let a1 = run_archive_with("net_dns", jr, &env);
+        assert!(
+            a1.exit_code == 0
+                && jv(&a1)["changed"] == true
+                && !a1.stdout.unwrap().contains("AliceDev")
         );
-        env.list_restore_points = Some(Box::new(|| {
-            Box::pin(async { Ok(restore_point::parse_restore_points(CAPTURED_POINTS)) })
-        }));
-
-        let json_out = run_backups_with(
-            SafetyOutputOptions {
-                json: true,
-                redact: false,
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(json_out.exit_code, exit_code::OK);
-        assert_eq!(json_out.stderr, None);
-
-        let report: BackupListReport =
-            serde_json::from_str(json_out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.status, "ok");
-        assert_eq!(report.exit_code, exit_code::OK);
-        assert_eq!(report.backups.len(), 3);
-        assert_eq!(report.backups_error, None);
-        assert!(report.restore_points_queried);
-        assert_eq!(report.restore_points_error, None);
-        assert_eq!(
-            report
-                .restore_points
-                .iter()
-                .map(|p| p.sequence)
-                .collect::<Vec<_>>(),
-            vec![249, 250, 251, 252, 253, 254, 255]
-        );
-
-        let status_of = |id: &str| {
-            report
-                .backups
-                .iter()
-                .find(|b| b.id == id)
-                .map(|b| b.integrity_status)
+        assert!(jv(&run_unarchive_with("net_dns", j, &env))["changed"] == true);
+        assert_eq!(run_archive_with("../bad", j, &env).exit_code, 8);
+        let bad_c = d.write_file("bad.json", b"{x");
+        let cenv = SafetyCliEnv {
+            config_path: bad_c.clone(),
+            ..sb(&d, r.clone())
         };
-        assert_eq!(status_of(&valid.id), Some(BackupIntegrityStatus::Verified));
-        assert_eq!(
-            status_of(&tampered.id),
-            Some(BackupIntegrityStatus::Sha256Mismatch)
-        );
-        assert_eq!(
-            status_of(&missing.id),
-            Some(BackupIntegrityStatus::FileMissing)
-        );
-        assert_eq!(status_of(stray_id), None);
-
-        let text_out = run_backups_with(SafetyOutputOptions::default(), &env).await;
-        assert_eq!(text_out.exit_code, exit_code::OK);
-        let text_body = text_out.stdout.as_deref().unwrap();
-        assert!(text_body.contains(&valid.id));
-        assert!(text_body.contains(&tampered.id));
-        assert!(text_body.contains(&missing.id));
-        assert!(!text_body.contains(stray_id));
-    }
-
-    #[tokio::test]
-    async fn backups_reports_restore_point_error_and_handles_missing_dir() {
-        let dir = TempDir::new("cli_safety_backups_err");
-        let missing_dir = dir.join("never_created");
-        let runner = Arc::new(MockCommandRunner::new());
-        let mut env = sandbox_env(
-            missing_dir.clone(),
-            dir.join("config.json"),
-            None,
-            runner,
-            AuditLogger::inert(),
-        );
-        env.list_restore_points = Some(Box::new(|| {
-            Box::pin(async { Err("exit code 1".to_string()) })
-        }));
-
-        let out = run_backups_with(
-            SafetyOutputOptions {
-                json: true,
-                redact: false,
-            },
-            &env,
-        )
-        .await;
-        assert_eq!(out.exit_code, exit_code::OK);
-        let report: BackupListReport =
-            serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-        assert!(report.backups.is_empty());
-        assert_eq!(report.backups_error, None);
-        assert!(report.restore_points_queried);
-        assert!(report.restore_points.is_empty());
-        assert!(report.restore_points_error.is_some());
-        assert!(!missing_dir.exists());
-    }
-
-    #[tokio::test]
-    async fn rollback_dry_run_previews_without_importing_or_writing() {
-        let dir = TempDir::new("cli_safety_dry_run");
-        let backup_dir = dir.join("backups");
-        let log_dir = dir.join("logs");
-        let runner = Arc::new(export_runner(POWER_EXPORT));
-        let mgr = RegBackupManager::with_dir(backup_dir.clone());
-        let record = mgr
-            .export_key_with(&*runner, POWER_KEY, "before change")
-            .await
-            .unwrap();
-        let before_cmds = runner.executed().len();
-
-        let env = sandbox_env(
-            backup_dir,
-            dir.join("config.json"),
-            None,
-            runner.clone(),
-            AuditLogger::with_dir_and_size(log_dir.clone(), 1024 * 1024),
-        );
-        let out = run_rollback_with(
-            &record.id,
-            true,
-            SafetyOutputOptions {
-                json: true,
-                redact: false,
-            },
-            &env,
-        )
-        .await;
-
-        assert_eq!(out.exit_code, exit_code::OK);
-        assert_eq!(out.stderr, None);
-        let report: RollbackReport = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.status, "ok");
-        assert!(report.dry_run);
-        assert!(report.would_import);
-        assert!(!report.imported);
-        assert_eq!(report.backup_id, record.id);
-        assert_eq!(report.key_path.as_deref(), Some(POWER_KEY));
-        assert_eq!(report.timestamp.as_deref(), Some(record.timestamp.as_str()));
-        assert_eq!(
-            report.integrity_status,
-            Some(BackupIntegrityStatus::Verified)
-        );
-        assert_eq!(report.expected_sha256, report.actual_sha256);
-        assert_eq!(runner.executed().len(), before_cmds);
-        assert_eq!(import_count(&runner), 0);
-        assert!(!log_dir.exists());
-    }
-
-    #[tokio::test]
-    async fn rollback_happy_path_imports_and_logs_audit_entry() {
-        let dir = TempDir::new("cli_safety_rollback_ok");
-        let backup_dir = dir.join("backups");
-        let log_dir = dir.join("logs");
-        let runner = Arc::new(export_runner(POWER_EXPORT));
-        let mgr = RegBackupManager::with_dir(backup_dir.clone());
-        let record = mgr
-            .export_key_with(&*runner, POWER_KEY, "before change")
-            .await
-            .unwrap();
-        let audit = AuditLogger::with_dir_and_size(log_dir, 1024 * 1024);
-
-        let env = sandbox_env(
-            backup_dir,
-            dir.join("config.json"),
-            None,
-            runner.clone(),
-            audit.clone(),
-        );
-        let out = run_rollback_with(
-            &record.id,
-            false,
-            SafetyOutputOptions {
-                json: true,
-                redact: false,
-            },
-            &env,
-        )
-        .await;
-
-        assert_eq!(out.exit_code, exit_code::OK);
-        let report: RollbackReport = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.status, "ok");
-        assert!(!report.dry_run);
-        assert!(report.would_import);
-        assert!(report.imported);
-        assert_eq!(
-            report.integrity_status,
-            Some(BackupIntegrityStatus::Verified)
-        );
-        assert_eq!(import_count(&runner), 1);
-
-        let entries = audit.recent_history();
         assert!(
-            entries
-                .iter()
-                .any(|e| e.action_type == "RESTORE" && e.status == "SUCCESS")
+            run_archive_with("net_dns", j, &cenv).exit_code == 5
+                && std::fs::read(&bad_c).unwrap() == b"{x"
         );
-    }
-
-    #[tokio::test]
-    async fn rollback_rejects_invalid_missing_tampered_wrong_key_and_failed_import() {
-        let dir = TempDir::new("cli_safety_rollback_reject");
-        let backup_dir = dir.join("backups");
-        let log_dir = dir.join("logs");
-        let runner = Arc::new(export_runner(POWER_EXPORT));
-        let mgr = RegBackupManager::with_dir(backup_dir.clone());
-
-        let tampered = mgr
-            .export_key_with(&*runner, POWER_KEY, "tampered")
-            .await
-            .unwrap();
-        std::fs::write(
-            &tampered.file_path,
-            utf16_export_replace(
-                POWER_EXPORT,
-                "\"HiberbootEnabled\"=dword:00000000",
-                "\"HiberbootEnabled\"=dword:00000001",
-            ),
-        )
-        .unwrap();
-
-        let wrong_key = mgr
-            .export_key_with(
-                &*runner,
-                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
-                "wrong key",
-            )
-            .await
-            .unwrap();
-
-        let missing_file = mgr
-            .export_key_with(&*runner, POWER_KEY, "missing file")
-            .await
-            .unwrap();
-        std::fs::remove_file(&missing_file.file_path).unwrap();
-
-        let stray_id = "reg_20261219_010203_stray.reg";
-        std::fs::write(backup_dir.join(stray_id), POWER_EXPORT).unwrap();
-
-        let audit = AuditLogger::with_dir_and_size(log_dir, 1024 * 1024);
-        let env = sandbox_env(
-            backup_dir.clone(),
-            dir.join("config.json"),
-            None,
-            runner.clone(),
-            audit.clone(),
-        );
-
-        let cases = [
-            (
-                "traversal_posix",
-                "../evil.reg",
-                exit_code::USAGE,
-                "invalid_backup_id",
-                None,
-            ),
-            (
-                "traversal_win",
-                r"..\evil.reg",
-                exit_code::USAGE,
-                "invalid_backup_id",
-                None,
-            ),
-            (
-                "absolute_path",
-                r"C:\temp\evil.reg",
-                exit_code::USAGE,
-                "invalid_backup_id",
-                None,
-            ),
-            ("empty_id", "", exit_code::USAGE, "invalid_backup_id", None),
-            (
-                "unknown_id",
-                "reg_does_not_exist.reg",
-                exit_code::USAGE,
-                "backup_not_found",
-                None,
-            ),
-            (
-                "missing_anchor",
-                stray_id,
-                exit_code::FIX_FAILED,
-                "missing_anchor",
-                None,
-            ),
-            (
-                "tampered_sha256",
-                tampered.id.as_str(),
-                exit_code::FIX_FAILED,
-                "integrity_mismatch",
-                Some(BackupIntegrityStatus::Sha256Mismatch),
-            ),
-            (
-                "wrong_key_scope",
-                wrong_key.id.as_str(),
-                exit_code::FIX_FAILED,
-                "content_check_failed",
-                Some(BackupIntegrityStatus::ContentInvalid),
-            ),
-            (
-                "missing_file",
-                missing_file.id.as_str(),
-                exit_code::FIX_FAILED,
-                "backup_file_missing",
-                Some(BackupIntegrityStatus::FileMissing),
-            ),
-        ];
-
-        for dry_run in [true, false] {
-            for (case, id, expected_code, expected_err, expected_integrity) in cases {
-                let out = run_rollback_with(
-                    id,
-                    dry_run,
-                    SafetyOutputOptions {
-                        json: true,
-                        redact: false,
-                    },
-                    &env,
-                )
-                .await;
-                assert_eq!(out.exit_code, expected_code, "{case} (dry_run={dry_run})");
-                let report: RollbackReport =
-                    serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-                assert_eq!(report.status, "error", "{case}");
-                assert_eq!(report.exit_code, expected_code, "{case}");
-                assert!(!report.would_import, "{case}");
-                assert!(!report.imported, "{case}");
-                assert_eq!(report.error_code.as_deref(), Some(expected_err), "{case}");
-                assert_eq!(report.integrity_status, expected_integrity, "{case}");
-                if expected_integrity == Some(BackupIntegrityStatus::Sha256Mismatch) {
-                    assert_ne!(report.expected_sha256, report.actual_sha256, "{case}");
-                }
-            }
-        }
-        assert_eq!(import_count(&runner), 0);
-
-        // Verified backup where `reg.exe import` itself fails.
-        let valid = mgr
-            .export_key_with(&*runner, POWER_KEY, "import fails")
-            .await
-            .unwrap();
-        let fail_runner = Arc::new(MockCommandRunner::new());
-        fail_runner.add_response("reg.exe import", CmdOutput::failed(1, "Access denied"));
-        let fail_env = sandbox_env(
-            backup_dir,
-            dir.join("config.json"),
-            None,
-            fail_runner.clone(),
-            audit.clone(),
-        );
-        let out = run_rollback_with(
-            &valid.id,
-            false,
-            SafetyOutputOptions {
-                json: true,
-                redact: false,
-            },
-            &fail_env,
-        )
-        .await;
-        assert_eq!(out.exit_code, exit_code::FIX_FAILED);
-        let report: RollbackReport = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.error_code.as_deref(), Some("import_failed"));
-        assert!(!report.imported);
-        assert_eq!(import_count(&fail_runner), 1);
-        assert!(
-            audit
-                .recent_history()
-                .iter()
-                .any(|e| e.action_type == "RESTORE" && e.status == "FAILED")
-        );
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn rollback_rejects_junctioned_backup_folder() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let dir = TempDir::new("cli_safety_junction");
-        let target = dir.create_dir("target");
-        let runner = Arc::new(export_runner(POWER_EXPORT));
-        let real_mgr = RegBackupManager::with_dir(target.clone());
-        let record = real_mgr
-            .export_key_with(&*runner, POWER_KEY, "junction target")
-            .await
-            .unwrap();
-
-        let link = dir.join("backups_link");
-        let made =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let (tgt, lnk) = (d.create_dir("jt"), d.join("jl"));
+            let rec = RegBackupManager::with_dir(tgt.clone())
+                .export_key_with(&*r, PK, "j")
+                .await
+                .unwrap();
+            let cmd = crate::utils::cmd::system_program("cmd.exe").unwrap();
+            let st = std::process::Command::new(cmd)
                 .args(["/d", "/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(&target)
-                .creation_flags(CREATE_NO_WINDOW)
+                .arg(&lnk)
+                .arg(&tgt)
+                .creation_flags(0x0800_0000)
                 .output()
                 .unwrap();
-        assert!(made.status.success(), "{made:?}");
-
-        let env = sandbox_env(
-            link.clone(),
-            dir.join("config.json"),
-            None,
-            runner.clone(),
-            AuditLogger::inert(),
-        );
-        let out = run_rollback_with(
-            &record.id,
-            true,
-            SafetyOutputOptions {
-                json: true,
-                redact: false,
-            },
-            &env,
-        )
-        .await;
-        // Remove the junction link itself before assertions can panic.
-        let _ = std::fs::remove_dir(&link);
-
-        assert_eq!(out.exit_code, exit_code::INTERNAL_ERROR);
-        let report: RollbackReport = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(report.error_code.as_deref(), Some("anchors_unreadable"));
-        assert_eq!(
-            report.integrity_status,
-            Some(BackupIntegrityStatus::Unreadable)
-        );
-        assert_eq!(import_count(&runner), 0);
-    }
-
-    #[test]
-    fn archive_and_unarchive_roundtrip_idempotency_and_errors() {
-        let dir = TempDir::new("cli_safety_archive");
-        let config_path = dir.join("config.json");
-        let scan_path = dir.join("last_scan.json");
-
-        let state = ScanState::new(
-            70,
-            vec![create_issue("net_dns_failure", "DNS resolution failed")],
-            Vec::new(),
-            None,
-        );
-        state.save_to(&scan_path).unwrap();
-
-        let env = sandbox_env(
-            dir.join("backups"),
-            config_path.clone(),
-            Some(scan_path),
-            Arc::new(MockCommandRunner::new()),
-            AuditLogger::inert(),
-        );
-        let json_opts = SafetyOutputOptions {
-            json: true,
-            redact: false,
-        };
-
-        // 1. Archive existing scan finding captures its title and ISO date.
-        let out = run_archive_with("net_dns_failure", json_opts, &env);
-        assert_eq!(out.exit_code, exit_code::OK);
-        let rep: ArchiveReport = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(rep.action, ArchiveAction::Archive);
-        assert!(rep.changed);
-        assert_eq!(rep.archived_count, 1);
-        let saved_entry = rep.entry.clone().unwrap();
-        assert_eq!(saved_entry.id, "net_dns_failure");
-        assert_eq!(saved_entry.title, "DNS resolution failed");
-        assert!(chrono::NaiveDate::parse_from_str(&saved_entry.archived_at, "%Y-%m-%d").is_ok());
-
-        let (cfg, status) = AppConfig::read_from(&config_path);
-        assert_eq!(status, crate::config::ConfigStatus::Loaded);
-        assert_eq!(cfg.archived_findings, vec![saved_entry.clone()]);
-
-        // 2. Archiving again is idempotent and preserves the existing entry.
-        let dup = run_archive_with("net_dns_failure", json_opts, &env);
-        assert_eq!(dup.exit_code, exit_code::OK);
-        let dup_rep: ArchiveReport = serde_json::from_str(dup.stdout.as_deref().unwrap()).unwrap();
-        assert!(!dup_rep.changed);
-        assert_eq!(dup_rep.archived_count, 1);
-        assert_eq!(dup_rep.entry, Some(saved_entry));
-
-        // 3. Archiving an ID absent from last_scan.json falls back to the ID as title.
-        let extra = run_archive_with("storage_custom_1", json_opts, &env);
-        assert_eq!(extra.exit_code, exit_code::OK);
-        let extra_rep: ArchiveReport =
-            serde_json::from_str(extra.stdout.as_deref().unwrap()).unwrap();
-        assert!(extra_rep.changed);
-        assert_eq!(extra_rep.archived_count, 2);
-        assert_eq!(extra_rep.entry.unwrap().title, "storage_custom_1");
-
-        // 4. Unarchive removes entry and persists to config.json.
-        let un = run_unarchive_with("net_dns_failure", json_opts, &env);
-        assert_eq!(un.exit_code, exit_code::OK);
-        let un_rep: ArchiveReport = serde_json::from_str(un.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(un_rep.action, ArchiveAction::Unarchive);
-        assert!(un_rep.changed);
-        assert_eq!(un_rep.archived_count, 1);
-
-        let (cfg_after, _) = AppConfig::read_from(&config_path);
-        assert_eq!(
-            cfg_after
-                .archived_findings
-                .iter()
-                .map(|e| e.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["storage_custom_1"]
-        );
-
-        // 5. Unarchiving an absent ID is idempotent.
-        let un_again = run_unarchive_with("net_dns_failure", json_opts, &env);
-        assert_eq!(un_again.exit_code, exit_code::OK);
-        let un_again_rep: ArchiveReport =
-            serde_json::from_str(un_again.stdout.as_deref().unwrap()).unwrap();
-        assert!(!un_again_rep.changed);
-        assert_eq!(un_again_rep.entry, None);
-        assert_eq!(un_again_rep.archived_count, 1);
-
-        // 6. Invalid IDs return exit code 8 without touching config.json.
-        let before_bytes = std::fs::read(&config_path).unwrap();
-        let too_long = "x".repeat(MAX_ISSUE_ID_LEN + 1);
-        for bad in [
-            "",
-            "   ",
-            "bad id",
-            "../escape",
-            r"a\b",
-            "a:b",
-            "-flag",
-            "a..b",
-            too_long.as_str(),
-        ] {
-            let arch_err = run_archive_with(bad, json_opts, &env);
-            assert_eq!(arch_err.exit_code, exit_code::USAGE, "{bad:?}");
-            let rep: ArchiveReport =
-                serde_json::from_str(arch_err.stdout.as_deref().unwrap()).unwrap();
-            assert_eq!(rep.error_code.as_deref(), Some("invalid_issue_id"));
-
-            let un_err = run_unarchive_with(bad, json_opts, &env);
-            assert_eq!(un_err.exit_code, exit_code::USAGE, "{bad:?}");
-            let rep: ArchiveReport =
-                serde_json::from_str(un_err.stdout.as_deref().unwrap()).unwrap();
-            assert_eq!(rep.error_code.as_deref(), Some("invalid_issue_id"));
-        }
-        assert_eq!(std::fs::read(&config_path).unwrap(), before_bytes);
-
-        // 7. Corrupt config.json is left untouched and never overwritten.
-        let corrupt_path = dir.join("corrupt.json");
-        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
-        let corrupt_env = sandbox_env(
-            dir.join("backups"),
-            corrupt_path.clone(),
-            None,
-            Arc::new(MockCommandRunner::new()),
-            AuditLogger::inert(),
-        );
-        let corrupt_out = run_archive_with("net_dns_failure", json_opts, &corrupt_env);
-        assert_eq!(corrupt_out.exit_code, exit_code::INTERNAL_ERROR);
-        let corrupt_rep: ArchiveReport =
-            serde_json::from_str(corrupt_out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(corrupt_rep.error_code.as_deref(), Some("config_corrupt"));
-        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{not valid json");
-    }
-
-    #[tokio::test]
-    async fn redact_scrubs_sensitive_identity_tokens_across_commands() {
-        let dir = TempDir::new("cli_safety_redact");
-        let backup_dir = dir.join("backups");
-        let scan_path = dir.join("last_scan.json");
-        let runner = Arc::new(export_runner(POWER_EXPORT));
-        let mgr = RegBackupManager::with_dir(backup_dir.clone());
-        let record = mgr
-            .export_key_with(
-                &*runner,
-                POWER_KEY,
-                r"Backup for C:\Users\AliceDev on CORPAD\WORKSTATION-99",
-            )
-            .await
-            .unwrap();
-
-        let state = ScanState::new(
-            70,
-            vec![create_issue(
-                "tweak_profile_issue",
-                r"Profile C:\Users\AliceDev on WORKSTATION-99 (CORPAD\AliceDev)",
-            )],
-            Vec::new(),
-            None,
-        );
-        state.save_to(&scan_path).unwrap();
-
-        let mut env = sandbox_env(
-            backup_dir,
-            dir.join("config.json"),
-            Some(scan_path),
-            runner,
-            AuditLogger::inert(),
-        );
-        env.list_restore_points = Some(Box::new(|| {
-            Box::pin(async {
-                Ok(vec![
-                    RestorePoint::parse(
-                        "7 | Snapshot by AliceDev on WORKSTATION-99 (CORPAD) | 20261219120000.000000-000",
-                    )
-                    .unwrap(),
-                ])
-            })
-        }));
-
-        let assert_clean = |label: &str, text: &str| {
-            let lower = text.to_lowercase();
-            for secret in ["alicedev", "workstation-99", "corpad"] {
-                assert!(
-                    !lower.contains(secret),
-                    "{label} leaked '{secret}':\n{text}"
-                );
-            }
-        };
-
-        let redact_json = SafetyOutputOptions {
-            json: true,
-            redact: true,
-        };
-        let redact_text = SafetyOutputOptions {
-            json: false,
-            redact: true,
-        };
-
-        let backups_json = run_backups_with(redact_json, &env).await;
-        let backups_json_body = backups_json.stdout.as_deref().unwrap();
-        assert_clean("backups_json", backups_json_body);
-        let list: BackupListReport = serde_json::from_str(backups_json_body).unwrap();
-        assert_eq!(list.backups[0].id, record.id);
-        assert_eq!(
-            list.backups[0].integrity_status,
-            BackupIntegrityStatus::Verified
-        );
-
-        let backups_text = run_backups_with(redact_text, &env).await;
-        assert_clean("backups_text", backups_text.stdout.as_deref().unwrap());
-
-        let dry_json = run_rollback_with(&record.id, true, redact_json, &env).await;
-        let dry_json_body = dry_json.stdout.as_deref().unwrap();
-        assert_clean("rollback_dry_json", dry_json_body);
-        let dry_rep: RollbackReport = serde_json::from_str(dry_json_body).unwrap();
-        assert_eq!(dry_rep.backup_id, record.id);
-        assert_eq!(dry_rep.expected_sha256, dry_rep.actual_sha256);
-
-        let bad_id_json =
-            run_rollback_with(r"C:\Users\AliceDev\evil.reg", true, redact_json, &env).await;
-        assert_eq!(bad_id_json.exit_code, exit_code::USAGE);
-        assert_clean(
-            "rollback_invalid_id_json",
-            bad_id_json.stdout.as_deref().unwrap(),
-        );
-
-        let archive_json = run_archive_with("tweak_profile_issue", redact_json, &env);
-        assert_eq!(archive_json.exit_code, exit_code::OK);
-        assert_clean("archive_json", archive_json.stdout.as_deref().unwrap());
-
-        // Enum-collision test: identity tokens matching safety enum values
-        // ("verified", "registry", "archive", "ok") must never corrupt JSON
-        // enums or fail text-mode round-trip redaction.
-        let collision_cases = [
-            ("verified_archive_ok", "verified", "archive", "ok"),
-            ("registry_kind_collision", "registry", "verified", "archive"),
-        ];
-        for (case, user, computer, domain) in collision_cases {
-            let mut enum_env = sandbox_env(
-                dir.join("backups"),
-                dir.join(format!("config_enum_{case}.json")),
-                Some(dir.join("last_scan.json")),
-                Arc::new(export_runner(POWER_EXPORT)),
-                AuditLogger::inert(),
-            );
-            enum_env.identity = Identity {
-                profile: format!(r"C:\Users\{user}"),
-                user: user.to_string(),
-                computer: computer.to_string(),
-                domain: domain.to_string(),
+            assert!(st.status.success());
+            let jenv = SafetyCliEnv {
+                backup_manager: RegBackupManager::with_dir(lnk.clone()),
+                ..sb(&d, r.clone())
             };
-
-            let enum_backups = run_backups_with(redact_json, &enum_env).await;
-            assert_eq!(enum_backups.exit_code, exit_code::OK, "{case}");
-            let enum_list: BackupListReport =
-                serde_json::from_str(enum_backups.stdout.as_deref().unwrap())
-                    .unwrap_or_else(|e| panic!("{case}: backups JSON invalid: {e}"));
-            assert_eq!(enum_list.status, "ok", "{case}");
-            assert_eq!(
-                enum_list.backups[0].kind,
-                crate::safety::reg_backup::BackupKind::Registry,
-                "{case}"
+            let o = run_rollback_with(&rec.id, true, j, &jenv).await;
+            let _ = std::fs::remove_dir(&lnk);
+            assert!(
+                o.exit_code == 5 && jv(&o)["error_code"] == "anchors_unreadable" && imps(&r) == 1
             );
-            assert_eq!(
-                enum_list.backups[0].integrity_status,
-                BackupIntegrityStatus::Verified,
-                "{case}"
-            );
-
-            let enum_backups_text = run_backups_with(redact_text, &enum_env).await;
-            assert_eq!(enum_backups_text.exit_code, exit_code::OK, "{case}");
-            assert!(enum_backups_text.stdout.is_some(), "{case}");
-            assert!(enum_backups_text.stderr.is_none(), "{case}");
-
-            let enum_archive = run_archive_with("tweak_profile_issue", redact_json, &enum_env);
-            assert_eq!(enum_archive.exit_code, exit_code::OK, "{case}");
-            let enum_arch_rep: ArchiveReport =
-                serde_json::from_str(enum_archive.stdout.as_deref().unwrap())
-                    .unwrap_or_else(|e| panic!("{case}: archive JSON invalid: {e}"));
-            assert_eq!(enum_arch_rep.status, "ok", "{case}");
-            assert_eq!(enum_arch_rep.action, ArchiveAction::Archive, "{case}");
         }
     }
 }

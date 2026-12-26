@@ -1,14 +1,6 @@
-// Shared Slint view-model structs for WinMedic.
-//
-// Phase 2 workers build against these stable types so shell, views, and modals
-// can be implemented in parallel with zero merge conflicts.
-
-// Severity levels mirrored from Rust: 0 = Info, 1 = Warning, 2 = Critical.
-// Risk levels mirrored from Rust: 0 = Low, 1 = Medium, 2 = High.
-// Easy stage mirrored from Rust: 0 = Unscanned, 1 = Scanning, 2 = Repairing, 3 = Result, 4 = Restart.
-// Active modal mirrored from Rust:
-//   0 = None, 1 = Confirm, 2 = CrashReport, 3 = UsagePreview,
-//   4 = UsageConsent, 5 = SettingInput, 6 = Help.
+// Shared Slint view-model structs mirrored from Rust.
+// Severity: 0=Info, 1=Warning, 2=Critical. Risk: 0=Low, 1=Medium, 2=High.
+// Active modal: 0=None, 1=Confirm, 2=CrashReport, 3=UsagePreview, 4=UsageConsent, 5=SettingInput, 6=Help.
 
 export struct NotCheckedGroup {
     module-name: string,
@@ -16,56 +8,38 @@ export struct NotCheckedGroup {
 }
 
 export struct BannerState {
-    // Restart pending toast
     show-restart: bool,
     restart-minimized: bool,
     restart-text: string,
     can-restart: bool,
-
-    // Partly not checked toast
     show-not-checked: bool,
     not-checked-minimized: bool,
     not-checked-summary: string,
     not-checked-single: bool,
     not-checked-expanded: bool,
     not-checked-groups: [NotCheckedGroup],
-
-    // Update available / downloading top banner
     show-update: bool,
     update-quote: string,
     update-version: string,
     update-line: string,
-    is-updating: bool,
-    update-has-fraction: bool,
-    update-fraction: float,
     update-show-shortcut: bool,
-
-    // Crash report offer toast
     show-crash: bool,
     crash-minimized: bool,
-
-    // Which of several waiting toasts is open ("1 of 3"); empty for a single one
     toast-position: string,
-
-    // Bottom-right notification counters for the StatusBar bell
     toast-total-count: int,
     toast-minimized-count: int,
 }
 
 export struct EasyState {
-    // 0 = Unscanned, 1 = Scanning, 2 = Repairing, 3 = Result, 4 = Restart
+    // 0=Unscanned, 1=Scanning, 2=Repairing, 3=Result, 4=Restart
     stage: int,
     headline: string,
-    // 0 = neutral, 1 = green, 2 = amber, 3 = red, 4 = blue
     headline-tone: int,
     subtitle: string,
     health-score: int,
     has-health: bool,
-    // 1 = green, 2 = amber, 3 = red
     health-tone: int,
     health-rating: string,
-
-    // Scanning / Repairing progress
     progress-fraction: float,
     progress-indeterminate: bool,
     progress-status: string,
@@ -73,8 +47,6 @@ export struct EasyState {
     show-reassurance: bool,
     reassurance-title: string,
     reassurance-detail: string,
-
-    // Result / Forecast
     show-forecast: bool,
     forecast-heading: string,
     forecast-lines: [string],
@@ -86,18 +58,19 @@ export struct EasyState {
     can-restart: bool,
     dry-run: bool,
     safety-note: string,
+    show-protection-pills: bool,
+    vss-enabled: bool,
+    reg-backup-enabled: bool,
+    deletes-files: bool,
+    needs-restart: bool,
+    show-undo-link: bool,
     failed-repairs-text: string,
     left-alone-text: string,
     failed-checks-text: string,
     show-advanced-link: bool,
-
-    // Before/after scan diff (after a re-scan)
     diff-summary: string,
     diff-badge: string,
-    // 0 = neutral, 1 = green, 2 = amber, 3 = red
     diff-tone: int,
-
-    // Copy for AI action (shown when open/advice issues remain)
     show-copy-for-ai: bool,
     ai-copied: bool,
 }
@@ -111,21 +84,18 @@ export struct ModuleCheckItem {
     step-text: string,
     elapsed-text: string,
     status-text: string,
-    // 0 = muted, 1 = green, 2 = amber, 3 = red
     status-tone: int,
 }
 
 export struct LogLine {
     text: string,
-    // 0 = default, 1 = green, 2 = red
     tone: int,
 }
 
 export struct HomeState {
-    // 0 = Unscanned, 1 = Scanning, 2 = Repairing, 3 = Result
+    // 0=Unscanned, 1=Scanning, 2=Repairing, 3=Result
     stage: int,
     headline: string,
-    // 0 = neutral, 1 = green, 2 = amber, 3 = red, 4 = blue
     headline-tone: int,
     body-text: string,
     body-is-caution: bool,
@@ -135,11 +105,8 @@ export struct HomeState {
     progress-line: string,
     cancel-label: string,
     cancel-show-esc: bool,
-
-    // Result metadata & actions
     last-scan-text: string,
     health-text: string,
-    // 1 = green, 2 = amber, 3 = red
     health-tone: int,
     has-last-repair: bool,
     last-repaired-text: string,
@@ -149,27 +116,19 @@ export struct HomeState {
     selected-count: int,
     repair-label: string,
     dry-run: bool,
+    show-restore-pill: bool,
+    restore-pill-on: bool,
     is-busy: bool,
     failed-notices: [string],
-
-    // Before/after scan diff (after a re-scan)
     diff-summary: string,
     diff-badge: string,
-    // 0 = neutral, 1 = green, 2 = amber, 3 = red
     diff-tone: int,
-
-    // Copy for AI feedback state
     ai-copied: bool,
-
-    // Checks list vs Findings view
     show-checks: bool,
     checks-heading: string,
     checks-caption: string,
     checks: [ModuleCheckItem],
-
-    // Collapsible log drawer
     log-open: bool,
-    // 0 = Scan log, 1 = Repair output
     log-kind: int,
     log-lines: [LogLine],
 }
@@ -178,15 +137,13 @@ export struct FindingItem {
     issue-index: int,
     title: string,
     category: string,
-    // 0 = Info, 1 = Warning, 2 = Critical
     severity: int,
     severity-label: string,
     is-selected: bool,
     is-fixed: bool,
-    // 0 = Checkbox, 1 = Fixed, 2 = Restart, 3 = Advice, 4 = Done
+    // 0=Checkbox, 1=Fixed, 2=Restart, 3=Advice, 4=Done
     row-mode: int,
     status-badge: string,
-    // 0 = none, 1 = red, 2 = muted
     status-badge-tone: int,
     highlighted: bool,
 }
@@ -197,11 +154,9 @@ export struct FindingDetail {
     issue-id: string,
     title: string,
     category-line: string,
-    // 0 = Info, 1 = Warning, 2 = Critical
     severity: int,
     severity-label: string,
     risk-label: string,
-    // 0 = muted, 1 = green, 2 = amber, 3 = red
     risk-tone: int,
     can-archive: bool,
     description: string,
@@ -211,20 +166,14 @@ export struct FindingDetail {
     fix-heading: string,
     recommended-fix: string,
     fix-steps: [string],
-    // What the repair costs or cannot undo, and what is merely good to know
     fix-warnings: [string],
     fix-notes: [string],
-}
-
-export struct ModuleFilterOption {
-    id: string,
-    label: string,
 }
 
 export struct FindingsState {
     search-query: string,
     focus-search-tick: int,
-    // -1 = All, 0 = Info, 1 = Warning, 2 = Critical
+    // -1=All, 0=Info, 1=Warning, 2=Critical
     severity-filter: int,
     critical-count: int,
     warning-count: int,
@@ -269,38 +218,29 @@ export struct ArchivedRow {
 export struct AuditRow {
     timestamp: string,
     status: string,
-    // 0 = muted, 1 = green, 2 = red
     status-tone: int,
     title: string,
     details: string,
 }
 
 export struct SettingsState {
-    // 0 = Repairs, 1 = Undo, 2 = Scans, 3 = Logs, 4 = General
+    // 0=Repairs, 1=Undo, 2=Scans, 3=Logs, 4=General
     active-page: int,
     page-title: string,
     page-summary: string,
-    // 0 = System, 1 = Light, 2 = Dark
     theme-index: int,
     settings: [SettingRow],
-    // Undo page
     backups: [BackupRow],
     selected-backup: int,
     backups-focused: bool,
     restore-points-loading: bool,
     restore-points: [string],
-    // Scans page
     archived: [ArchivedRow],
-    // Logs page
     audit-entries: [AuditRow],
     log-folder: string,
-    // General page: manual update check branch
     update-check-in-progress: bool,
     update-check-note: string,
-    // 0 = muted, 1 = accent ("Update available!"), 2 = green ("Up to date"), 3 = amber (failed)
     update-check-tone: int,
-    is-updating: bool,
-    // Shared
     is-busy: bool,
 }
 
@@ -310,39 +250,25 @@ export struct ShortcutRow {
 }
 
 export struct ModalState {
-    // 0 = None, 1 = Confirm, 2 = CrashReport, 3 = UsagePreview,
-    // 4 = UsageConsent, 5 = SettingInput, 6 = Help
     active-modal: int,
-
-    // Confirm modal
     confirm-title: string,
     confirm-body: string,
     confirm-label: string,
     dismiss-label: string,
     confirm-is-danger: bool,
-
-    // Crash report modal
     crash-earlier-note: string,
     crash-preview: string,
-
-    // Usage preview modal
     usage-preview-text: string,
-
-    // First-start / usage consent modal
     first-start: bool,
     first-start-updates-checked: bool,
     first-start-show-usage: bool,
     usage-where-it-goes: string,
     usage-consent-checked: bool,
     usage-from-settings: bool,
-
-    // Setting numeric input modal
     input-title: string,
     input-range-hint: string,
     input-buffer: string,
     input-error: string,
-
-    // Help modal
     help-advanced: bool,
     help-shortcuts: [ShortcutRow],
 }

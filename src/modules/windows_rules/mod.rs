@@ -11,9 +11,16 @@
 //!   `DisableRegistryTools = 2`), and AppPrivacy policy rules.
 
 pub mod bcd;
+pub mod engine;
 pub mod policies;
 pub mod profiles;
 pub mod winlogon;
+
+pub use engine::{
+    MatchedReg, RegCheck, RegCondition, RegFix, RegRoot, RegRule, RegRuleMatch, RuleTarget,
+    ServiceRule, ServiceTarget, evaluate_reg_rule, evaluate_reg_rules, evaluate_service_rule,
+    fix_reg_rule, fix_service_rule_in_registry,
+};
 
 #[cfg(test)]
 mod tests;

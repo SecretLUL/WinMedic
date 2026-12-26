@@ -151,16 +151,14 @@ fn run(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
         return Ok(exit_code::NEEDS_ADMIN);
     }
 
-    // A binary replaced by an in-place update is still mapped by the process
-    // that replaced it, so it cannot delete itself; the new version, started by
-    // that process as it closes, is the first that can. Best-effort and silent:
-    // leftover junk beside the executable is untidy, never a reason to refuse
-    // to run.
-    utils::self_update::sweep_leftovers_beside_current_exe();
-
     // A WinMedic that was ended while it created a restore point left
     // Windows' once-a-day limit for them lifted; this start puts it back.
     safety::restore_point::put_back_daily_limit();
+
+    // Clean up orphaned `.old-`/`.new-` binaries left by older in-place updaters.
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = utils::updater::sweep_legacy_update_leftovers(&exe);
+    }
 
     match command {
         CliCommand::Gui => run_gui(),
@@ -241,20 +239,22 @@ fn run_gui() -> Result<u8, Box<dyn std::error::Error>> {
         return Err(err.into());
     }
 
-    // "Remove WinMedic from this PC", confirmed in the window. Done here and
-    // not there: the window has already closed and persisted its geometry, and
-    // the services above are running again.
-    if utils::self_remove::requested()
-        && let Err(problem) = utils::self_remove::remove_this_installation()
-    {
-        utils::console::show_error_dialog(
-            "WinMedic",
-            &format!(
-                "WinMedic was not removed completely: {problem}.\n\n\
-                 Start WinMedic again and remove it once more."
-            ),
-        );
-        return Ok(exit_code::INTERNAL_ERROR);
+    // Done after the window closes so geometry persistence does not recreate
+    // deleted folders and any stopped services are already restored.
+    if utils::self_remove::requested() {
+        match utils::self_remove::remove_this_installation() {
+            Ok(hint) => utils::console::show_info_dialog("WinMedic", &hint),
+            Err(problem) => {
+                utils::console::show_error_dialog(
+                    "WinMedic",
+                    &format!(
+                        "WinMedic was not removed completely: {problem}.\n\n\
+                         Start WinMedic again and remove it once more."
+                    ),
+                );
+                return Ok(exit_code::INTERNAL_ERROR);
+            }
+        }
     }
     Ok(exit_code::OK)
 }

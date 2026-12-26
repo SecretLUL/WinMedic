@@ -1,18 +1,5 @@
-//! Registry backups a rollback can trust.
-//!
-//! Before a repair changes a registry key, `reg export` writes the key to a
-//! `.reg` file in `%ProgramData%\WinMedic\backups`, and a rollback runs
-//! `reg import` on that file with Administrator rights. So a rollback must
-//! import exactly the bytes WinMedic exported, and only for the key it backed
-//! up.
-//!
-//! Each backup is anchored in `HKLM\SOFTWARE\WinMedic\Backups`, which only
-//! Administrators and SYSTEM can change: one key per file, holding the key
-//! that was backed up and the SHA-256 of the file. The file is held open from
-//! the moment it is read until `reg import` is done with it, so it cannot
-//! change in between. The folders above the backup folder may belong to
-//! anyone: they decide whether a backup is still there, not whether it is
-//! genuine.
+//! Anchored registry, folder-ACL, and absent-key backups for verified rollbacks.
+//! Anchors live in `HKLM\SOFTWARE\WinMedic\Backups` (admin-only); files stay pinned open through restore.
 
 pub use crate::safety::acl_backup::{
     FolderAclRestorer, InertFolderAclRestorer, ParsedAclBackup, Win32FolderAclRestorer,
@@ -37,60 +24,28 @@ use std::time::Duration;
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
-/// Schema version for anchored absent-key rollback records (`.absent.json`).
 pub const ABSENT_KEY_BACKUP_VERSION: u32 = 1;
-
-/// The first line of every file `reg export` writes.
 const REG_EXPORT_SIGNATURE: &str = "Windows Registry Editor Version 5.00";
-
-/// Maximum `.reg` backup size read into memory during backup, inspection, or
-/// rollback verification (64 MiB).
 pub const MAX_REG_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Maximum accepted length for a backup ID (NTFS filename limit).
 pub const MAX_BACKUP_ID_LEN: usize = 255;
-
-/// The key below `HKEY_LOCAL_MACHINE` that holds the anchors;
-/// `--uninstall --purge` deletes it.
 pub const MACHINE_KEY: &str = r"SOFTWARE\WinMedic";
-
-/// The key, below [`MACHINE_KEY`] or at the top of a test's hive, with one
-/// key per backup, named like its file.
 const ANCHORS: &str = "Backups";
-
-/// The registry hive file that stands in for [`MACHINE_KEY`] in any folder
-/// other than the real one.
 const HIVE_FILE: &str = "anchors.dat";
 
-/// Where the registry backups are kept: `%ProgramData%\WinMedic\backups`,
-/// a folder WinMedic creates so that only Administrators and SYSTEM can
-/// change it.
-///
-/// Older versions kept them in `%APPDATA%`, which every program the user runs
-/// can write to. Nothing anchors those, so they are neither listed nor
-/// imported.
 pub fn default_backup_dir() -> PathBuf {
     crate::utils::known_folders::app_data_dir().join("backups")
 }
 
-/// `C:\ProgramData`, wherever this Windows keeps it. Asked from Windows rather
-/// than read from `%ProgramData%`, which each account can set for itself.
 pub(crate) fn program_data() -> PathBuf {
     crate::utils::known_folders::program_data().unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
-/// What kind of repair backup an anchored record represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupKind {
-    /// Standard `.reg` registry export restored via `reg import`.
     #[default]
     Registry,
-    /// Anchored folder permissions SDDL snapshot (`.sddl.txt`) restored
-    /// non-recursively to the anchored target folder.
     FolderPermissions,
-    /// Structured `.absent.json` record capturing values WinMedic added to a
-    /// registry key that did not exist before the repair.
     AbsentRegistryKey,
 }
 
@@ -112,29 +67,21 @@ impl BackupKind {
         }
     }
 
-    /// Infer backup kind from a validated backup filename's suffix.
-    ///
-    /// Requires a non-empty stem before the suffix so bare `.reg`, `.sddl.txt`,
-    /// or `.absent.json` names are rejected, and rejects unrelated `.txt` or
-    /// `.json` files.
     pub fn infer_from_id(id: &str) -> Option<Self> {
         let lower = id.to_ascii_lowercase();
-        if let Some(stem) = lower.strip_suffix(".sddl.txt") {
-            return (!stem.is_empty()).then_some(Self::FolderPermissions);
-        }
-        if let Some(stem) = lower.strip_suffix(".absent.json") {
-            return (!stem.is_empty()).then_some(Self::AbsentRegistryKey);
-        }
-        if let Some(stem) = lower.strip_suffix(".reg") {
-            return (!stem.is_empty()).then_some(Self::Registry);
+        for (suffix, kind) in [
+            (".sddl.txt", Self::FolderPermissions),
+            (".absent.json", Self::AbsentRegistryKey),
+            (".reg", Self::Registry),
+        ] {
+            if let Some(stem) = lower.strip_suffix(suffix) {
+                return (!stem.is_empty()).then_some(kind);
+            }
         }
         None
     }
 }
 
-/// Structured payload stored in an anchored `.absent.json` backup when a
-/// repair creates a registry key (such as `Shell Extensions\Blocked`) that did
-/// not exist before WinMedic ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbsentKeyBackup {
@@ -145,35 +92,23 @@ pub struct AbsentKeyBackup {
     pub value_data_prefix: Option<String>,
 }
 
-/// A backup, as its anchor records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRecord {
-    /// The name of the file, which is also the name of its anchor.
     pub id: String,
     pub timestamp: String,
     pub description: String,
-    /// Registry key path (for registry / absent-key backups) or target folder
-    /// path (for folder-permission backups).
     pub key_path: String,
     pub file_path: String,
     pub kind: BackupKind,
 }
 
-/// Integrity verification result for an anchored `.reg` backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupIntegrityStatus {
-    /// Handle-pinned read succeeded, SHA-256 matched the anchor, and `.reg`
-    /// contents are strictly scoped to the anchored key.
     Verified,
-    /// File bytes do not match the SHA-256 digest stored in the anchor.
     Sha256Mismatch,
-    /// Anchor exists, but the `.reg` file is missing from the backup folder.
     FileMissing,
-    /// Anchor exists and the file hash matched, but the `.reg` payload failed
-    /// structural or anchored-key validation.
     ContentInvalid,
-    /// Folder, file, or anchor failed reparse-point, ACL, size, or I/O checks.
     Unreadable,
 }
 
@@ -189,7 +124,6 @@ impl BackupIntegrityStatus {
     }
 }
 
-/// One anchored backup enriched with SHA-256 and payload verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInspection {
     pub id: String,
@@ -207,19 +141,13 @@ pub struct BackupInspection {
     pub error: Option<String>,
 }
 
-/// Structured failure when locating or reading the anchor store for a backup ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupLookupError {
-    /// Backup ID failed single-filename `.reg` validation.
     InvalidId(String),
-    /// No anchor exists for this ID; `stray_file_present` is `true` when an
-    /// unanchored file with that name exists in the backup folder.
     NotFound { stray_file_present: bool },
-    /// The backup folder, anchor store, or anchor record could not be read.
     AnchorsUnreadable(String),
 }
 
-/// Why an anchored backup failed integrity verification before `reg import`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupVerificationFailure {
     UntrustedAnchor,
@@ -229,15 +157,12 @@ pub enum BackupVerificationFailure {
     UnsafeOrUnreadable,
 }
 
-/// Result of verifying and importing a backup in a single handle-pinned pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreOutcome {
     pub inspection: BackupInspection,
     pub message: String,
 }
 
-/// Structured failure returned by [`RegBackupManager::verify_backup`] and
-/// [`RegBackupManager::restore_backup_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreError {
     Lookup(BackupLookupError),
@@ -251,9 +176,7 @@ pub enum RestoreError {
     },
 }
 
-/// Validate a backup ID as a single safe backup filename (`.reg`, `.sddl.txt`,
-/// or `.absent.json`) without path traversal, drive prefixes, separators, ADS
-/// colons, or control characters.
+/// Validate a backup ID as a single safe filename (`.reg`, `.sddl.txt`, or `.absent.json`).
 pub fn validate_backup_id(id: &str) -> Result<&str, String> {
     if id.is_empty() || id.trim() != id {
         return Err("Backup ID must not be empty or have leading/trailing whitespace.".to_string());
@@ -445,17 +368,6 @@ impl RegBackupManager {
         }
     }
 
-    /// For tests: a sandbox folder whose anchors are trusted like a test hive
-    /// while read/inspect/restore still enforce the real `Part::File` admin ACL
-    /// check on the `.reg` file.
-    #[cfg(test)]
-    fn checked_file_at(backup_dir: PathBuf) -> Self {
-        Self {
-            check_file_acl: true,
-            ..Self::with_dir(backup_dir)
-        }
-    }
-
     /// For tests: override the maximum accepted `.reg` backup size without
     /// writing a 64 MiB fixture to disk.
     #[cfg(test)]
@@ -468,15 +380,7 @@ impl RegBackupManager {
         &self.backup_dir
     }
 
-    /// The backup folder, created if it is missing, opened so that nobody can
-    /// rename or remove it or a folder above it while the handle is open; and
-    /// the path Windows resolves it to.
-    ///
-    /// Only a folder that nobody but Administrators and SYSTEM can change is
-    /// written into: whoever can add or replace a file in it could swap a
-    /// backup before WinMedic hashes it. One that someone else made is not
-    /// taken over, since links of theirs may be in it and handles of theirs
-    /// may still be open.
+    /// Pin and verify parent `%ProgramData%\WinMedic` before creating `backups` when `self.checked` is set.
     fn open_folder_to_write(&self) -> Result<(acl::PinnedDir, PathBuf), String> {
         let unusable = |why: String| {
             format!(
@@ -484,13 +388,6 @@ impl RegBackupManager {
                 self.backup_dir.display()
             )
         };
-        // When checking permissions on the real backup tree (`%ProgramData%\WinMedic\backups`),
-        // create, pin, and verify the non-root parent (`%ProgramData%\WinMedic`)
-        // with `Part::Store` BEFORE creating `self.backup_dir` via the central
-        // `acl` gatekeeper. Otherwise an unprivileged user who pre-created an
-        // empty regular `WinMedic` folder (permitted by `C:\ProgramData`'s
-        // `Users: AD`) could have `backups` created inside a user-owned folder
-        // or race `FSCTL_SET_REPARSE_POINT`.
         let pinned = if self.checked
             && let Some(parent) = self.backup_dir.parent().filter(|p| p.parent().is_some())
             && let Some(leaf) = self.backup_dir.file_name().and_then(|n| n.to_str())
@@ -509,7 +406,6 @@ impl RegBackupManager {
         Ok((pinned, real))
     }
 
-    /// Export a Windows Registry Key into a standard .reg backup file before modification
     pub async fn export_key(
         &self,
         key_path: &str,
@@ -519,8 +415,6 @@ impl RegBackupManager {
             .await
     }
 
-    /// [`Self::export_key`] through `runner`, so a module's tests can answer
-    /// `reg export` instead of running it.
     pub async fn export_key_with(
         &self,
         runner: &dyn CommandRunner,
@@ -529,7 +423,6 @@ impl RegBackupManager {
     ) -> Result<BackupRecord, String> {
         let now = Local::now();
         let safe_key = sanitize_filename_part(key_path, 120);
-        // Held until the file is anchored, so the folder stays where it is.
         let (_folder, real) = self.open_folder_to_write()?;
         let name = free_name(
             &real,
@@ -537,7 +430,6 @@ impl RegBackupManager {
             "reg",
         );
         let file = real.join(&name);
-
         let output = runner
             .run(
                 "reg.exe",
@@ -545,7 +437,6 @@ impl RegBackupManager {
                 Duration::from_secs(15),
             )
             .await?;
-
         if !output.success {
             return Err(format!(
                 "Registry export failed: {} ({})",
@@ -555,8 +446,6 @@ impl RegBackupManager {
         self.keep(&real, name, key_path, description, now)
     }
 
-    /// Export `key_path` through a [`RegistryStore`] (live `reg.exe` or
-    /// in-memory test store) into an anchored `.reg` backup file.
     pub async fn export_key_with_store(
         &self,
         store: &dyn RegistryStore,
@@ -567,7 +456,6 @@ impl RegBackupManager {
         let backup_key = registry::canonical_key_for_view(key_path, view);
         let now = Local::now();
         let safe_key = sanitize_filename_part(&backup_key, 120);
-        // Held until the file is anchored, so the folder stays where it is.
         let (_folder, real) = self.open_folder_to_write()?;
         let name = free_name(
             &real,
@@ -575,32 +463,11 @@ impl RegBackupManager {
             "reg",
         );
         let file = real.join(&name);
-
         store.export_key_to_file(&backup_key, &file, view).await?;
         self.keep(&real, name, &backup_key, description, now)
     }
 
-    /// Back up one value of `key_path` - a `REG_DWORD`, or text: `REG_SZ`,
-    /// `REG_EXPAND_SZ`, `REG_MULTI_SZ` - into a `.reg` file that holds that
-    /// value alone.
-    ///
-    /// Some values sit in keys far too large to export, or among values a
-    /// rollback must not turn back: `SvcHostSplitThresholdInKB` is directly
-    /// in `HKLM\SYSTEM\CurrentControlSet\Control`, and importing that whole
-    /// key would turn back every other change made in it since; a graphics
-    /// card's driver key holds the paths of its drivers, which the next
-    /// driver update rewrites. The file is written the way `reg export`
-    /// writes one - UTF-16 with a byte order mark, the signature line, the
-    /// key, the value - so a rollback imports it like any other backup, and
-    /// it sets this value and nothing else.
-    ///
-    /// A number is taken from the value read. Text is not: `reg query` prints
-    /// in the console's code page, which turns what it cannot show into `?`
-    /// or into a look-alike (`Ł` into `L`, a full-width `Ｃ` into `C`), and a
-    /// backup of what it printed could put back a path that was never there.
-    /// Text is cut, line for line, from `reg export` of the key, which writes
-    /// UTF-16. That export goes into the backup folder, where nobody else can
-    /// change it while it is read, and is deleted again; it is never kept.
+    /// Back up a single `REG_DWORD` or string value; strings are cut from `reg export` for UTF-16 fidelity.
     pub async fn export_value_with(
         &self,
         runner: &dyn CommandRunner,
@@ -1110,58 +977,47 @@ impl RegBackupManager {
         })
     }
 
-    /// Single verification pipeline used by `inspect_backups`, `verify_backup`,
-    /// `restore_backup_with`, and `restore_key_with`.
-    ///
-    /// Verifies anchor trust, pins the backup directory, opens the `.reg` file
-    /// locked (`FILE_SHARE_READ` + `FILE_FLAG_OPEN_REPARSE_POINT` +
-    /// `same_final_path` + optional `Part::File` admin ACL), enforces
-    /// `self.max_backup_bytes`, verifies SHA-256 against the anchor, and
-    /// validates UTF-16 `.reg` scope. On success, returns the open pinned dir
-    /// and locked file handle so an immediate `reg import` runs without
-    /// double-verification or TOCTOU gaps.
     fn verify_anchor_locked(
         &self,
         anchor: Anchor,
     ) -> Result<VerifiedBackup, (Box<BackupInspection>, BackupVerificationFailure)> {
+        let fail = |a: Anchor,
+                    actual: Option<String>,
+                    status: BackupIntegrityStatus,
+                    failure: BackupVerificationFailure,
+                    err: String| {
+            Err((
+                Box::new(a.into_inspection(actual, status, Some(err))),
+                failure,
+            ))
+        };
         if let Some(reason) = anchor.untrusted_reason.clone() {
-            return Err((
-                Box::new(anchor.into_inspection(
-                    None,
-                    BackupIntegrityStatus::Unreadable,
-                    Some(reason),
-                )),
+            return fail(
+                anchor,
+                None,
+                BackupIntegrityStatus::Unreadable,
                 BackupVerificationFailure::UntrustedAnchor,
-            ));
+                reason,
+            );
         }
-
         if let Err(why) = validate_backup_id(&anchor.record.id) {
-            return Err((
-                Box::new(anchor.into_inspection(
-                    None,
-                    BackupIntegrityStatus::Unreadable,
-                    Some(why),
-                )),
+            return fail(
+                anchor,
+                None,
+                BackupIntegrityStatus::Unreadable,
                 BackupVerificationFailure::UnsafeOrUnreadable,
-            ));
+                why,
+            );
         }
-
         if BackupKind::infer_from_id(&anchor.record.id) != Some(anchor.record.kind) {
-            return Err((
-                Box::new(
-                    anchor.into_inspection(
-                        None,
-                        BackupIntegrityStatus::ContentInvalid,
-                        Some(
-                            "backup filename extension does not match its anchored backup kind"
-                                .to_string(),
-                        ),
-                    ),
-                ),
+            return fail(
+                anchor,
+                None,
+                BackupIntegrityStatus::ContentInvalid,
                 BackupVerificationFailure::ContentInvalid,
-            ));
+                "backup filename extension does not match its anchored backup kind".to_string(),
+            );
         }
-
         let pinned = match self.open_folder_to_read() {
             Ok(pinned) => pinned,
             Err(e) => {
@@ -1176,20 +1032,13 @@ impl RegBackupManager {
                         BackupVerificationFailure::UnsafeOrUnreadable,
                     )
                 };
-                return Err((
-                    Box::new(anchor.into_inspection(
-                        None,
-                        status,
-                        Some(format!(
-                            "Backup folder {} could not be opened ({e})",
-                            self.backup_dir.display()
-                        )),
-                    )),
-                    failure,
-                ));
+                let msg = format!(
+                    "Backup folder {} could not be opened ({e})",
+                    self.backup_dir.display()
+                );
+                return fail(anchor, None, status, failure, msg);
             }
         };
-
         let (held, canonical_file, bytes) = match read_held_in_pinned(
             &pinned,
             &anchor.record.id,
@@ -1202,56 +1051,43 @@ impl RegBackupManager {
                     BackupIntegrityStatus::FileMissing => BackupVerificationFailure::FileMissing,
                     _ => BackupVerificationFailure::UnsafeOrUnreadable,
                 };
-                return Err((
-                    Box::new(anchor.into_inspection(None, status, Some(reason))),
-                    failure,
-                ));
+                return fail(anchor, None, status, failure, reason);
             }
         };
-
         let actual = sha256(&bytes);
         if actual != anchor.sha256 {
-            return Err((
-                Box::new(
-                    anchor.into_inspection(
-                        Some(actual),
-                        BackupIntegrityStatus::Sha256Mismatch,
-                        Some(
-                            "it is not the file WinMedic wrote, its content has changed since"
-                                .to_string(),
-                        ),
-                    ),
-                ),
+            return fail(
+                anchor,
+                Some(actual),
+                BackupIntegrityStatus::Sha256Mismatch,
                 BackupVerificationFailure::Sha256Mismatch,
-            ));
+                "it is not the file WinMedic wrote, its content has changed since".to_string(),
+            );
         }
-
         let payload = match anchor.record.kind {
-            BackupKind::Registry => {
-                if let Err(why) = check_contents(&bytes, &anchor.record.key_path) {
-                    return Err((
-                        Box::new(anchor.into_inspection(
-                            Some(actual),
-                            BackupIntegrityStatus::ContentInvalid,
-                            Some(why),
-                        )),
+            BackupKind::Registry => match check_contents(&bytes, &anchor.record.key_path) {
+                Ok(()) => VerifiedPayload::Registry { bytes },
+                Err(why) => {
+                    return fail(
+                        anchor,
+                        Some(actual),
+                        BackupIntegrityStatus::ContentInvalid,
                         BackupVerificationFailure::ContentInvalid,
-                    ));
+                        why,
+                    );
                 }
-                VerifiedPayload::Registry { bytes }
-            }
+            },
             BackupKind::FolderPermissions => {
                 match parse_and_validate_sddl_backup(&bytes, &anchor.record.key_path) {
                     Ok(parsed) => VerifiedPayload::FolderPermissions(parsed),
                     Err(why) => {
-                        return Err((
-                            Box::new(anchor.into_inspection(
-                                Some(actual),
-                                BackupIntegrityStatus::ContentInvalid,
-                                Some(why),
-                            )),
+                        return fail(
+                            anchor,
+                            Some(actual),
+                            BackupIntegrityStatus::ContentInvalid,
                             BackupVerificationFailure::ContentInvalid,
-                        ));
+                            why,
+                        );
                     }
                 }
             }
@@ -1259,19 +1095,17 @@ impl RegBackupManager {
                 match check_absent_key_contents(&bytes, &anchor.record.key_path) {
                     Ok(parsed) => VerifiedPayload::AbsentRegistryKey(parsed),
                     Err(why) => {
-                        return Err((
-                            Box::new(anchor.into_inspection(
-                                Some(actual),
-                                BackupIntegrityStatus::ContentInvalid,
-                                Some(why),
-                            )),
+                        return fail(
+                            anchor,
+                            Some(actual),
+                            BackupIntegrityStatus::ContentInvalid,
                             BackupVerificationFailure::ContentInvalid,
-                        ));
+                            why,
+                        );
                     }
                 }
             }
         };
-
         let inspection =
             anchor.into_inspection(Some(actual), BackupIntegrityStatus::Verified, None);
         Ok(VerifiedBackup {
@@ -1515,14 +1349,7 @@ impl RegBackupManager {
     }
 }
 
-/// Sanitize a registry key or value name for use inside a `.reg` filename.
-///
-/// Replaces all characters outside `[A-Za-z0-9._-]` (including NTFS-illegal
-/// `:`, `*`, `?`, `"`, `<`, `>`, `|`, `\`, `/`, and control chars, which
-/// would otherwise trigger NTFS Alternate Data Streams or export failures)
-/// and caps length to `max_len` with an 8-hex-char SHA-256 suffix so long
-/// keys sharing a prefix never exceed Windows' 255-char filename limit or
-/// collide.
+/// Sanitize key/value name to `[A-Za-z0-9._-]` with hash suffix when truncated.
 fn sanitize_filename_part(raw: &str, max_len: usize) -> String {
     let cleaned: String = raw
         .chars()
@@ -1545,14 +1372,7 @@ fn sanitize_filename_part(raw: &str, max_len: usize) -> String {
     format!("{prefix}_{suffix}")
 }
 
-/// `stem.extension` (or `stem` when `extension` is empty), or `stem_2...`,
-/// `stem_3...` when `folder` holds a file of that name already.
-///
-/// A backup's name carries the time to the second. Two findings in the same
-/// key are repaired a few hundred milliseconds apart, each after an export
-/// of the whole key: the second export took the first one's name, replaced
-/// its file and its anchor, and the only backup left had been taken after
-/// the first deletion. No backup is ever written over another.
+/// Append `_2`, `_3`, ... so no backup overwrites an existing file.
 fn free_name(folder: &Path, stem: &str, extension: &str) -> String {
     let format_name = |number: u32| match (number, extension.is_empty()) {
         (1, true) => stem.to_string(),
@@ -1667,15 +1487,7 @@ fn read_held_in_pinned(
     Ok((file, pinned.path().join(id), bytes))
 }
 
-/// Why `reg import` of `bytes` would write more than the key `key_path` and
-/// the keys below it, or import something other than what `reg export`
-/// wrote.
-///
-/// `reg export` writes UTF-16 with a byte order mark, the line
-/// [`REG_EXPORT_SIGNATURE`], and then each key as a `[HKEY_...\path]` line
-/// followed by its values. A value goes to the key of the last such line, so
-/// the key lines decide what an import writes to. A `[-...]` line deletes a
-/// key; `reg export` never writes one.
+/// Validate UTF-16 `.reg` export contains only `key_path` and its subkeys (no deletions).
 fn check_contents(bytes: &[u8], key_path: &str) -> Result<(), String> {
     let text = reg_export_text(bytes).ok_or("it is not the UTF-16 text `reg export` writes")?;
     if text.contains('\0') {
@@ -1760,14 +1572,7 @@ fn dword_export(key_path: &str, value: &RegValue) -> Result<Vec<u8>, String> {
     )))
 }
 
-/// A `.reg` file that holds `value_name` of `key_path` alone, cut from
-/// `export`, a file `reg export` wrote of that key: the signature, the key's
-/// line and the value's lines, each as the export has them.
-///
-/// Refused when the key's own lines do not hold the value - a value of the
-/// same name in a key below it is another value - and when the lines cannot
-/// be all of it: a string not closed on its line, or a line that goes on with
-/// nothing after it.
+/// Cut a single value's lines directly under `key_path` from a UTF-16 `reg export`.
 fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>, String> {
     let text = reg_export_text(export).ok_or("reg export did not write UTF-16 text")?;
     let key = key_name(key_path);

@@ -1,5 +1,4 @@
-//! DISM component store health checking, CBS store report parsing, and ISO
-//! dismount tracking.
+//! DISM component store health checking, CBS store report parsing, and ISO dismount tracking.
 
 use crate::modules::{DISM_NO_RESTART, dism_finished, install_media};
 use crate::utils::cmd::{CmdOutput, CommandRunner};
@@ -7,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `/English` pins DISM's output language.
+/// `/English` pins DISM's output language; German phrases remain as fallback.
 pub(super) const DISM_CHECK_HEALTH_ARGS: &[&str] = &[
     "/English",
     "/Online",
@@ -23,15 +22,13 @@ pub(super) const DISM_RESTORE_HEALTH_ARGS: &[&str] = &[
     "/RestoreHealth",
 ];
 
-/// How long mounting the ISOs and listing their images may take.
 pub(super) const MEDIA_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// How much of the end of CBS.log is searched for DISM's last report and
-/// SFC's last run.
 pub(super) const STORE_REPORT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MARKED_CORRUPT: &str = "Mark store corruption flag";
 
-/// DISM's exit code as it prints it: an HRESULT in hex, a Windows error
-/// number in decimal.
+const REPORT_START: &str = "Checking System Update Readiness.";
+const REPORT_END: &str = "Total Repaired Corruption:";
+
 pub(super) fn dism_code(code: i32) -> String {
     if code < 0 {
         format!("0x{:08X}", code as u32)
@@ -40,8 +37,6 @@ pub(super) fn dism_code(code: i32) -> String {
     }
 }
 
-/// Why a DISM run failed: its error code and the message it printed after
-/// `Error: <code>`.
 pub(super) fn dism_failure(out: &CmdOutput) -> String {
     let Some(code) = out.exit_code else {
         return "DISM was terminated".to_string();
@@ -54,32 +49,23 @@ pub(super) fn dism_failure(out: &CmdOutput) -> String {
         .skip(1)
         .find(|line| !line.is_empty());
     match message {
-        Some(message) => format!("error {}: {message}", dism_code(code)),
+        Some(msg) => format!("error {}: {msg}", dism_code(code)),
         None => format!("error {}", dism_code(code)),
     }
 }
 
-/// What the last DISM scan or repair reported about the component store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreReport {
     pub detected: u32,
     pub repaired: u32,
-    /// Damaged payloads left unrepaired that are backup copies: the reverse
-    /// differentials in a component's `r` folder.
+    /// Unrepaired reverse-differential backup payloads under a component's `r\` folder.
     pub missing_backups: u32,
-    /// Everything else it listed as damaged and left unrepaired.
     pub other_unrepaired: u32,
-    /// Servicing marked the store corrupt after the report, when an update
-    /// failed on a damaged component: damage the report does not know.
+    /// Set when servicing flagged corruption after this report was written.
     pub marked_corrupt_since: bool,
 }
 
-/// What CBS logs when servicing finds a damaged component outside a DISM
-/// scan: "Mark store corruption flag because of package: ...".
-pub(super) const MARKED_CORRUPT: &str = "Mark store corruption flag";
-
 impl StoreReport {
-    /// Whether all DISM left unrepaired are backup copies.
     pub fn only_backups_left(&self) -> bool {
         self.detected > self.repaired
             && !self.marked_corrupt_since
@@ -88,17 +74,9 @@ impl StoreReport {
     }
 }
 
-/// The line a DISM report starts with, and the label of the line its
-/// summary ends with.
-const REPORT_START: &str = "Checking System Update Readiness.";
-const REPORT_END: &str = "Total Repaired Corruption:";
-
-/// The last report of a DISM scan or repair in `log`: from "Checking System
-/// Update Readiness." to its summary, one `(p)` line per damaged item.
 pub fn last_store_report(log: &str) -> Option<StoreReport> {
     let report = &log[log.rfind(REPORT_START)?..];
-    let counted =
-        |line: &str, label: &str| -> Option<u32> { line.split_once(label)?.1.trim().parse().ok() };
+    let counted = |line: &str, label: &str| line.split_once(label)?.1.trim().parse::<u32>().ok();
     let (mut detected, mut repaired) = (None, None);
     let (mut missing_backups, mut other_unrepaired) = (0, 0);
     let mut after_summary = "";
@@ -118,8 +96,8 @@ pub fn last_store_report(log: &str) -> Option<StoreReport> {
             let backup = fields[0] == "CSI Payload Corrupt"
                 && fields
                     .last()
-                    .and_then(|path| path.trim().split_once('\\'))
-                    .is_some_and(|(_, in_component)| in_component.starts_with("r\\"));
+                    .and_then(|p| p.trim().split_once('\\'))
+                    .is_some_and(|(_, in_comp)| in_comp.starts_with("r\\"));
             if backup {
                 missing_backups += 1;
             } else {
@@ -136,18 +114,15 @@ pub fn last_store_report(log: &str) -> Option<StoreReport> {
     })
 }
 
-/// DISM's last report in `logs`, given the newest first and each read whole,
-/// a line at a time.
+/// Find DISM's last report across `logs` (newest first), streaming line by line.
 pub fn store_report_in(logs: &[PathBuf]) -> Option<StoreReport> {
     use std::io::{BufRead, BufReader};
-
     let mut marked_since = false;
     for log in logs {
         let Ok(file) = std::fs::File::open(log) else {
             continue;
         };
-        let (mut report, mut ended, mut marked) = (None::<String>, false, false);
-        let mut holds = false;
+        let (mut report, mut ended, mut marked, mut holds) = (None::<String>, false, false, false);
         for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line);
             holds |= line.contains(REPORT_START) || line.contains(REPORT_END);
@@ -173,20 +148,17 @@ pub fn store_report_in(logs: &[PathBuf]) -> Option<StoreReport> {
     None
 }
 
-/// What the user reads when all DISM left are backup copies.
 pub(super) fn only_backups_missing(count: u32) -> String {
     format!(
         "Windows itself is intact. DISM still lists {count} backup copies inside the component store as missing; Windows 11 24H2 and later leaves these behind, and they need no repair."
     )
 }
 
-/// What `DISM /CheckHealth` said about the component store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentStoreHealth {
     Healthy,
     Repairable,
     NotRepairable,
-    /// DISM did not run to a verdict; the reason is for the log.
     Unknown(String),
 }
 
@@ -222,28 +194,23 @@ impl ComponentStoreHealth {
     }
 }
 
-/// Background ISO dismount tasks spawned when a repair is cancelled mid-flight,
-/// mirroring `crate::utils::service::started_again`.
 static PENDING_DISMOUNTS: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Wait, at most `limit`, for any ISO dismounts spawned by a cancelled repair.
 pub async fn pending_dismounts(limit: Duration) {
     let pending = PENDING_DISMOUNTS
         .lock()
-        .map(|mut pending| std::mem::take(&mut *pending))
+        .map(|mut p| std::mem::take(&mut *p))
         .unwrap_or_default();
-    let all = async {
+    let _ = tokio::time::timeout(limit, async {
         for task in pending {
             let _ = task.await;
         }
-    };
-    let _ = tokio::time::timeout(limit, all).await;
+    })
+    .await;
 }
 
-/// Unmounts the ISOs a repair mounted. Call [`Self::now`] on normal exit; if
-/// dropped early (cancellation), spawns a tracked dismount task recorded in
-/// [`PENDING_DISMOUNTS`].
+/// Unmounts ISOs mounted during repair; spawns a tracked task if dropped early.
 pub(super) struct Dismount {
     pub(super) runner: Arc<dyn CommandRunner>,
     pub(super) isos: Vec<String>,
@@ -259,8 +226,7 @@ impl Dismount {
                     Duration::from_secs(60),
                 )
                 .await;
-            // Disarm Drop only after dismounting completes so cancelling
-            // mid-await still hands the mounted ISOs to PENDING_DISMOUNTS.
+            // Disarm Drop only after completion so mid-await cancellation still dismounts.
             self.isos.clear();
         }
     }

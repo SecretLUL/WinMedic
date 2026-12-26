@@ -61,6 +61,80 @@ impl TempDir {
         std::fs::write(&full, contents).expect("failed to write temp file");
         full
     }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut found: Vec<String> = std::fs::read_dir(&self.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+/// Create an NTFS directory junction `link -> target` without opening a window.
+#[cfg(windows)]
+pub fn create_junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let cmd = crate::utils::cmd::system_program("cmd.exe").expect("cmd.exe in System32");
+    let out = std::process::Command::new(cmd)
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("cmd.exe mklink /J failed to start");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Test-only guard denying read/list on `parent` so unelevated tests simulate admin-only roots.
+#[cfg(all(windows, test))]
+pub(crate) struct DenyReadDirGuard {
+    parent: PathBuf,
+}
+
+#[cfg(all(windows, test))]
+impl DenyReadDirGuard {
+    fn icacls(target: &Path, args: &[&str]) -> bool {
+        use std::os::windows::process::CommandExt;
+        crate::utils::cmd::system_program("icacls.exe")
+            .and_then(|p| {
+                std::process::Command::new(p)
+                    .arg(target)
+                    .args(args)
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .map_err(|e| e.to_string())
+            })
+            .is_ok_and(|o| o.status.success())
+    }
+
+    pub(crate) fn apply(restricted_parent: &Path, readable_children: &[&Path]) -> Self {
+        for child in readable_children {
+            assert!(Self::icacls(child, &["/inheritance:d", "/Q"]));
+        }
+        assert!(Self::icacls(
+            restricted_parent,
+            &["/deny", "*S-1-1-0:(RD,REA,RA,RC)", "/Q"]
+        ));
+        Self {
+            parent: restricted_parent.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for DenyReadDirGuard {
+    fn drop(&mut self) {
+        let _ = Self::icacls(&self.parent, &["/remove:d", "*S-1-1-0", "/Q"]);
+    }
 }
 
 impl Drop for TempDir {

@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { FluentIcon } from "icons.slint";
 
 export component FluentCheckbox inherits Rectangle {
     in-out property <bool> checked: false;
@@ -6,13 +7,11 @@ export component FluentCheckbox inherits Rectangle {
     in property <string> accessible-name: "";
     in property <bool> enabled: true;
     in property <bool> in-modal: false;
-
     callback toggled(bool);
 
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
-    min-width: 26px;
-    min-height: 26px;
+    min-width: 26px; min-height: 26px;
     border-radius: Theme.radius-sm;
     border-width: focus.has-focus && root.interactive ? 2px : 0px;
     border-color: Theme.accent;
@@ -21,76 +20,47 @@ export component FluentCheckbox inherits Rectangle {
 
     focus := FocusScope {
         enabled: root.interactive;
-
         accessible-role: checkbox;
         accessible-label: root.accessible-name != "" ? root.accessible-name : root.label;
         accessible-checked: root.checked;
         accessible-enabled: root.enabled;
-        accessible-action-default => {
-            if (root.interactive) {
-                root.toggled(!root.checked);
-            }
-        }
-
+        accessible-action-default => { if (root.interactive) { root.toggled(!root.checked); } }
         key-pressed(event) => {
             if (root.interactive && !event.repeat && (event.text == " " || event.text == Key.Return)) {
-                root.toggled(!root.checked);
-                return accept;
+                root.toggled(!root.checked); return accept;
             }
             return reject;
         }
     }
-
     touch := TouchArea {
         enabled: root.interactive;
         mouse-cursor: root.interactive ? pointer : default;
-        clicked => {
-            root.toggled(!root.checked);
-        }
+        clicked => { root.toggled(!root.checked); }
     }
 
     HorizontalLayout {
-        padding-left: 2px;
-        padding-right: 2px;
+        padding-left: 2px; padding-right: 2px;
         spacing: root.label != "" ? 8px : 0px;
         alignment: root.label != "" ? start : center;
 
-        box := Rectangle {
-            width: 18px;
-            height: 18px;
-            y: (parent.height - self.height) / 2;
+        Rectangle {
+            width: 18px; height: 18px; y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-sm;
             border-width: root.checked ? 0px : 1.5px;
             border-color: touch.has-hover && root.interactive ? Theme.accent : Theme.muted;
             background: root.checked
                 ? (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
                 : (touch.has-hover && root.interactive ? Theme.hover : Theme.card);
-
             animate background { duration: Theme.anim-fast; }
             animate border-color { duration: Theme.anim-fast; }
 
-            if root.checked : Path {
-                width: 12px;
-                height: 12px;
-                x: 3px;
-                y: 3px;
-                viewbox-width: 12;
-                viewbox-height: 12;
-                stroke: Theme.on-accent;
-                stroke-width: 2px;
-                MoveTo { x: 2; y: 6.2; }
-                LineTo { x: 4.8; y: 9.2; }
-                LineTo { x: 10.2; y: 3.0; }
+            if root.checked : FluentIcon {
+                x: 3px; y: 3px; kind: "check"; icon-size: 12px; stroke-w: 2.0px; icon-color: Theme.on-accent;
             }
         }
-
         if root.label != "" : Text {
-            text: root.label;
-            font-family: Theme.font-family;
-            font-size: Theme.font-body;
-            color: Theme.text;
-            vertical-alignment: center;
-            wrap: word-wrap;
+            text: root.label; font-size: Theme.font-body; color: Theme.text;
+            vertical-alignment: center; wrap: word-wrap;
         }
     }
 }
@@ -101,134 +71,51 @@ export component FluentSwitch inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> in-modal: false;
     in property <bool> caution: false;
-
     callback toggled(bool);
 
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
     private property <color> active-color: root.caution ? Theme.amber : Theme.accent;
-    private property <color> active-hover: root.caution ? Theme.amber : Theme.accent-hover;
 
-    width: 40px;
-    height: 22px;
-    border-radius: 11px;
+    width: 40px; height: 22px; border-radius: 11px;
     border-width: root.checked ? 0px : 1px;
     border-color: touch.has-hover && root.interactive ? root.active-color : Theme.muted;
     background: root.checked
-        ? (touch.has-hover && root.interactive ? root.active-hover : root.active-color)
+        ? (touch.has-hover && !root.caution && root.interactive ? Theme.accent-hover : root.active-color)
         : (touch.has-hover && root.interactive ? Theme.hover : Theme.subtle);
     opacity: root.enabled ? 1.0 : 0.45;
-
     animate background { duration: Theme.anim-fast; }
 
-    // Outside the switch with a gap, so it shows whether the switch is on or off.
     if focus.has-focus && root.interactive : Rectangle {
-        x: -4px;
-        y: -4px;
-        width: parent.width + 8px;
-        height: parent.height + 8px;
-        border-radius: self.height / 2;
-        border-width: 2px;
-        border-color: root.active-color;
+        x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px;
+        border-radius: self.height / 2; border-width: 2px; border-color: root.active-color;
     }
 
     focus := FocusScope {
         enabled: root.interactive;
-
         accessible-role: switch;
         accessible-label: root.accessible-name;
         accessible-checked: root.checked;
         accessible-enabled: root.enabled;
-        accessible-action-default => {
-            if (root.interactive) {
-                root.toggled(!root.checked);
-            }
-        }
-
+        accessible-action-default => { if (root.interactive) { root.toggled(!root.checked); } }
         key-pressed(event) => {
             if (root.interactive && !event.repeat && (event.text == " " || event.text == Key.Return)) {
-                root.toggled(!root.checked);
-                return accept;
+                root.toggled(!root.checked); return accept;
             }
             return reject;
         }
     }
-
     touch := TouchArea {
         enabled: root.interactive;
         mouse-cursor: root.interactive ? pointer : default;
-        clicked => {
-            root.toggled(!root.checked);
-        }
+        clicked => { root.toggled(!root.checked); }
     }
 
     Rectangle {
-        width: 14px;
-        height: 14px;
-        y: (parent.height - self.height) / 2;
+        width: 14px; height: 14px; y: (parent.height - self.height) / 2;
         x: root.checked ? (parent.width - self.width - 4px) : 4px;
         border-radius: 7px;
         background: root.checked ? Theme.on-accent : Theme.muted;
-
         animate x { duration: Theme.anim-normal; easing: ease-out; }
-    }
-}
-
-// Compact static vector icon for FluentSegmentedControl options (e.g.
-// Appearance: monitor / sun / moon). Uses pure Paths with zero transforms.
-component SegmentedIcon inherits Rectangle {
-    in property <string> kind: "";
-    in property <color> icon-color: Theme.text;
-
-    width: 14px;
-    height: 14px;
-    background: Colors.transparent;
-
-    // Desktop monitor (System)
-    if root.kind == "monitor" : Path {
-        width: 14px;
-        height: 14px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.5px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 2.0 3.0 L 14.0 3.0 L 14.0 10.6 L 2.0 10.6 Z M 8.0 10.6 L 8.0 13.2 M 5.2 13.2 L 10.8 13.2";
-    }
-
-    // Sun with rays (Light)
-    if root.kind == "sun" : Path {
-        width: 14px;
-        height: 14px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.45px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 10.8 8.0 A 2.8 2.8 0 1 1 5.2 8.0 A 2.8 2.8 0 1 1 10.8 8.0 Z M 8.0 1.8 L 8.0 3.2 M 8.0 12.8 L 8.0 14.2 M 1.8 8.0 L 3.2 8.0 M 12.8 8.0 L 14.2 8.0 M 3.6 3.6 L 4.6 4.6 M 11.4 11.4 L 12.4 12.4 M 12.4 3.6 L 11.4 4.6 M 4.6 11.4 L 3.6 12.4";
-    }
-
-    // Crescent moon (Dark)
-    if root.kind == "moon" : Path {
-        width: 14px;
-        height: 14px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.5px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 13.0 9.8 A 5.2 5.2 0 1 1 6.2 3.0 A 4.0 4.0 0 0 0 13.0 9.8 Z";
     }
 }
 
@@ -239,91 +126,125 @@ export component FluentSegmentedControl inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> in-modal: false;
     in property <string> accessible-label-text: "Options";
-
     callback selected(int);
 
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
-    height: 32px;
-    border-radius: Theme.radius-md;
-    background: Theme.subtle;
-    border-width: 1px;
-    border-color: Theme.border;
-
+    height: 32px; border-radius: Theme.radius-md;
+    background: Theme.subtle; border-width: 1px; border-color: Theme.border;
     accessible-role: tab-list;
     accessible-label: root.accessible-label-text;
 
     HorizontalLayout {
-        padding: 3px;
-        spacing: 2px;
+        padding: 3px; spacing: 2px;
 
         for label[idx] in root.options : seg-item := Rectangle {
             private property <bool> active: idx == root.selected-index;
             private property <string> icon-kind: idx < root.icons.length ? root.icons[idx] : "";
-            min-width: 72px;
-            border-radius: Theme.radius-sm;
+            min-width: 72px; border-radius: Theme.radius-sm;
             background: self.active ? Theme.card : (seg-touch.has-hover && root.interactive ? Theme.hover : Colors.transparent);
             border-width: seg-focus.has-focus && root.interactive ? 2px : (self.active ? 1px : 0px);
             border-color: seg-focus.has-focus && root.interactive ? Theme.accent : Theme.border;
-
             animate background { duration: Theme.anim-fast; }
 
             seg-focus := FocusScope {
                 enabled: root.interactive;
-
-                accessible-role: tab;
-                accessible-label: label;
-                accessible-item-selectable: true;
-                accessible-item-selected: seg-item.active;
+                accessible-role: tab; accessible-label: label;
+                accessible-item-selectable: true; accessible-item-selected: seg-item.active;
                 accessible-enabled: root.enabled;
-                accessible-action-default => {
-                    if (root.interactive) {
-                        root.selected(idx);
-                    }
-                }
-
+                accessible-action-default => { if (root.interactive) { root.selected(idx); } }
                 key-pressed(event) => {
                     if (root.interactive && !event.repeat && (event.text == " " || event.text == Key.Return)) {
-                        root.selected(idx);
-                        return accept;
+                        root.selected(idx); return accept;
                     }
                     return reject;
                 }
             }
-
             seg-touch := TouchArea {
                 enabled: root.interactive;
                 mouse-cursor: root.interactive ? pointer : default;
-                clicked => {
-                    root.selected(idx);
-                }
+                clicked => { root.selected(idx); }
             }
 
             HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 6px;
-                alignment: center;
-
-                if seg-item.icon-kind != "" : VerticalLayout {
-                    alignment: center;
-
-                    SegmentedIcon {
-                        kind: seg-item.icon-kind;
-                        icon-color: seg-item.active ? Theme.accent : Theme.muted;
-                    }
+                padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
+                if seg-item.icon-kind != "" : FluentIcon {
+                    kind: seg-item.icon-kind; icon-size: 14px; stroke-w: 1.5px;
+                    icon-color: seg-item.active ? Theme.accent : Theme.muted;
+                    y: (parent.height - self.height) / 2;
                 }
-
                 Text {
-                    text: label;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
+                    text: label; font-size: Theme.font-caption;
                     font-weight: seg-item.active ? 600 : 400;
                     color: seg-item.active ? Theme.accent : Theme.text;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                    horizontal-alignment: center; vertical-alignment: center;
                 }
             }
+        }
+    }
+}
+
+// Shared tab trigger for TopNavigation and the Settings left rail.
+export component NavTabItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <string> shortcut: "";
+    in property <bool> show-left-bar: false;
+    callback clicked();
+    callback go-left();
+    callback go-right();
+    callback focus-changed(bool);
+
+    height: 36px;
+    border-radius: Theme.radius-md;
+    border-width: focus.has-focus ? 2px : (root.selected ? 1px : 0px);
+    border-color: focus.has-focus ? Theme.accent : Theme.border;
+    background: root.selected ? Theme.card : (touch.has-hover ? Theme.hover : Colors.transparent);
+    animate background { duration: Theme.anim-fast; }
+
+    focus := FocusScope {
+        enabled: !Theme.modal-open;
+        accessible-role: tab;
+        accessible-label: root.shortcut != "" ? (root.label + " (" + root.shortcut + ")") : root.label;
+        accessible-item-selectable: true;
+        accessible-item-selected: root.selected;
+        accessible-action-default => { root.clicked(); }
+        changed has-focus => { root.focus-changed(self.has-focus); }
+        key-pressed(event) => {
+            if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
+                root.clicked(); accept
+            } else if (event.text == Key.LeftArrow) {
+                root.go-left(); accept
+            } else if (event.text == Key.RightArrow) {
+                root.go-right(); accept
+            } else { reject }
+        }
+    }
+    touch := TouchArea {
+        enabled: !Theme.modal-open;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if root.show-left-bar : Rectangle {
+        x: 3px; y: (parent.height - self.height) / 2;
+        width: 3px; height: root.selected ? 18px : 0px;
+        border-radius: 1.5px; background: Theme.accent;
+        opacity: root.selected ? 1.0 : 0.0;
+        animate height { duration: Theme.anim-normal; easing: ease-out; }
+        animate opacity { duration: Theme.anim-fast; }
+    }
+
+    HorizontalLayout {
+        padding-left: root.show-left-bar ? 14px : 12px;
+        padding-right: root.show-left-bar ? 10px : 12px;
+        alignment: root.show-left-bar ? start : center;
+
+        Text {
+            text: root.label; font-size: Theme.font-body;
+            font-weight: root.selected ? 600 : 400;
+            color: root.selected ? Theme.text : Theme.muted;
+            vertical-alignment: center; overflow: elide;
         }
     }
 }
@@ -335,78 +256,43 @@ export component FluentTextInput inherits Rectangle {
     in property <bool> in-modal: false;
     in property <string> accessible-name: "";
     out property <bool> input-focused: input.has-focus;
-
     callback edited(string);
     callback accepted(string);
     callback focus-changed(bool);
 
-    public function focus-input() {
-        input.focus();
-    }
-
-    public function focus-and-select-all() {
-        input.focus();
-        input.select-all();
-    }
-
-    public function sync-text(value: string) {
-        input.text = value;
-    }
+    public function focus-input() { input.focus(); }
+    public function focus-and-select-all() { input.focus(); input.select-all(); }
+    public function sync-text(value: string) { input.text = value; }
 
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
-    height: 32px;
-    border-radius: Theme.radius-md;
+    height: 32px; border-radius: Theme.radius-md;
     background: Theme.card;
     border-width: input.has-focus ? 1.5px : 1px;
     border-color: input.has-focus ? Theme.accent : Theme.border;
-
     animate border-color { duration: Theme.anim-fast; }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        alignment: stretch;
+        padding-left: 10px; padding-right: 10px; alignment: stretch;
 
         Rectangle {
             clip: true;
-
             if root.text == "" && root.placeholder != "" : Text {
-                text: root.placeholder;
-                font-family: Theme.font-family;
-                font-size: Theme.font-body;
-                color: Theme.muted;
-                vertical-alignment: center;
-                x: 0px;
-                width: parent.width;
-                height: parent.height;
+                text: root.placeholder; font-size: Theme.font-body; color: Theme.muted;
+                vertical-alignment: center; x: 0px; width: parent.width; height: parent.height;
             }
-
             input := TextInput {
-                text <=> root.text;
-                enabled: root.interactive;
-                font-family: Theme.font-family;
-                font-size: Theme.font-body;
-                color: Theme.text;
+                text <=> root.text; enabled: root.interactive;
+                font-size: Theme.font-body; color: Theme.text;
                 selection-background-color: Theme.accent;
                 selection-foreground-color: Theme.on-accent;
-                vertical-alignment: center;
-                single-line: true;
-                width: parent.width;
-                height: parent.height;
-
+                vertical-alignment: center; single-line: true;
+                width: parent.width; height: parent.height;
                 accessible-role: text-input;
                 accessible-label: root.accessible-name != "" ? root.accessible-name : root.placeholder;
-
-                edited => {
-                    root.edited(self.text);
-                }
-                accepted => {
-                    root.accepted(self.text);
-                }
-                changed has-focus => {
-                    root.focus-changed(self.has-focus);
-                }
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+                changed has-focus => { root.focus-changed(self.has-focus); }
             }
         }
     }

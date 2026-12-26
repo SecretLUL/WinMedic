@@ -1,12 +1,54 @@
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
+use crate::modules::Unchecked;
+use crate::safety::reg_backup::RegBackupManager;
 use std::io::Write;
 use std::path::Path;
 
-/// Hosts entries that take a Windows endpoint out of reach.
-///
-/// Only endpoints Windows needs to work are listed: updates, the Store's
-/// catalog, activation, sign-in, the connectivity probe behind "No
-/// internet", and certificate revocation. Telemetry endpoints are not, however
-/// often hosts files block them: that is a privacy choice that breaks nothing.
+pub(super) const HOSTS_NOT_CHECKED: &str = "The hosts file was not checked: it could not be read.";
+
+pub(super) async fn scan(hosts_path: &Path, not_checked: &Unchecked) -> Vec<Issue> {
+    let p = hosts_path.to_path_buf();
+    let Ok(bytes) = tokio::task::spawn_blocking(move || std::fs::read(&p))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    else {
+        not_checked.push(HOSTS_NOT_CHECKED);
+        return vec![];
+    };
+    let blocks = hosts_blocks(&String::from_utf8_lossy(&bytes));
+    if blocks.is_empty() {
+        return vec![];
+    }
+    let hosts: Vec<_> = blocks.iter().flat_map(|b| b.hosts.clone()).collect();
+    let details = format!(
+        "{}:\n{}",
+        hosts_path.display(),
+        blocks
+            .iter()
+            .map(|b| format!("{} {}", b.address, b.hosts.join(" ")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let mut i = super::tweak_issue(
+        "tweak_hosts_blocks_windows",
+        format!("The hosts file blocks {} Windows endpoint(s)", hosts.len()),
+        Severity::Warning,
+        RiskScore::Medium,
+        "Hosts entries block addresses Windows needs for updates, Store, activation, sign-in, connectivity probes, or CRL/OCSP checks. Telemetry entries are left alone.",
+        details,
+        "Comment out these entries after backing up the hosts file",
+        vec![
+            "Copy the hosts file to the WinMedic backup folder".into(),
+            format!("Comment out the entries for {}", hosts.join(", ")),
+            "ipconfig /flushdns".into(),
+        ],
+    )
+    .with_benefit(RepairBenefit::WindowsParts);
+    i.is_selected = false;
+    vec![i]
+}
+
+/// Only endpoints Windows needs to work; telemetry blocking is left alone.
 const WINDOWS_ENDPOINTS: &[&str] = &[
     "windowsupdate.com",
     "update.microsoft.com",
@@ -21,44 +63,33 @@ const WINDOWS_ENDPOINTS: &[&str] = &[
     "login.microsoftonline.com",
 ];
 
-/// Whether `host` is one Windows needs to reach.
 pub fn is_needed_endpoint(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if WINDOWS_ENDPOINTS
         .iter()
-        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
     {
         return true;
     }
-    // Certificate revocation: ocsp.digicert.com, crl3.digicert.com, ... A
-    // blocked responder makes signature checks wait for a timeout instead of
-    // an answer, which is slow app starts and failing update verification.
     let Some((label, rest)) = host.split_once('.') else {
         return false;
     };
     rest.contains('.')
-        && ["ocsp", "crl"].iter().any(|prefix| {
+        && ["ocsp", "crl"].iter().any(|p| {
             label
-                .strip_prefix(prefix)
-                .is_some_and(|tail| tail.chars().all(|c| c.is_ascii_digit()))
+                .strip_prefix(p)
+                .is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()))
         })
 }
 
-/// One hosts line that maps at least one needed endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostsBlock {
-    /// Index of the line in the file.
     pub line: usize,
     pub address: String,
-    /// The needed endpoints on it.
     pub hosts: Vec<String>,
-    /// The other names on it, which the repair keeps.
     pub others: Vec<String>,
 }
 
-/// The lines of a hosts file that map a needed endpoint anywhere at all: to
-/// 0.0.0.0, to 127.0.0.1, or to a fixed address that is out of date the moment
-/// the CDN behind the name moves.
 pub fn hosts_blocks(hosts: &str) -> Vec<HostsBlock> {
     hosts
         .lines()
@@ -69,30 +100,26 @@ pub fn hosts_blocks(hosts: &str) -> Vec<HostsBlock> {
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// The fields of one hosts line: the text before a `#`, split at ASCII
-/// whitespace, without a byte order mark in front. Judging a line and
-/// rewriting it both start from these, so they agree on where each name ends.
 fn line_fields(line: &[u8]) -> Vec<&[u8]> {
     let mut text = line;
     while let Some(rest) = text.strip_prefix(UTF8_BOM) {
         text = rest;
     }
-    let text = text.split(|&b| b == b'#').next().unwrap_or_default();
-    text.split(u8::is_ascii_whitespace)
-        .filter(|field| !field.is_empty())
+    text.split(|&b| b == b'#')
+        .next()
+        .unwrap_or_default()
+        .split(u8::is_ascii_whitespace)
+        .filter(|f| !f.is_empty())
         .collect()
 }
 
-/// The block one line makes, if it maps a needed endpoint. Each name is
-/// decoded on its own, leniently: a name with bytes that are not UTF-8 cannot
-/// be a needed endpoint anyway.
 fn block_on_line(line: usize, text: &[u8]) -> Option<HostsBlock> {
     let fields = line_fields(text);
     let (address, names) = fields.split_first()?;
     let (hosts, others): (Vec<String>, Vec<String>) = names
         .iter()
-        .map(|name| String::from_utf8_lossy(name).into_owned())
-        .partition(|name| is_needed_endpoint(name));
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .partition(|n| is_needed_endpoint(n));
     (!hosts.is_empty()).then_some(HostsBlock {
         line,
         address: String::from_utf8_lossy(address).into_owned(),
@@ -101,24 +128,14 @@ fn block_on_line(line: usize, text: &[u8]) -> Option<HostsBlock> {
     })
 }
 
-/// `hosts`, the bytes of a hosts file, with every blocking line commented out
-/// and nothing else changed. A blocking line becomes `# WinMedic unblocked:`
-/// followed by its own text; the names on it that are not needed stay active on
-/// a line of their own. Every other byte is copied as it was: the byte order
-/// mark, Windows-1252 text, and each line's own terminator (CRLF, LF, or none
-/// on a last line).
+/// Comments out blocking entries while preserving BOM, CP1252 bytes, line endings, and other names.
 pub fn unblock_hosts(hosts: &[u8]) -> Vec<u8> {
-    let (bom, body) = hosts.split_at(if hosts.starts_with(UTF8_BOM) {
-        UTF8_BOM.len()
-    } else {
-        0
-    });
-    let file_newline: &[u8] = if body.windows(2).any(|pair| pair == b"\r\n") {
+    let (bom, body) = hosts.split_at(if hosts.starts_with(UTF8_BOM) { 3 } else { 0 });
+    let file_nl: &[u8] = if body.windows(2).any(|p| p == b"\r\n") {
         b"\r\n"
     } else {
         b"\n"
     };
-
     let mut out = bom.to_vec();
     for (index, line) in body.split_inclusive(|&b| b == b'\n').enumerate() {
         let (text, eol) = split_eol(line);
@@ -131,8 +148,7 @@ pub fn unblock_hosts(hosts: &[u8]) -> Vec<u8> {
         if block.others.is_empty() {
             out.extend_from_slice(eol);
         } else {
-            // A last line without a terminator still needs one before the names that stay.
-            out.extend_from_slice(if eol.is_empty() { file_newline } else { eol });
+            out.extend_from_slice(if eol.is_empty() { file_nl } else { eol });
             out.extend_from_slice(&active_remainder(text));
             out.extend_from_slice(eol);
         }
@@ -140,70 +156,109 @@ pub fn unblock_hosts(hosts: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A line's text and its terminator: CRLF, LF, or nothing on a last line.
 fn split_eol(line: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(text) = line.strip_suffix(b"\r\n") {
-        (text, b"\r\n")
-    } else if let Some(text) = line.strip_suffix(b"\n") {
-        (text, b"\n")
+    if let Some(t) = line.strip_suffix(b"\r\n") {
+        (t, b"\r\n")
+    } else if let Some(t) = line.strip_suffix(b"\n") {
+        (t, b"\n")
     } else {
         (line, b"")
     }
 }
 
-/// The address and the names of a blocking line that are not needed, as the
-/// bytes of the original line, joined by single spaces.
 fn active_remainder(text: &[u8]) -> Vec<u8> {
     let mut fields = line_fields(text).into_iter();
     let mut out = fields.next().unwrap_or_default().to_vec();
-    for field in fields.filter(|field| !is_needed_endpoint(&String::from_utf8_lossy(field))) {
+    for f in fields.filter(|f| !is_needed_endpoint(&String::from_utf8_lossy(f))) {
         out.push(b' ');
-        out.extend_from_slice(field);
+        out.extend_from_slice(f);
     }
     out
 }
 
-/// Replaces the file at `path` with `bytes` in one step. The bytes are written
-/// and synced to `path.winmedic-tmp` beside it, which is then renamed over
-/// `path`. The rename either happens or it does not, so `path` is always either
-/// the old file or the new one. If `path` has `FILE_ATTRIBUTE_READONLY` set,
-/// the attribute is cleared before the rename and restored if the rename fails.
-/// A failure removes the temp file.
+/// Atomic temp-and-rename replacement; clears `READONLY` temporarily if set.
 pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("winmedic-tmp");
-    if let Err(e) = write_synced(&tmp, bytes) {
+    let mut f = std::fs::File::create(&tmp)?;
+    if let Err(e) = f
+        .write_all(bytes)
+        .and_then(|_| f.flush())
+        .and_then(|_| f.sync_all())
+    {
+        drop(f);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-
-    let was_readonly = match std::fs::metadata(path) {
-        Ok(meta) if meta.permissions().readonly() => {
-            let mut perms = meta.permissions();
-            // Windows-only crate: `set_readonly(false)` only clears
-            // `FILE_ATTRIBUTE_READONLY` without altering NTFS ACLs (the Unix
-            // world-writable hazard does not apply).
+    drop(f);
+    let was_ro = match std::fs::metadata(path) {
+        Ok(m) if m.permissions().readonly() => {
+            let mut p = m.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            std::fs::set_permissions(path, perms).is_ok()
+            p.set_readonly(false);
+            std::fs::set_permissions(path, p).is_ok()
         }
         _ => false,
     };
-
-    let renamed = std::fs::rename(&tmp, path);
-    if renamed.is_err() {
+    let res = std::fs::rename(&tmp, path);
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        if was_readonly && let Ok(meta) = std::fs::metadata(path) {
-            let mut perms = meta.permissions();
-            perms.set_readonly(true);
-            let _ = std::fs::set_permissions(path, perms);
+        if was_ro && let Ok(m) = std::fs::metadata(path) {
+            let mut p = m.permissions();
+            p.set_readonly(true);
+            let _ = std::fs::set_permissions(path, p);
         }
     }
-    renamed
+    res
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()
+pub(super) fn fix_hosts_blocking(hosts_path: &Path, backup_dir: &Path) -> Result<String, String> {
+    let original = std::fs::read(hosts_path).map_err(|e| {
+        format!(
+            "Could not read {} ({e}). Nothing was changed.",
+            hosts_path.display()
+        )
+    })?;
+    let blocks = hosts_blocks(&String::from_utf8_lossy(&original));
+    if blocks.is_empty() {
+        return Ok("The hosts file no longer blocks any Windows endpoint.".to_string());
+    }
+    let name = format!("hosts_{}.bak", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    let backup = RegBackupManager::with_dir(backup_dir.to_path_buf())
+        .save_copy(&name, &original)
+        .map_err(|e| {
+            format!("Aborted: the hosts file could not be backed up ({e}). Nothing was changed.")
+        })?;
+    let fixed = unblock_hosts(&original);
+    if let Err(e) = replace_file(hosts_path, &fixed) {
+        return Err(format!(
+            "Could not write {} ({e}); the hosts file was not changed. Antivirus software often protects it. The backup is {}.",
+            hosts_path.display(),
+            backup.display()
+        ));
+    }
+    let problem = match std::fs::read(hosts_path) {
+        Err(e) => format!("The new hosts file could not be read back ({e})"),
+        Ok(after) if after != fixed => "The new hosts file is not what was written".to_string(),
+        Ok(after) if !hosts_blocks(&String::from_utf8_lossy(&after)).is_empty() => {
+            "The hosts file was written but still blocks Windows endpoints".to_string()
+        }
+        Ok(_) => {
+            let unblocked: Vec<String> = blocks.into_iter().flat_map(|b| b.hosts).collect();
+            return Ok(format!(
+                "Unblocked {} in the hosts file; the old file is saved as {}.",
+                unblocked.join(", "),
+                backup.display()
+            ));
+        }
+    };
+    Err(match replace_file(hosts_path, &original) {
+        Ok(()) => format!(
+            "{problem}, so the backup was copied back and the hosts file is as it was. The backup is {}.",
+            backup.display()
+        ),
+        Err(e) => format!(
+            "{problem}, and the backup could not be copied back ({e}). The hosts file has the new content; the original is in {}.",
+            backup.display()
+        ),
+    })
 }
