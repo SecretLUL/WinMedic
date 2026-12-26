@@ -860,7 +860,7 @@ pub async fn fix_driver_store_with_seam(
                 );
             }
             Err(err) => {
-                delete_errors.insert(inf.clone(), err);
+                delete_errors.insert(inf.clone(), err.into());
             }
         }
     }

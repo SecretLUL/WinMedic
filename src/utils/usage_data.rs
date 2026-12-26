@@ -125,31 +125,7 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
 
 /// Classify a repair error message into a static category token.
 pub fn failure_reason_kind(error: &str) -> &'static str {
-    if crate::utils::cmd::is_timeout(error) {
-        return "timeout";
-    }
-    let lower = error.to_ascii_lowercase();
-    if error.contains("os error 740") || error.contains("ELEVATION_REQUIRED") {
-        "elevation_required"
-    } else if error.contains("os error 5")
-        || error.contains("ACCESS_DENIED")
-        || lower.contains("access is denied")
-        || lower.contains("access denied")
-    {
-        "access_denied"
-    } else if lower.contains("all locked") || lower.contains("still in use") {
-        "locked_files"
-    } else if lower.contains("stopped unexpectedly") {
-        "panic"
-    } else if lower.contains("dism") {
-        "dism_error"
-    } else if lower.contains("sfc") {
-        "sfc_error"
-    } else if lower.contains("restore point") {
-        "restore_point_missing"
-    } else {
-        "other"
-    }
+    crate::utils::error::ErrorKind::classify_text(error).telemetry_token()
 }
 
 fn mode(advanced: bool) -> &'static str {

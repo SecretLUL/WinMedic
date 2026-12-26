@@ -632,7 +632,7 @@ impl RegBackupManager {
                 out.exit_code,
                 [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
             )),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
         let _ = std::fs::remove_file(&temp);
         cut_value(&read?, key_path, value_name)
@@ -1186,7 +1186,7 @@ impl RegBackupManager {
                     .await
                     .map_err(|message| RestoreError::ImportFailed {
                         inspection: Box::new(verified.inspection.clone()),
-                        message,
+                        message: message.into(),
                     })?;
 
                 if !output.success {

@@ -444,13 +444,13 @@ pub(crate) async fn fix(
                             None,
                         )
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| crate::utils::error::OpError::from_message(e.to_string()))?;
                 }
                 if b.hkcu_bad {
                     no_bak
                         .delete_key_verified(HKCU_EXEFILE_OPEN_KEY, RegView::Default, None)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| crate::utils::error::OpError::from_message(e.to_string()))?;
                 }
                 Ok(())
             })

@@ -156,7 +156,12 @@ impl LoadStall {
 }
 #[async_trait::async_trait]
 impl CommandRunner for LoadStall {
-    async fn run(&self, p: &str, a: &[&str], _: Duration) -> Result<CmdOutput, String> {
+    async fn run(
+        &self,
+        p: &str,
+        a: &[&str],
+        _: Duration,
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         if p == "reg.exe" {
             let k = a.get(1).copied().unwrap_or_default();
             if a.first() == Some(&"load") {
@@ -176,7 +181,7 @@ impl CommandRunner for LoadStall {
         a: &[&str],
         _: Option<Sender<String>>,
         t: Duration,
-    ) -> Result<CmdOutput, String> {
+    ) -> Result<CmdOutput, crate::utils::error::OpError> {
         self.run(p, a, t).await
     }
 }

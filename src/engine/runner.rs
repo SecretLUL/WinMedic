@@ -161,7 +161,7 @@ pub enum RepairEvent {
     },
     FixFinished {
         issue_id: String,
-        result: Result<Repaired, String>,
+        result: Result<Repaired, crate::utils::error::OpError>,
     },
     /// The running repair was stopped because the user cancelled the run.
     /// Emitted instead of [`Self::FixFinished`] so cancellation is never
@@ -230,7 +230,7 @@ pub enum IssueRepairDisposition {
     NothingToRemove { reason: String },
     RebootPending { message: String },
     Simulated { message: String },
-    Failed { error: String },
+    Failed { error: crate::utils::error::OpError },
     Cancelled { reason: String, was_started: bool },
     SkippedVssMissing { reason: String },
 }
@@ -1153,11 +1153,16 @@ impl DiagnosticEngine {
 
         let mod_opt = self.modules.iter().find(|m| m.id() == issue.module_id);
         let Some(module) = mod_opt else {
-            let err_msg = "Module not found".to_string();
-            let err_result = Err(err_msg.clone());
+            let err = crate::utils::error::OpError::other("Module not found");
+            let err_result = Err(err.clone());
             issue.record_repair(&err_result);
-            self.audit_logger
-                .log("FIX", &issue.module_id, &issue.title, "FAILED", &err_msg);
+            self.audit_logger.log(
+                "FIX",
+                &issue.module_id,
+                &issue.title,
+                "FAILED",
+                err.as_str(),
+            );
             let _ = event_tx
                 .send(RepairEvent::FixFinished {
                     issue_id: issue.id.clone(),
@@ -1166,12 +1171,10 @@ impl DiagnosticEngine {
                 .await;
             let outcome = IssueRepairOutcome::from_issue(
                 issue,
-                IssueRepairDisposition::Failed {
-                    error: err_msg.clone(),
-                },
+                IssueRepairDisposition::Failed { error: err.clone() },
                 Some(Duration::ZERO),
             );
-            return (SingleRepairOutcome::Failed(err_msg), outcome);
+            return (SingleRepairOutcome::Failed(err.message), outcome);
         };
 
         let (prog_tx, mut prog_rx) = channel::<FixProgress>(50);
@@ -1231,7 +1234,9 @@ impl DiagnosticEngine {
         };
         let outcome = match repair.await {
             Ok(outcome) => outcome,
-            Err(panicked) => Some(Err(format!("The repair stopped unexpectedly: {panicked}"))),
+            Err(panicked) => Some(Err(crate::utils::error::OpError::panic(format!(
+                "The repair stopped unexpectedly: {panicked}"
+            )))),
         };
 
         drain_forward_handle(forward_handle, PROGRESS_DRAIN_LIMIT).await;
@@ -1299,11 +1304,11 @@ impl DiagnosticEngine {
                 },
             ),
             Err(err) => {
-                trace.explain_failure(err).await;
+                trace.explain_failure(err.as_str()).await;
                 (
                     "FAILED",
-                    err.clone(),
-                    SingleRepairOutcome::Failed(err.clone()),
+                    err.message.clone(),
+                    SingleRepairOutcome::Failed(err.message.clone()),
                     IssueRepairDisposition::Failed { error: err.clone() },
                 )
             }
@@ -1916,7 +1921,7 @@ mod tests {
             &self,
             _: &str,
             _: Option<Sender<FixProgress>>,
-        ) -> Result<Repaired, String> {
+        ) -> Result<Repaired, crate::utils::error::OpError> {
             Ok(Repaired::NothingToRemove("kept".into()))
         }
     );

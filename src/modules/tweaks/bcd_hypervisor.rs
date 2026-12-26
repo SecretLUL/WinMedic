@@ -220,7 +220,7 @@ async fn read_launch_type(runner: &dyn CommandRunner) -> Result<HypervisorLaunch
             o.exit_code,
             o.error_detail()
         ),
-        Err(e) => e,
+        Err(e) => e.into(),
     };
     let o = runner
         .run(
@@ -246,7 +246,7 @@ async fn query_enabled_features(runner: &dyn CommandRunner) -> Result<Vec<String
             Err(e) => e,
         },
         Ok(o) => format!("Win32_OptionalFeature failed ({:?})", o.exit_code),
-        Err(e) => e,
+        Err(e) => e.into(),
     };
     let o = runner
         .run(
