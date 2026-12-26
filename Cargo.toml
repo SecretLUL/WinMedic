@@ -1,3 +1,6 @@
+[workspace]
+members = ["crates/winmedic-ui-slint"]
+
 [package]
 name = "winmedic"
 version = "1.1.0"
@@ -70,6 +73,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+winmedic-ui-slint = { path = "crates/winmedic-ui-slint" }
 # The desktop front end: Slint pinned to 1.19.1 (GPL-3.0-only) with the winit
 # backend and pure-CPU software renderer so WinMedic never depends on fragile
 # GPU drivers or Direct3D 12/Vulkan runtime libraries.
@@ -86,7 +90,6 @@ slint = { version = "=1.19.1", default-features = false, features = [
 raw-window-handle = "0.6"
 
 [build-dependencies]
-slint-build = "=1.19.1"
 winresource = "0.1"
 
 [profile.dev]
