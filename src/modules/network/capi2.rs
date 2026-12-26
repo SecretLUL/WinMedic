@@ -350,7 +350,12 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl CommandRunner for Runner {
-        async fn run(&self, p: &str, a: &[&str], t: Duration) -> Result<CmdOutput, String> {
+        async fn run(
+            &self,
+            p: &str,
+            a: &[&str],
+            t: Duration,
+        ) -> Result<CmdOutput, crate::utils::error::OpError> {
             match (p, a) {
                 ("sc.exe", ["qc", "cryptsvc"]) => Ok(CmdOutput::ok(sc_qc_output("cryptsvc", 2))),
                 ("certutil.exe", ["-urlcache", "*", "delete"])
@@ -371,7 +376,7 @@ mod tests {
             a: &[&str],
             _: Option<tokio::sync::mpsc::Sender<String>>,
             t: Duration,
-        ) -> Result<CmdOutput, String> {
+        ) -> Result<CmdOutput, crate::utils::error::OpError> {
             self.run(p, a, t).await
         }
     }

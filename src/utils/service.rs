@@ -531,7 +531,7 @@ pub async fn enable_service(
             SC_CONFIG_TIMEOUT,
         )
         .await
-        .map_err(EnableError::ConfigFailed)?;
+        .map_err(|e| EnableError::ConfigFailed(e.into()))?;
     if !config.success {
         let detail = [config.stdout.trim(), config.stderr.trim()]
             .into_iter()
@@ -693,7 +693,7 @@ pub async fn ensure_running(
     let start_output = runner
         .run("net.exe", &["start", service], NET_SERVICE_TIMEOUT)
         .await
-        .map_err(EnsureRunningError::StartCommandError)?;
+        .map_err(|e| EnsureRunningError::StartCommandError(e.into()))?;
     let after = status(runner, service)
         .await
         .map_err(EnsureRunningError::VerifyFailed)?
@@ -900,7 +900,7 @@ pub(crate) mod test_support {
             program: &str,
             args: &[&str],
             _timeout: Duration,
-        ) -> Result<CmdOutput, String> {
+        ) -> Result<CmdOutput, crate::utils::error::OpError> {
             let command = format!("{program} {}", args.join(" "));
             self.executed.lock().unwrap().push(command.clone());
             match (program, args) {
@@ -1033,8 +1033,14 @@ pub(crate) mod test_support {
                     .iter()
                     .find(|(s, _)| s.eq_ignore_ascii_case(service))
                     .map(|(_, output)| CmdOutput::ok(output.clone()))
-                    .ok_or_else(|| format!("no sc enumdepend output for {service}")),
-                _ => Err(format!("ServiceManager does not know '{command}'")),
+                    .ok_or_else(|| {
+                        crate::utils::error::OpError::other(format!(
+                            "no sc enumdepend output for {service}"
+                        ))
+                    }),
+                _ => Err(crate::utils::error::OpError::other(format!(
+                    "ServiceManager does not know '{command}'"
+                ))),
             }
         }
 
@@ -1044,7 +1050,7 @@ pub(crate) mod test_support {
             args: &[&str],
             _log_tx: Option<Sender<String>>,
             timeout: Duration,
-        ) -> Result<CmdOutput, String> {
+        ) -> Result<CmdOutput, crate::utils::error::OpError> {
             self.run(program, args, timeout).await
         }
     }

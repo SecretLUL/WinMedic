@@ -627,19 +627,26 @@ impl DiagnosticModule for ShellFoldersModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
-        self.repair(issue_id, progress_tx).await.map(|r| match r {
-            Repaired::Changed(m) | Repaired::NothingToRemove(m) => m,
-        })
+        self.repair(issue_id, progress_tx)
+            .await
+            .map(|r| match r {
+                Repaired::Changed(m) | Repaired::NothingToRemove(m) => m,
+            })
+            .map_err(Into::into)
     }
     async fn repair(
         &self,
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
-    ) -> Result<Repaired, String> {
+    ) -> Result<Repaired, crate::utils::error::OpError> {
         let Some(&spec) = spec_for_issue(issue_id) else {
-            return Err(format!("Unknown issue ID: {issue_id}"));
+            return Err(crate::utils::error::OpError::other(format!(
+                "Unknown issue ID: {issue_id}"
+            )));
         };
-        self.restore_shell_folder(spec, progress_tx.as_ref()).await
+        self.restore_shell_folder(spec, progress_tx.as_ref())
+            .await
+            .map_err(crate::utils::error::OpError::from_message)
     }
 }
 

@@ -399,7 +399,7 @@ impl SystemIntegrityModule {
             Err(err) => {
                 mounted.now().await;
                 drop(pinned_isos);
-                return Err(err);
+                return Err(err.into());
             }
         };
         let mut media = Media::parse(&found.stdout);
@@ -515,6 +515,7 @@ impl SystemIntegrityModule {
         self.runner
             .run("dism.exe", DISM_CHECK_HEALTH_ARGS, Duration::from_secs(45))
             .await
+            .map_err(Into::into)
     }
 
     async fn evaluate_dism_health(

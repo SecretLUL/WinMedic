@@ -596,14 +596,16 @@ impl DiagnosticModule for StorageModule {
         &self,
         issue_id: &str,
         tx: Option<Sender<FixProgress>>,
-    ) -> Result<crate::modules::Repaired, String> {
+    ) -> Result<crate::modules::Repaired, crate::utils::error::OpError> {
         if issue_id == crate::modules::storage_vss::ISSUE_ID {
             self.fix_vss_shadow_storage(&DebugTrace::fix(issue_id, tx, self.config.verbose_logging))
                 .await
+                .map_err(crate::utils::error::OpError::from_message)
         } else {
             self.fix(issue_id, tx)
                 .await
                 .map(crate::modules::Repaired::Changed)
+                .map_err(crate::utils::error::OpError::from_message)
         }
     }
 }

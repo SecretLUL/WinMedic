@@ -319,7 +319,7 @@ fn build_res(sel: &[Issue], out: &RepairRunOutcome) -> Vec<Value> {
             Disp::Fixed { message } | Disp::Simulated { message } => ("fixed", message, false),
             Disp::NothingToRemove { reason } => ("nothing_to_remove", reason, false),
             Disp::RebootPending { message } => ("reboot_pending", message, true),
-            Disp::Failed { error } => ("failed", error, false),
+            Disp::Failed { error } => ("failed", &error.message, false),
             Disp::Cancelled { reason, .. } => ("cancelled", reason, false),
             Disp::SkippedVssMissing { reason } => ("skipped_vss_missing", reason, false),
         };

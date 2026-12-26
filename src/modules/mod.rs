@@ -379,8 +379,11 @@ pub trait DiagnosticModule: Send + Sync {
         &self,
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
-    ) -> Result<Repaired, String> {
-        self.fix(issue_id, progress_tx).await.map(Repaired::Changed)
+    ) -> Result<Repaired, crate::utils::error::OpError> {
+        self.fix(issue_id, progress_tx)
+            .await
+            .map(Repaired::Changed)
+            .map_err(crate::utils::error::OpError::from_message)
     }
 
     /// [`Self::repair`], run with the repair run's cancellation token.
@@ -395,7 +398,7 @@ pub trait DiagnosticModule: Send + Sync {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Option<Result<Repaired, String>> {
+    ) -> Option<Result<Repaired, crate::utils::error::OpError>> {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
