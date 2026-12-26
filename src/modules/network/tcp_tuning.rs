@@ -122,7 +122,7 @@ pub(crate) async fn scan_tcp_tuning(
                 TcpQuerySource::PowerShell => "Get-NetTCPSetting -SettingName Internet",
                 TcpQuerySource::NetshFallback => "netsh interface tcp show global",
             };
-            vec![Issue::new(ISSUE_ID, "network", "TCP Receive Window Auto-Tuning is disabled", "Network & DNS", Severity::Warning, RiskScore::Low, "Disabled auto-tuning caps throughput on broadband and Windows Update.", format!("Source: {lbl}\nSettingName: Internet\nAutoTuningLevelLocal: Disabled (0; default is Normal)"), "Restore TCP auto-tuning to Normal", vec!["netsh interface tcp set global autotuninglevel=normal".into(), "Verify Normal".into()]).with_repair_phase(RepairPhase::NetworkAndTime).with_benefit(RepairBenefit::Internet)]
+            vec![Issue::new(ISSUE_ID, "network", "TCP Receive Window Auto-Tuning is disabled", "Network & DNS", Severity::Warning, RiskScore::Low, "Disabled auto-tuning caps throughput on broadband and Windows Update.", format!("Source: {lbl}\nSettingName: Internet\nAutoTuningLevelLocal: Disabled (0; default is Normal)"), "Restore TCP auto-tuning to Normal", vec!["netsh interface tcp set global autotuninglevel=normal".into(), "Verify Normal".into()]).with_repair_phase(RepairPhase::NetworkAndTime).with_fix_kind("net_tcp_autotuning_disabled").with_benefit(RepairBenefit::Internet)]
         }
         Ok(_) => Vec::new(),
         Err(_) => {

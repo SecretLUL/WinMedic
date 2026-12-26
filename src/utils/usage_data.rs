@@ -59,9 +59,9 @@ pub struct RepairSummary {
     pub vss_seconds: Option<u64>,
     pub vss_failed: bool,
     pub by_check: BTreeMap<String, CheckRepairCounts>,
-    pub slowest: Option<(String, &'static str, u64)>,
-    pub failed_fix: Option<(&'static str, &'static str)>,
-    pub cancelled_fix: Option<&'static str>,
+    pub slowest: Option<(String, String, u64)>,
+    pub failed_fix: Option<(String, &'static str)>,
+    pub cancelled_fix: Option<String>,
 }
 
 const EXACT_FIX_KINDS: &str = "\
@@ -228,15 +228,15 @@ impl Report {
         }
         if let Some((check, fix, secs)) = &summary.slowest {
             props.insert("slowest_check".into(), check.clone().into());
-            props.insert("slowest_fix".into(), (*fix).into());
+            props.insert("slowest_fix".into(), fix.clone().into());
             props.insert("slowest_seconds".into(), (*secs).into());
         }
-        if let Some((fix, reason)) = summary.failed_fix {
-            props.insert("failed_fix".into(), fix.into());
-            props.insert("failed_reason".into(), reason.into());
+        if let Some((fix, reason)) = &summary.failed_fix {
+            props.insert("failed_fix".into(), fix.clone().into());
+            props.insert("failed_reason".into(), (*reason).into());
         }
-        if let Some(fix) = summary.cancelled_fix {
-            props.insert("cancelled_fix".into(), fix.into());
+        if let Some(fix) = &summary.cancelled_fix {
+            props.insert("cancelled_fix".into(), fix.clone().into());
         }
         Self {
             event: "repair",

@@ -295,6 +295,8 @@ pub fn dead_shell_folder_issue(mod_id: &str, dead: &DeadShellFolder, auto_backup
             rec,
             steps,
         )
+        .with_repair_phase(RepairPhase::PoliciesAndServices)
+        .with_fix_kind("shell_folder")
     };
     if dead.can_restore_default
         && let Some(def) = spec.canonical_default

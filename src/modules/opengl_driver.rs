@@ -217,6 +217,8 @@ pub async fn finding(
             rec,
             steps,
         )
+        .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices)
+        .with_fix_kind("dev_opengl")
     };
     let provider = provider(&values);
     let Some(replacements) = broken
@@ -254,6 +256,7 @@ pub async fn finding(
         steps,
     )
     .with_requires_reboot(true)
+    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
     .with_benefit(RepairBenefit::OpenGl)
     .with_pace(RepairPace::Quick);
     issue.is_selected = false;

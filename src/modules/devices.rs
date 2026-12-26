@@ -273,7 +273,9 @@ impl DevicesModule {
             )
             .with_benefit(RepairBenefit::Devices)
             .with_pace(RepairPace::Quick)
-            .with_deletes_files(true),
+            .with_deletes_files(true)
+            .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices)
+            .with_fix_kind("dev_print_queue_stuck"),
         )
     }
 
@@ -429,7 +431,7 @@ impl DevicesModule {
     fn finding(&self, d: &Device) -> Option<Issue> {
         let (id, l, why) = (d.finding_id()?, cap(&d.label()), cap(meaning(d.problem)));
         let mk = |t, sev, desc, rec, steps| {
-            Issue::new(
+            let issue = Issue::new(
                 id,
                 "devices",
                 t,
@@ -440,7 +442,11 @@ impl DevicesModule {
                 d.details(),
                 rec,
                 steps,
-            )
+            );
+            let kind = crate::utils::usage_data::fix_kind(&issue.id);
+            issue
+                .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices)
+                .with_fix_kind(kind)
         };
         Some(match remedy(d.problem) {
             Remedy::None => return None,
@@ -529,6 +535,8 @@ impl DevicesModule {
             vec![MFR_STEP.into(), POLICY_OFF.into()],
         )
         .with_advice_only()
+        .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices)
+        .with_fix_kind("dev_wu_drivers_excluded")
     }
 
     async fn dispatch(&self, id: &str, status: bool) -> Result<Repaired, String> {

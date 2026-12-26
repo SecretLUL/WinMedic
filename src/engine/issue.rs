@@ -281,6 +281,8 @@ pub struct Issue {
     pub deletes_files: bool,
     #[serde(default)]
     pub repair_phase: Option<RepairPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_kind: Option<String>,
     #[serde(default)]
     pub deselect_on_failure: bool,
 }
@@ -329,6 +331,7 @@ impl Issue {
             frees_unmeasured: false,
             deletes_files: false,
             repair_phase: None,
+            fix_kind: None,
             deselect_on_failure: false,
         }
     }
@@ -416,6 +419,17 @@ impl Issue {
         self
     }
 
+    pub fn with_fix_kind(mut self, kind: impl Into<String>) -> Self {
+        self.fix_kind = Some(kind.into());
+        self
+    }
+
+    pub fn effective_fix_kind(&self) -> &str {
+        self.fix_kind
+            .as_deref()
+            .unwrap_or_else(|| crate::utils::usage_data::fix_kind(&self.id))
+    }
+
     pub fn with_deselect_on_failure(mut self, deselect: bool) -> Self {
         self.deselect_on_failure = deselect;
         self
@@ -477,7 +491,8 @@ mod tests {
             .with_frees_unmeasured(true)
             .with_deletes_files(true)
             .with_deselect_on_failure(true)
-            .with_repair_phase(RepairPhase::NetworkAndTime);
+            .with_repair_phase(RepairPhase::NetworkAndTime)
+            .with_fix_kind("explicit_kind");
         let json = serde_json::to_string(&issue).unwrap();
         assert_eq!(serde_json::from_str::<Issue>(&json).unwrap(), issue);
         let mut v = serde_json::to_value(&issue).unwrap();
@@ -488,13 +503,19 @@ mod tests {
             "deletes_files",
             "deselect_on_failure",
             "repair_phase",
+            "fix_kind",
         ] {
             v.as_object_mut().unwrap().remove(k);
         }
         let legacy: Issue = serde_json::from_value(v).unwrap();
         assert_eq!(
-            (legacy.benefit, legacy.pace, legacy.repair_phase),
-            (None, None, None)
+            (
+                legacy.benefit,
+                legacy.pace,
+                legacy.repair_phase,
+                legacy.fix_kind.as_deref()
+            ),
+            (None, None, None, None)
         );
         assert!(!legacy.frees_unmeasured && !legacy.deletes_files && !legacy.deselect_on_failure);
 
@@ -549,6 +570,16 @@ mod tests {
                 .with_repair_phase(P::NetworkAndTime)
                 .effective_repair_phase(),
             P::NetworkAndTime
+        );
+        assert_eq!(
+            mk("clock_offset", "clock_restart", RiskScore::Low, false).effective_fix_kind(),
+            "clock_offset"
+        );
+        assert_eq!(
+            mk("clock_offset", "clock_restart", RiskScore::Low, false)
+                .with_fix_kind("explicit_kind")
+                .effective_fix_kind(),
+            "explicit_kind"
         );
     }
 }

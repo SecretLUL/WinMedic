@@ -164,6 +164,8 @@ pub fn offline_bcd_issues(
             let mut issue = Issue::new(id, module_id, title, "Offline Boot", sev, RiskScore::High, desc, format!("Offline BCD store: {bcd}\n{{default}} {ev}"), format!("Back up the offline BCD store and remove '{n}' from {{default}}"), steps)
                 .with_benefit(benefit)
                 .with_repair_phase(RepairPhase::PoliciesAndServices);
+            let kind = crate::utils::usage_data::fix_kind(&issue.id);
+            issue = issue.with_fix_kind(kind);
             issue.is_selected = false;
             Some(issue)
         })

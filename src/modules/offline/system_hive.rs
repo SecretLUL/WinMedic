@@ -267,6 +267,8 @@ pub fn recent_boot_drivers_issue(
             format!("{BY_HAND}If unbootable: back up {}, load into HKLM\\OfflineSys, set ONLY culprit HKLM\\OfflineSys\\{cs}\\Services\\{first}\\Start to 4, unload; never disable core storage drivers.", target.system_hive().display()),
         ],
     ).with_advice_only()
+    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+    .with_fix_kind("other")
 }
 
 impl OfflineModule {
@@ -311,7 +313,9 @@ impl OfflineModule {
                             format!("Load {} into HKLM\\OfflineSys in WinRE", self.target.system_hive().display()),
                             format!(r"Set HKLM\OfflineSys\{cs}\Services\{}\Start to {def} and unload", svc.name),
                         ],
-                    ).with_advice_only());
+                    ).with_advice_only()
+                    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+                    .with_fix_kind("other"));
                 }
                 Ok(false) => {}
                 Err(_) => self
