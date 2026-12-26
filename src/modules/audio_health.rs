@@ -304,6 +304,8 @@ fn apo_finding(
         steps,
     )
     .with_advice_only()
+    .with_repair_phase(RepairPhase::RebootAndRemaining)
+    .with_fix_kind("audio_apo_crash")
 }
 
 pub async fn apo_findings_from_events(
@@ -437,6 +439,7 @@ fn audio_service_finding(
         steps,
     )
     .with_repair_phase(RepairPhase::PoliciesAndServices)
+    .with_fix_kind("audio_svc_stopped")
     .with_benefit(RepairBenefit::WindowsParts)
     .with_pace(RepairPace::Quick)
 }

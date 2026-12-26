@@ -476,7 +476,8 @@ pub fn evaluate_vss_shadow_storage(
         rec,
         steps,
     )
-    .with_repair_phase(RepairPhase::StorageAndCleanup);
+    .with_repair_phase(RepairPhase::StorageAndCleanup)
+    .with_fix_kind("storage_vss_shadowstorage_low");
     Some(if resize_pct.is_some() {
         issue
             .with_benefit(RepairBenefit::Recovery)

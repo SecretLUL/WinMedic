@@ -196,7 +196,7 @@ impl App {
             .repair
             .slowest
             .as_ref()
-            .map(|(m, fix, secs)| (check_name(&known, m).to_string(), *fix, *secs));
+            .map(|(m, fix, secs)| (check_name(&known, m).to_string(), fix.clone(), *secs));
         Some(Report::repair(&RepairSummary {
             advanced: self.config.advanced_mode,
             seconds: self.repair.started_at.map_or(0, |s| s.elapsed().as_secs()),
@@ -206,8 +206,8 @@ impl App {
             vss_failed: self.repair.vss_failed,
             by_check,
             slowest,
-            failed_fix: self.repair.last_failed,
-            cancelled_fix: self.repair.cancelled_fix,
+            failed_fix: self.repair.last_failed.clone(),
+            cancelled_fix: self.repair.cancelled_fix.clone(),
         }))
     }
 

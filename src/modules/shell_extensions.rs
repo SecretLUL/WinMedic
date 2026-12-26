@@ -228,7 +228,9 @@ fn finding(module_id: &str, crash: &ShellExtCrash, program: &str, backing_up: bo
             format!("{BY_HAND}Sign out or restart for Explorer to leave it out"),
         ],
     )
-    .with_pace(RepairPace::Quick);
+    .with_pace(RepairPace::Quick)
+    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+    .with_fix_kind("crash_shellext");
     issue.is_selected = false;
     issue
 }

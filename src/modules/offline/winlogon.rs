@@ -60,7 +60,8 @@ fn build_issue(
         steps,
     )
     .with_benefit(RepairBenefit::WindowsParts)
-    .with_repair_phase(RepairPhase::PoliciesAndServices);
+    .with_repair_phase(RepairPhase::PoliciesAndServices)
+    .with_fix_kind("other");
     issue.is_selected = false;
     issue
 }

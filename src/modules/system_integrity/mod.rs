@@ -120,7 +120,7 @@ impl SystemIntegrityModule {
         recommended_fix: impl Into<String>,
         steps: Vec<String>,
     ) -> Issue {
-        Issue::new(
+        let issue = Issue::new(
             id,
             self.id(),
             title,
@@ -131,7 +131,10 @@ impl SystemIntegrityModule {
             details,
             recommended_fix,
             steps,
-        )
+        );
+        let phase = crate::engine::issue::RepairPhase::classify(&issue);
+        let kind = crate::utils::usage_data::fix_kind(&issue.id);
+        issue.with_repair_phase(phase).with_fix_kind(kind)
     }
 
     async fn skip_not_checked(

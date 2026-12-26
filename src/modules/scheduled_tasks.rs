@@ -205,6 +205,10 @@ fn build_issue(id: String, t: &ScheduledTask, kind: Kind<'_>) -> Issue {
         "",
         vec![],
     );
+    let fix_k = crate::utils::usage_data::fix_kind(&i.id);
+    i = i
+        .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices)
+        .with_fix_kind(fix_k);
     match kind {
         Kind::Orphan(m, win) => {
             let md = m.display();
