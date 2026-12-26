@@ -253,7 +253,7 @@ export component ModalOverlay inherits Rectangle {
                             tone: 0; pad-x: 12px; pad-y: 8px;
                             FluentCheckbox {
                                 in-modal: true; checked: root.state.usage-consent-checked;
-                                label: "Share anonymous usage data";
+                                label: "Share anonymous usage data (this Windows account)";
                                 toggled(checked) => { root.usage-consent-toggled(checked); }
                             }
                         }

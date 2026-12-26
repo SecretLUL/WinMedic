@@ -64,14 +64,14 @@ fn enabling_usage_data_always_requires_consent_modal() {
         |a: &mut App| a.open_setting_input(),
     ] {
         trigger(&mut app);
-        assert!(app.usage_consent().is_some() && !app.config.share_usage_data);
+        assert!(app.usage_consent().is_some() && !app.shares_usage_data());
         app.answer_usage_question(false);
     }
     app.toggle_current_setting();
     app.answer_usage_question(true);
-    assert!(app.config.share_usage_data);
+    assert!(app.shares_usage_data());
     app.toggle_current_setting();
-    assert!(!app.config.share_usage_data && app.usage_consent().is_none());
+    assert!(!app.shares_usage_data() && app.usage_consent().is_none());
 }
 
 #[test]

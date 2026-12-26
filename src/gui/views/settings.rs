@@ -48,14 +48,16 @@ pub fn build_state(app: &App, models: &UiModels) -> SettingsState {
         .settings_on(page)
         .into_iter()
         .map(|id| {
-            let (label, value, explanation) = app.config.describe_id(id);
+            let (label, value, explanation) = app
+                .config
+                .describe_id_for(id, app.usage.account_sid.as_deref());
             SettingRow {
                 id_index: id.index() as i32,
                 label: label.into(),
                 description: explanation.into(),
                 value_text: value.clone().into(),
                 checked: value == "ON",
-                enabled: true,
+                enabled: id != SettingId::ShareUsageData || app.usage.account_sid.is_some(),
                 is_numeric: id.is_numeric(),
                 is_update_setting: id == SettingId::CheckForUpdates,
                 is_usage_setting: id == SettingId::ShareUsageData,

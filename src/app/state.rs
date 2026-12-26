@@ -271,6 +271,7 @@ impl ModalStack {
 
 pub struct UsageState {
     pub receiver: Option<crate::utils::usage_data::Receiver>,
+    pub account_sid: Option<String>,
     pub last_report: Option<String>,
     pub(super) session: String,
     pub(super) session_since: chrono::DateTime<chrono::Utc>,
@@ -338,10 +339,34 @@ impl App {
         saved: Option<ScanState>,
         host: Arc<dyn DesktopHost>,
     ) -> Self {
+        Self::opening_for_account(
+            config,
+            status,
+            saved,
+            host,
+            crate::utils::admin::current_user_sid(),
+        )
+    }
+    pub(super) fn opening_for_account(
+        config: AppConfig,
+        status: ConfigStatus,
+        saved: Option<ScanState>,
+        host: Arc<dyn DesktopHost>,
+        account_sid: Option<String>,
+    ) -> Self {
         let first_start = status == ConfigStatus::Missing && saved.is_none();
+        let loaded = status == ConfigStatus::Loaded;
         let mut app = Self::build(config, status, saved, host);
+        app.usage.account_sid = account_sid;
         if first_start {
             app.open_first_start_modal();
+        } else if loaded
+            && app.offers_usage_data()
+            && app
+                .config
+                .needs_account_usage_consent(app.usage.account_sid.as_deref())
+        {
+            app.open_account_usage_prompt();
         }
         app
     }
@@ -444,6 +469,7 @@ impl App {
             update: UpdateState::default(),
             usage: UsageState {
                 receiver: crate::utils::usage_data::RECEIVER,
+                account_sid: crate::utils::admin::current_user_sid(),
                 last_report: None,
                 session: crate::utils::usage_data::new_session(now),
                 session_since: now,
