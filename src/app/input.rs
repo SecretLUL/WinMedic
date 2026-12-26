@@ -1,18 +1,9 @@
-//! Toolkit-neutral key dispatch.
-//!
-//! Dispatch is layered, and the order matters: a pending confirmation swallows
-//! everything, then the crash report, usage preview/consent, numeric setting
-//! input, help overlay, and only then the normal bindings.
-//!
-//! Text entry is deliberately absent from this layer: Slint text fields hold
-//! focus directly and the GUI bridge withholds shortcuts while one is focused.
+//! Toolkit-neutral keyboard shortcut dispatch.
 
 use super::state::{ActiveModalKind, App};
 use super::{TAB_HOME, TAB_SETTINGS};
 use crate::engine::issue::Severity;
 
-/// Toolkit-neutral keystroke enum keeping dispatch and tests free of Slint
-/// types; `gui::keys` translates native key events into these variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -20,7 +11,6 @@ pub enum Key {
     Esc,
     Backspace,
     Tab,
-    /// Shift+Tab.
     BackTab,
     Up,
     Down,
@@ -30,32 +20,17 @@ pub enum Key {
     PageDown,
     Home,
     End,
-    /// Switches between Easy and Advanced mode, as it does in a BIOS setup
-    /// screen.
     F7,
-    /// Everything the front end recognises but this table does not bind.
-    ///
-    /// Mapping the unbound keys onto one variant rather than dropping them at
-    /// the front end keeps "this key does nothing" a statement the dispatch
-    /// table makes, and therefore one a test can check.
     Unbound,
 }
 
-/// Fixed cursor step for Page Up and Page Down in the triage list.
 const PAGE_STEP: usize = 10;
 
-/// Whether `code` drives a control that only Advanced mode draws: the ticks,
-/// the list cursor, the filters and the simulation switch.
-///
-/// Easy mode leaves those keys inert. Bound, they would change what the page
-/// does without anything on it showing why — one stray `n` would untick every
-/// finding and leave the Repair button greyed out for no visible reason.
+// Keep Advanced-only triage shortcuts inert in Easy mode so hidden state never changes silently.
 fn needs_advanced_mode(app: &App, code: Key) -> bool {
     let on_home = app.active_tab == TAB_HOME;
     match code {
         Key::Char('a' | 'A' | 'n' | 'N') => true,
-        // Never enable simulation in Easy mode, but allow turning it back off
-        // if it was left enabled after switching from Advanced mode.
         Key::Char('d' | 'D') => !app.dry_run,
         Key::Char(
             ' ' | '/' | 'c' | 'C' | 'w' | 'W' | 'i' | 'I' | 'm' | 'M' | 'x' | 'X' | 'j' | 'k',
@@ -71,51 +46,17 @@ fn needs_advanced_mode(app: &App, code: Key) -> bool {
     }
 }
 
-/// Route a keystroke to whichever modal currently owns precedence in [`App`].
 fn handle_modal_key(app: &mut App, modal: ActiveModalKind, code: Key) {
-    match modal {
-        // A pending confirmation swallows every other key. Only `y` answers yes:
-        // Enter and `j` also move through the list, and the restart dialog runs
-        // `shutdown /r /t 0` the moment it is confirmed.
-        ActiveModalKind::Confirm => match code {
-            Key::Char('y') | Key::Char('Y') => app.confirm_pending_action(),
-            Key::Char('n') | Key::Char('N') | Key::Esc => app.dismiss_confirm(),
-            _ => {}
-        },
-        // The crash report on screen swallows keys too: sending takes a click.
-        ActiveModalKind::CrashReport => {
-            if code == Key::Esc {
-                app.close_crash_report();
-            }
-        }
-        // "Show what is sent" lies over the question and over Settings.
-        ActiveModalKind::UsagePreview => {
-            if code == Key::Esc {
-                app.close_usage_preview();
-            }
-        }
-        // The compact usage-consent modal swallows keys: Esc closes with false
-        // (leaving `share_usage_data = false`), and only clicking `Continue`
-        // persists the checkbox state.
-        ActiveModalKind::UsageConsent => {
-            if code == Key::Esc {
-                app.answer_usage_question(false);
-            }
-        }
-        // A pending setting numeric input modal owns its own `FluentTextInput`
-        // in the GUI; swallow shortcuts so keys cannot leak behind it, and let
-        // Esc cancel.
-        ActiveModalKind::SettingInput => {
-            if code == Key::Esc {
-                app.cancel_setting_input();
-            }
-        }
-        ActiveModalKind::Help => match code {
-            Key::Char('?') | Key::Esc | Key::Char('q') | Key::Char('Q') => {
-                app.close_help();
-            }
-            _ => {}
-        },
+    match (modal, code) {
+        // Only `y` confirms destructive actions; Enter/j also navigate lists.
+        (ActiveModalKind::Confirm, Key::Char('y' | 'Y')) => app.confirm_pending_action(),
+        (ActiveModalKind::Confirm, Key::Char('n' | 'N') | Key::Esc) => app.dismiss_confirm(),
+        (ActiveModalKind::CrashReport, Key::Esc) => app.close_crash_report(),
+        (ActiveModalKind::UsagePreview, Key::Esc) => app.close_usage_preview(),
+        (ActiveModalKind::UsageConsent, Key::Esc) => app.answer_usage_question(false),
+        (ActiveModalKind::SettingInput, Key::Esc) => app.cancel_setting_input(),
+        (ActiveModalKind::Help, Key::Char('?' | 'q' | 'Q') | Key::Esc) => app.close_help(),
+        _ => {}
     }
 }
 
@@ -124,24 +65,19 @@ pub fn handle_key(app: &mut App, code: Key) {
         handle_modal_key(app, modal, code);
         return;
     }
-
     if !app.config.advanced_mode && needs_advanced_mode(app, code) {
         return;
     }
-
     match code {
-        Key::Char('q') | Key::Char('Q') => app.request_quit(),
+        Key::Char('q' | 'Q') => app.request_quit(),
         Key::Char('?') => app.open_help(),
         Key::F7 => app.toggle_advanced_mode(),
-
         Key::Char('1') => app.goto_tab(TAB_HOME),
         Key::Char('2') => app.goto_tab(TAB_SETTINGS),
-
         Key::Tab => app.next_tab(),
         Key::BackTab => app.prev_tab(),
-
-        Key::Char('s') | Key::Char('S') => app.start_scan(),
-        Key::Char('r') | Key::Char('R') => {
+        Key::Char('s' | 'S') => app.start_scan(),
+        Key::Char('r' | 'R') => {
             if app.active_tab == TAB_SETTINGS {
                 app.load_safety_data();
                 app.refresh_restore_points();
@@ -149,60 +85,38 @@ pub fn handle_key(app: &mut App, code: Key) {
                 app.start_scan();
             }
         }
-
-        // Hands the arrow keys to the backup list and back, so one tab can carry
-        // both the settings list and the rollback target selection.
-        Key::Char('b') | Key::Char('B') if app.active_tab == TAB_SETTINGS => {
-            app.toggle_safety_focus();
-        }
-
-        Key::Char('d') | Key::Char('D') => app.toggle_dry_run(),
-
-        Key::Char('f') | Key::Char('F') => {
+        Key::Char('b' | 'B') if app.active_tab == TAB_SETTINGS => app.toggle_safety_focus(),
+        Key::Char('d' | 'D') => app.toggle_dry_run(),
+        Key::Char('f' | 'F') => {
             if app.active_tab == TAB_HOME {
                 app.start_repairs();
             } else {
                 app.goto_tab(TAB_HOME);
             }
         }
-
-        // Only where the ticks are drawn. From Settings a stray `a` ticked
-        // every finding, the ones that start unticked on purpose included,
-        // and `n`, which also answers the dialogs Settings raises, unticked
-        // them all: nothing on that page showed it, and it was saved.
-        Key::Char('a') | Key::Char('A') if app.active_tab == TAB_HOME => app.select_all_issues(),
-        Key::Char('n') | Key::Char('N') if app.active_tab == TAB_HOME => app.deselect_all_issues(),
-
-        Key::Char('u') | Key::Char('U') => {
+        Key::Char('a' | 'A') if app.active_tab == TAB_HOME => app.select_all_issues(),
+        Key::Char('n' | 'N') if app.active_tab == TAB_HOME => app.deselect_all_issues(),
+        Key::Char('u' | 'U') => {
             if app.active_tab == TAB_SETTINGS {
                 app.request_rollback();
             } else {
                 app.show_update_notice();
             }
         }
-
-        Key::Char('e') | Key::Char('E') => app.export_report_with_notice(),
-
-        Key::Char('p') | Key::Char('P') => {
+        Key::Char('e' | 'E') => app.export_report_with_notice(),
+        Key::Char('p' | 'P') => {
             let _ = app.copy_for_ai();
         }
-
-        // Enter and Space edit settings, so they stay inert while the backup
-        // list holds focus — there is nothing on that side to toggle, and
-        // silently editing the hidden selection would be worse than doing
-        // nothing.
         Key::Enter => match app.active_tab {
             TAB_HOME => app.toggle_selected_issue(),
             TAB_SETTINGS if !app.backups_focused() => app.open_setting_input(),
             _ => {}
         },
-
         Key::Char(' ') => match app.active_tab {
             TAB_HOME => app.toggle_selected_issue(),
             TAB_SETTINGS if !app.backups_focused() => app.toggle_current_setting(),
             _ => {}
         },
-
         Key::Up | Key::Char('k') => match app.active_tab {
             TAB_HOME => app.prev_issue(),
             TAB_SETTINGS if app.backups_focused() => app.prev_backup(),
@@ -215,52 +129,30 @@ pub fn handle_key(app: &mut App, code: Key) {
             TAB_SETTINGS => app.next_setting(),
             _ => {}
         },
-
-        // Jumping through the triage list, on the other hand, is still ours.
-        // The list is a scroll area too, but the mouse only moves the viewport;
-        // these keys move the selection, which is what Enter and Space act on.
         Key::PageUp if app.active_tab == TAB_HOME => app.page_up_issue(PAGE_STEP),
         Key::PageDown if app.active_tab == TAB_HOME => app.page_down_issue(PAGE_STEP),
-        // On Settings there is no long list to jump through, and the same
-        // keys turn its pages.
         Key::PageUp if app.active_tab == TAB_SETTINGS => app.prev_settings_page(),
         Key::PageDown if app.active_tab == TAB_SETTINGS => app.next_settings_page(),
         Key::Home if app.active_tab == TAB_HOME => app.first_issue(),
         Key::End if app.active_tab == TAB_HOME => app.last_issue(),
-
         Key::Char('/') if app.active_tab == TAB_HOME => app.request_search_focus(),
-        Key::Char('c') | Key::Char('C') if app.active_tab == TAB_HOME => {
-            app.toggle_severity_filter(Severity::Critical);
+        Key::Char('c' | 'C') if app.active_tab == TAB_HOME => {
+            app.toggle_severity_filter(Severity::Critical)
         }
-        Key::Char('w') | Key::Char('W') if app.active_tab == TAB_HOME => {
-            app.toggle_severity_filter(Severity::Warning);
+        Key::Char('w' | 'W') if app.active_tab == TAB_HOME => {
+            app.toggle_severity_filter(Severity::Warning)
         }
-        Key::Char('i') | Key::Char('I') if app.active_tab == TAB_HOME => {
-            app.toggle_severity_filter(Severity::Info);
+        Key::Char('i' | 'I') if app.active_tab == TAB_HOME => {
+            app.toggle_severity_filter(Severity::Info)
         }
-        Key::Char('m') | Key::Char('M') if app.active_tab == TAB_HOME => {
-            app.cycle_module_filter();
-        }
-        Key::Char('x') | Key::Char('X') if app.active_tab == TAB_HOME => {
-            app.clear_filters();
-        }
-
-        // Left and Right switch tabs only while the tab bar has the focus, which
-        // `ui/shell.slint` handles: from a list or a page they were a surprise.
-        Key::Char('+') | Key::Char('=') | Key::Char(']')
-            if app.active_tab == TAB_SETTINGS && !app.backups_focused() =>
-        {
+        Key::Char('m' | 'M') if app.active_tab == TAB_HOME => app.cycle_module_filter(),
+        Key::Char('x' | 'X') if app.active_tab == TAB_HOME => app.clear_filters(),
+        Key::Char('+' | '=' | ']') if app.active_tab == TAB_SETTINGS && !app.backups_focused() => {
             app.adjust_current_setting(true);
         }
-        Key::Char('-') | Key::Char('_') | Key::Char('[')
-            if app.active_tab == TAB_SETTINGS && !app.backups_focused() =>
-        {
+        Key::Char('-' | '_' | '[') if app.active_tab == TAB_SETTINGS && !app.backups_focused() => {
             app.adjust_current_setting(false);
         }
-
-        // Esc unwinds one layer at a time: filters, then backup focus, then a
-        // running operation, then the settings view itself. Easy mode draws
-        // no filters, so there it has none to clear.
         Key::Esc => {
             if app.active_tab == TAB_HOME && app.config.advanced_mode && app.has_active_filters() {
                 app.clear_filters();
@@ -270,7 +162,6 @@ pub fn handle_key(app: &mut App, code: Key) {
                 app.goto_tab(TAB_HOME);
             }
         }
-
         _ => {}
     }
 }

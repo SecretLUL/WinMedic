@@ -78,10 +78,9 @@ Tests follow a risk-based 3-zone architecture:
 - **`src/modules/` `fix()`**: Truthful `RiskScore` (`High` if destructive or
   needs reboot); risky fixes start unticked; dry-run lists every repair and its
   steps; back up registry keys via `safety::reg_backup` first.
-- **`src/utils/self_update.rs`**: Download → SHA-256 verify against published
-  `.sha256` → swap. Treat network input as hostile; failures leave the current
-  binary untouched. Never construct `SelfUpdateService::real()` or
-  `Fetcher::curl()` in tests.
+- **`src/utils/updater.rs`**: Read-only GitHub release check that opens the
+  release page in the browser when requested. Treat network responses as hostile
+  and never make real network calls in tests.
 - **PowerShell**: Never interpolate runtime values into scripts; use
   `utils::cmd::ps_single_quoted`.
 

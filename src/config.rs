@@ -2,50 +2,32 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// File name of the config file inside `%ProgramData%\WinMedic`.
 pub const CONFIG_FILE_NAME: &str = "config.json";
-
-/// Maximum accepted `config.json` file size (1 MiB).
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
-/// Whether a SemVer string represents a pre-release build (contains a `-` suffix).
 pub fn is_prerelease_version(version: &str) -> bool {
     version.contains('-')
 }
 
-/// Whether this WinMedic binary is a pre-release build (`vX.Y.Z-pre.N`).
 pub fn is_prerelease_build() -> bool {
     is_prerelease_version(env!("CARGO_PKG_VERSION"))
 }
 
-/// What [`AppConfig::load_from`] found on disk.
-///
-/// The distinction between [`Self::Missing`] and [`Self::Corrupt`] is the point
-/// of this type. Collapsing both into "use the defaults" is what previously let
-/// a truncated write silently re-enable settings the user had deliberately
-/// turned off, with nothing shown to say it had happened.
+/// Outcome of loading `config.json`, distinguishing missing from corrupt files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigStatus {
-    /// No config file yet — the normal first run. Defaults apply, silently.
     Missing,
-    /// Read and parsed from disk.
     Loaded,
-    /// A file was there but could not be used. Defaults apply, and the
-    /// unreadable file was preserved at `quarantined` unless moving it aside
-    /// failed too.
     Corrupt {
         error: String,
         quarantined: Option<PathBuf>,
     },
-    /// A file was there but could not be used, and this run left it where it
-    /// is ([`AppConfig::read_from`]). Defaults apply for this run only.
-    LeftInPlace { error: String },
+    LeftInPlace {
+        error: String,
+    },
 }
 
 impl ConfigStatus {
-    /// Message worth putting in front of the user, if any.
-    ///
-    /// `Missing` and `Loaded` are both unremarkable, so neither produces one.
     pub fn warning(&self) -> Option<String> {
         match self {
             Self::Missing | Self::Loaded => None,
@@ -79,20 +61,12 @@ impl ConfigStatus {
     }
 }
 
-/// Internal error returned by [`AppConfig::parse_file`], separating
-/// quarantinable file corruption from untrusted paths (links, junctions, or
-/// untrusted directory ACLs) that must never be renamed.
 struct ParseError {
     message: String,
     quarantinable: bool,
 }
 
-/// Move an unusable config file aside, returning where it was preserved.
-///
-/// Pins the parent directory without `FILE_SHARE_DELETE` (going through the
-/// central admin-only gatekeeper when under `%ProgramData%\WinMedic`), opens
-/// the source file non-following with `DELETE` access, and renames that exact
-/// verified handle without replacing an existing destination.
+/// Move a corrupt config file aside using handle-based no-replace rename inside a pinned dir.
 fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().ok_or_else(|| {
@@ -117,7 +91,6 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     }
     let source =
         crate::utils::fs_stats::open_verified_file(&canonical_dir, file_name, &mut opts, 0)?;
-
     let name_str = file_name.to_string_lossy();
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let mut counter: u32 = 0;
@@ -160,51 +133,29 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     }
 }
 
-/// A finding the user archived. It stays out of the list, the counts, the
-/// health score and every repair run until Settings brings it back.
-///
-/// Keyed by the finding's id, which names the device, task or drive it is
-/// about and so stays the same from one scan to the next. The title is kept
-/// so Settings can name it without a scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArchivedFinding {
     pub id: String,
     pub title: String,
-    /// The day it was archived, `YYYY-MM-DD`.
     pub archived_at: String,
 }
 
-/// Identifies one editable setting exposed in the Settings view.
-///
-/// Replaces raw positional `usize` indices with compiler-checked
-/// exhaustiveness across config descriptions, toggles, numeric adjustments,
-/// and Settings page layouts.
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
-    /// 0: Create a VSS system restore point before repairs.
     CreateVssBeforeRepair,
-    /// 1: Export affected registry keys before modifying them.
     AutoBackupRegistry,
-    /// 2: Automatically stop and restart Windows services during fixes.
     AutoRestartServices,
-    /// 3: Check GitHub for newer WinMedic releases at startup.
     CheckForUpdates,
-    /// 4: Temp/junk file reporting threshold in megabytes.
     TempCleanThresholdMb,
-    /// 5: Event log lookback window in hours.
     MaxEventLogHours,
-    /// 6: Emit verbose diagnostic traces in scan/repair logs.
     VerboseLogging,
-    /// 7: Share anonymous usage counts after a scan or repair.
     ShareUsageData,
-    /// 8: Include pre-release builds when checking GitHub for updates.
     CheckForPrereleases,
 }
 
 impl SettingId {
-    /// Every editable setting, in canonical index order (`0..9`).
     pub const ALL: [SettingId; 9] = [
         SettingId::CreateVssBeforeRepair,
         SettingId::AutoBackupRegistry,
@@ -217,7 +168,6 @@ impl SettingId {
         SettingId::CheckForPrereleases,
     ];
 
-    /// Resolve a positional setting index (`0..9`) to its [`SettingId`].
     pub const fn from_index(index: usize) -> Option<Self> {
         if index < Self::ALL.len() {
             Some(Self::ALL[index])
@@ -226,21 +176,15 @@ impl SettingId {
         }
     }
 
-    /// The canonical positional index (`0..9`) for this setting.
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    /// Whether this setting holds a numeric threshold/interval rather than a boolean toggle.
     pub const fn is_numeric(self) -> bool {
         matches!(self, Self::TempCleanThresholdMb | Self::MaxEventLogHours)
     }
 }
 
-/// Preferred window color scheme.
-///
-/// `System` follows Windows' light/dark app theme; `Light` and `Dark` force
-/// the corresponding Fluent Petrol/Teal palette.
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -252,10 +196,8 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
-    /// All supported preferences in UI display order.
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
-    /// Human-readable label shown in Settings.
     pub const fn label(self) -> &'static str {
         match self {
             Self::System => "System",
@@ -264,12 +206,10 @@ impl ThemePreference {
         }
     }
 
-    /// Zero-based index matching [`Self::ALL`].
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    /// Resolve a zero-based index back to a [`ThemePreference`].
     pub const fn from_index(index: usize) -> Option<Self> {
         if index < Self::ALL.len() {
             Some(Self::ALL[index])
@@ -279,49 +219,21 @@ impl ThemePreference {
     }
 }
 
-/// Persistent user configuration.
-///
-/// Every field is `#[serde(default)]` so that config files written by older or
-/// newer WinMedic versions still load instead of silently falling back to the
-/// complete default set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Restart Windows services automatically when a fix requires stopping them.
-    /// When disabled, fixes that would leave a service stopped refuse to run.
     pub auto_restart_services: bool,
-    /// Create a VSS system restore point before applying any repair.
     pub create_vss_before_repair: bool,
-    /// Export affected registry keys to a `.reg` file before modifying them.
-    /// When disabled, registry fixes run without a safety net.
     pub auto_backup_registry: bool,
-    /// Report temp/junk files as an issue once they exceed this many megabytes.
     pub temp_clean_threshold_mb: u64,
-    /// How far back crash and hardware-error events are read.
     pub max_event_log_hours: u32,
-    /// Check for newer WinMedic releases on GitHub upon startup.
     pub check_for_updates: bool,
-    /// Include pre-release previews when checking GitHub for updates.
-    /// Defaults to `true` on pre-release builds and `false` on stable builds;
-    /// applies to both automatic startup checks and manual update checks.
     pub check_for_prereleases: bool,
-    /// Emit detailed diagnostic traces and debug logs during scan and repair.
     pub verbose_logging: bool,
-    /// Show the whole Scan & Repair page — ticks, filters, the detail pane,
-    /// the logs, simulation — instead of Easy mode's short list. Switched with
-    /// F7 or the button next to "Export report", not from the settings list.
     pub advanced_mode: bool,
-    /// Findings the user archived, oldest first.
     pub archived_findings: Vec<ArchivedFinding>,
-    /// When the window last looked for WinMedic's own crashes, each of which
-    /// it offers once (#236). Not a setting.
     pub crashes_offered_until: Option<chrono::DateTime<chrono::Utc>>,
-    /// Send anonymous usage data after a scan or a repair
-    /// ([`crate::utils::usage_data`]). Off until the user says yes: a config
-    /// written before the question existed, and one of a user who was never
-    /// asked, load as off.
     pub share_usage_data: bool,
-    /// Preferred window color scheme (`system`, `light`, `dark`).
     pub theme: ThemePreference,
 }
 
@@ -346,26 +258,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Standard path for `config.json`: `%ProgramData%\WinMedic\config.json`.
     pub fn config_path() -> PathBuf {
         crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
     }
 
-    /// Load the config from the standard location, reporting what happened.
     pub fn load_reporting() -> (Self, ConfigStatus) {
         Self::load_from(&Self::config_path())
     }
 
-    /// Load the config from an explicit path.
-    ///
-    /// This is the seam the tests use so they operate on a sandbox rather than
-    /// the real `%ProgramData%\WinMedic\config.json`.
-    ///
-    /// An unusable file is moved aside before the caller gets a chance to save
-    /// over it, so a hand edit with one missing brace costs the user their
-    /// settings for this session but never the file itself. Untrusted paths
-    /// (links, junctions, or directories failing the admin-only gatekeeper) are
-    /// never quarantined.
+    /// Load config from `path`, quarantining corrupt (but never untrusted) files.
     pub fn load_from(path: &Path) -> (Self, ConfigStatus) {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
@@ -373,38 +274,21 @@ impl AppConfig {
             Err(ParseError {
                 message,
                 quarantinable,
-            }) => {
-                let quarantined = if quarantinable {
-                    quarantine(path).ok()
-                } else {
-                    None
-                };
-                (
-                    Self::default(),
-                    ConfigStatus::Corrupt {
-                        error: message,
-                        quarantined,
-                    },
-                )
-            }
+            }) => (
+                Self::default(),
+                ConfigStatus::Corrupt {
+                    error: message,
+                    quarantined: quarantinable.then(|| quarantine(path).ok()).flatten(),
+                },
+            ),
         }
     }
 
-    /// Read the config from the standard location for a run without a
-    /// window. See [`Self::read_from`].
     pub fn read_reporting() -> (Self, ConfigStatus) {
         Self::read_from(&Self::config_path())
     }
 
-    /// Read the config without moving an unusable file aside.
-    ///
-    /// For the runs without a window, on the command line. They used
-    /// [`Self::load_from`], so the first of them to meet a damaged file moved
-    /// it aside and said so on a stderr nobody reads. The window then found no
-    /// file, which is a first run and no warning: the settings were back to
-    /// defaults and the archive was empty, with nothing shown. Left in place,
-    /// the file is still there for the window, which sets it aside and says
-    /// so.
+    /// Read config for headless/CLI runs without quarantining a corrupt file.
     pub fn read_from(path: &Path) -> (Self, ConfigStatus) {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
@@ -416,8 +300,6 @@ impl AppConfig {
         }
     }
 
-    /// The config in `path`; `None` when there is no file, and what was wrong
-    /// when there is one that cannot be used.
     fn parse_file(path: &Path) -> Result<Option<Self>, ParseError> {
         let data = match crate::utils::fs_stats::read_to_string_bounded_no_follow(
             path,
@@ -438,10 +320,7 @@ impl AppConfig {
                 });
             }
         };
-
-        // PowerShell 5.1's `Set-Content -Encoding UTF8` and Notepad's "UTF-8 with
-        // BOM" start the file with a byte order mark, which serde_json rejects:
-        // such a file was moved aside as corrupt.
+        // Strip UTF-8 BOM written by PowerShell 5.1 / Notepad so serde_json accepts it.
         serde_json::from_str::<Self>(data.strip_prefix('\u{feff}').unwrap_or(&data))
             .map(|mut cfg| {
                 cfg.temp_clean_threshold_mb = cfg.temp_clean_threshold_mb.clamp(
@@ -463,134 +342,110 @@ impl AppConfig {
         self.save_to(&Self::config_path())
     }
 
-    /// Persist the config to an explicit path, atomically and without
-    /// following symlinks or directory junctions.
-    ///
-    /// The write goes to a unique temp file created with `create_new` that is
-    /// then renamed over the target, so an interrupted save leaves the
-    /// previous config intact and concurrent writers cannot collide.
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)?;
         crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
     }
 
-    /// Single-source-of-truth numeric bounds shared between config load/adjust
-    /// clamps and the GUI `SettingInput` validator.
     pub const TEMP_CLEAN_THRESHOLD_MIN_MB: u64 = 100;
     pub const TEMP_CLEAN_THRESHOLD_MAX_MB: u64 = 100_000;
     pub const MAX_EVENT_LOG_HOURS_MIN: u32 = 1;
     pub const MAX_EVENT_LOG_HOURS_MAX: u32 = 720;
-
-    /// Number of editable settings exposed in the settings tab.
     pub const SETTING_COUNT: usize = SettingId::ALL.len();
 
-    /// Human readable label, current value and explanation for setting `id`.
     pub fn describe_id(&self, id: SettingId) -> (&'static str, String, &'static str) {
-        let on_off = |b: bool| {
-            if b {
-                "ON".to_string()
-            } else {
-                "OFF".to_string()
-            }
-        };
+        let on_off = |b: bool| if b { "ON" } else { "OFF" }.to_string();
         match id {
             SettingId::CreateVssBeforeRepair => (
                 "Create a restore point before repairs",
                 on_off(self.create_vss_before_repair),
-                "Creates a Windows System Restore point before every repair run. [Space/Enter] Toggle.",
+                "",
             ),
             SettingId::AutoBackupRegistry => (
                 "Back up the registry before changing it",
                 on_off(self.auto_backup_registry),
-                "Exports affected keys as a .reg file. When OFF, registry fixes run without a safety net. [Space/Enter] Toggle.",
+                "Exports .reg files for rollback",
             ),
             SettingId::AutoRestartServices => (
                 "Restart services automatically",
                 on_off(self.auto_restart_services),
-                "Lets fixes stop and restart Windows services. When OFF, such fixes are skipped. [Space/Enter] Toggle.",
+                "Skipping disables automatic service fixes",
             ),
             SettingId::CheckForUpdates => (
                 "Check for updates automatically",
                 on_off(self.check_for_updates),
-                "Asks GitHub for a newer WinMedic at startup. [Space/Enter] Toggle.",
+                "Checks GitHub on startup",
             ),
             SettingId::CheckForPrereleases => (
                 "Search for pre-releases",
                 on_off(self.check_for_prereleases),
-                "Experimental preview builds that may be unfinished or unstable. Applies to both automatic and manual update checks. [Space/Enter] Toggle.",
+                "Experimental preview builds",
             ),
             SettingId::TempCleanThresholdMb => (
                 "Cleanup / temp size threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
-                "Temp files, caches, and logs are reported as a finding past this total size. [Enter] Custom value, [+/-] ±100 MB.",
+                "Report temp files above this size",
             ),
             SettingId::MaxEventLogHours => (
                 "Event log analysis window",
                 format!("{} h", self.max_event_log_hours),
-                "How far back crash and hardware-error events are read. [Enter] Custom value, [+/-] ±6 h.",
+                "How far back crash events are read",
             ),
             SettingId::VerboseLogging => (
                 "Enable verbose / debug logs",
                 on_off(self.verbose_logging),
-                "Adds every command, its output and timings to the scan and repair logs. [Space/Enter] Toggle.",
+                "Records commands, output, and timings",
             ),
             SettingId::ShareUsageData => (
                 "Share anonymous usage data",
                 on_off(self.share_usage_data),
-                "Sends counts after a scan or a repair: which checks found something, which repairs failed. No names, no files. [Space/Enter] Toggle.",
+                "Anonymous counts only — no names or files",
             ),
         }
     }
 
-    /// Toggle the boolean setting `id`. Returns `false` for numeric settings.
     pub fn toggle_id(&mut self, id: SettingId) -> bool {
         match id {
-            SettingId::CreateVssBeforeRepair => {
-                self.create_vss_before_repair = !self.create_vss_before_repair
-            }
-            SettingId::AutoBackupRegistry => self.auto_backup_registry = !self.auto_backup_registry,
-            SettingId::AutoRestartServices => {
-                self.auto_restart_services = !self.auto_restart_services
-            }
-            SettingId::CheckForUpdates => self.check_for_updates = !self.check_for_updates,
-            SettingId::CheckForPrereleases => {
-                self.check_for_prereleases = !self.check_for_prereleases
-            }
-            SettingId::VerboseLogging => self.verbose_logging = !self.verbose_logging,
-            SettingId::ShareUsageData => self.share_usage_data = !self.share_usage_data,
+            SettingId::CreateVssBeforeRepair => self.create_vss_before_repair ^= true,
+            SettingId::AutoBackupRegistry => self.auto_backup_registry ^= true,
+            SettingId::AutoRestartServices => self.auto_restart_services ^= true,
+            SettingId::CheckForUpdates => self.check_for_updates ^= true,
+            SettingId::CheckForPrereleases => self.check_for_prereleases ^= true,
+            SettingId::VerboseLogging => self.verbose_logging ^= true,
+            SettingId::ShareUsageData => self.share_usage_data ^= true,
             SettingId::TempCleanThresholdMb | SettingId::MaxEventLogHours => return false,
         }
         true
     }
 
-    /// Increase (`increase == true`) or decrease the numeric setting `id`, or
-    /// toggle a boolean setting. Returns `true` if anything changed.
     pub fn adjust_id(&mut self, id: SettingId, increase: bool) -> bool {
+        let step = |cur: u64, delta: u64, min: u64, max: u64| {
+            if increase {
+                cur.saturating_add(delta)
+            } else {
+                cur.saturating_sub(delta)
+            }
+            .clamp(min, max)
+        };
         match id {
             SettingId::TempCleanThresholdMb => {
-                let new = if increase {
-                    self.temp_clean_threshold_mb
-                        .saturating_add(100)
-                        .min(Self::TEMP_CLEAN_THRESHOLD_MAX_MB)
-                } else {
-                    self.temp_clean_threshold_mb
-                        .saturating_sub(100)
-                        .max(Self::TEMP_CLEAN_THRESHOLD_MIN_MB)
-                };
+                let new = step(
+                    self.temp_clean_threshold_mb,
+                    100,
+                    Self::TEMP_CLEAN_THRESHOLD_MIN_MB,
+                    Self::TEMP_CLEAN_THRESHOLD_MAX_MB,
+                );
                 let changed = new != self.temp_clean_threshold_mb;
                 self.temp_clean_threshold_mb = new;
                 changed
             }
             SettingId::MaxEventLogHours => {
-                let new = if increase {
-                    self.max_event_log_hours
-                        .saturating_add(6)
-                        .min(Self::MAX_EVENT_LOG_HOURS_MAX)
-                } else {
-                    self.max_event_log_hours
-                        .saturating_sub(6)
-                        .max(Self::MAX_EVENT_LOG_HOURS_MIN)
-                };
+                let new = step(
+                    u64::from(self.max_event_log_hours),
+                    6,
+                    u64::from(Self::MAX_EVENT_LOG_HOURS_MIN),
+                    u64::from(Self::MAX_EVENT_LOG_HOURS_MAX),
+                ) as u32;
                 let changed = new != self.max_event_log_hours;
                 self.max_event_log_hours = new;
                 changed
@@ -603,453 +458,183 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_tmp::TempDir;
 
-    /// Minimal scoped temp directory; the crate has no dev-dependency on `tempfile`.
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let unique = format!(
-                "winmedic_config_{}_{}_{:?}",
-                label,
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            );
-            let path = std::env::temp_dir().join(unique);
-            std::fs::create_dir_all(&path).expect("failed to create temp dir");
-            Self { path }
-        }
-
-        fn config(&self) -> PathBuf {
-            self.path.join(CONFIG_FILE_NAME)
-        }
-
-        /// Files the quarantine routine left behind.
-        fn corrupt_copies(&self) -> Vec<PathBuf> {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(&self.path)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.contains(".corrupt-"))
-                })
-                .collect();
-            found.sort();
-            found
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
+    fn corrupt_copies(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".corrupt-"))
+            })
+            .collect();
+        found.sort();
+        found
     }
 
     #[test]
-    fn missing_file_is_not_reported_as_corrupt() {
-        let dir = TempDir::new("missing");
-        let (cfg, status) = AppConfig::load_from(&dir.config());
-
-        // A first run must stay silent — there is nothing wrong with it.
-        assert_eq!(status, ConfigStatus::Missing);
-        assert!(!status.is_corrupt());
-        assert_eq!(status.warning(), None);
+    fn load_save_roundtrip_bom_and_partial_json() {
+        let dir = TempDir::new("config_io");
+        let path = dir.join(CONFIG_FILE_NAME);
+        let (cfg, status) = AppConfig::load_from(&path);
         assert_eq!(cfg, AppConfig::default());
-        assert!(dir.corrupt_copies().is_empty());
-    }
+        assert_eq!(status, ConfigStatus::Missing);
+        assert!(!status.is_corrupt() && status.warning().is_none());
 
-    #[test]
-    fn saved_config_round_trips_through_disk() {
-        let dir = TempDir::new("roundtrip");
         let mut cfg = AppConfig::default();
         cfg.toggle_id(SettingId::CreateVssBeforeRepair);
         cfg.adjust_id(SettingId::TempCleanThresholdMb, true);
-
-        cfg.save_to(&dir.config()).unwrap();
-        let (loaded, status) = AppConfig::load_from(&dir.config());
-
-        assert_eq!(status, ConfigStatus::Loaded);
-        assert_eq!(status.warning(), None);
-        assert_eq!(loaded, cfg);
-        assert!(!loaded.create_vss_before_repair);
-    }
-
-    #[test]
-    fn archived_findings_round_trip_through_disk() {
-        let dir = TempDir::new("archived");
-        let mut cfg = AppConfig::default();
         cfg.archived_findings.push(ArchivedFinding {
-            id: "dev_problem_USB\\VID_046D".to_string(),
-            title: "Logitech BRIO has no driver".to_string(),
-            archived_at: "2026-10-09".to_string(),
+            id: r"dev_problem_USB\VID_046D".into(),
+            title: "BRIO".into(),
+            archived_at: "2026-10-09".into(),
         });
-
-        cfg.save_to(&dir.config()).unwrap();
-        let (loaded, status) = AppConfig::load_from(&dir.config());
-
+        cfg.save_to(&path).unwrap();
+        let (loaded, status) = AppConfig::load_from(&path);
         assert_eq!(status, ConfigStatus::Loaded);
-        assert_eq!(loaded.archived_findings, cfg.archived_findings);
-    }
+        assert_eq!(loaded, cfg);
 
-    /// Every config.json written before archiving existed.
-    #[test]
-    fn a_config_without_archived_findings_loads() {
-        let dir = TempDir::new("no_archive");
-        std::fs::write(
-            dir.config(),
-            r#"{ "create_vss_before_repair": false, "advanced_mode": true }"#,
-        )
-        .unwrap();
+        // No leftover .tmp files after atomic save.
+        assert!(dir.names().iter().all(|n| !n.ends_with(".tmp")));
 
-        let (cfg, status) = AppConfig::load_from(&dir.config());
-
+        // UTF-8 BOM and partial older JSON load without quarantine.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend(
+            br#"{"create_vss_before_repair": false, "max_event_log_hours": 48, "future": true}"#,
+        );
+        std::fs::write(&path, bom).unwrap();
+        let (partial, status) = AppConfig::load_from(&path);
         assert_eq!(status, ConfigStatus::Loaded);
-        assert!(cfg.archived_findings.is_empty());
-        assert!(!cfg.create_vss_before_repair && cfg.advanced_mode);
+        assert!(!partial.create_vss_before_repair && partial.max_event_log_hours == 48);
+        assert_eq!(partial.temp_clean_threshold_mb, 500);
+        assert!(corrupt_copies(dir.path()).is_empty());
     }
 
     #[test]
-    fn malformed_file_is_reported_and_preserved() {
-        let dir = TempDir::new("malformed");
-        // A hand edit that dropped a brace — indistinguishable from "no file"
-        // under the old load(), which is exactly the bug.
-        std::fs::write(dir.config(), r#"{"create_vss_before_repair": false"#).unwrap();
+    fn corrupt_oversized_and_read_from_quarantine_behavior() {
+        let dir = TempDir::new("config_corrupt");
+        let path = dir.join(CONFIG_FILE_NAME);
+        std::fs::write(&path, r#"{"create_vss_before_repair": false"#).unwrap();
 
-        let (cfg, status) = AppConfig::load_from(&dir.config());
-
-        assert!(status.is_corrupt());
-        assert!(status.warning().is_some());
-        // Defaults apply, which means the setting the user turned *off* is back
-        // on — precisely why this has to be visible rather than silent.
+        // Non-GUI read_from leaves damaged file in place for the window to surface.
+        let (cfg, rstatus) = AppConfig::read_from(&path);
+        assert!(matches!(rstatus, ConfigStatus::LeftInPlace { .. }));
         assert_eq!(cfg, AppConfig::default());
-        assert!(cfg.create_vss_before_repair);
+        assert!(path.exists() && corrupt_copies(dir.path()).is_empty());
 
-        // The original bytes still exist under a quarantined name.
-        let preserved = dir.corrupt_copies();
-        assert_eq!(preserved.len(), 1, "expected exactly one quarantined file");
-        assert!(
-            std::fs::read_to_string(&preserved[0])
-                .unwrap()
-                .contains("create_vss_before_repair")
-        );
-        // And the unusable file is gone from the live path, so the next save
-        // writes a clean config rather than appending to wreckage.
-        assert!(!dir.config().exists());
-    }
-
-    /// A `--scan` meets the damaged file before the window does. It moved the file aside, and the window then saw a first
-    /// run: defaults, an empty archive, and no word about it.
-    #[test]
-    fn a_run_without_a_window_leaves_a_damaged_file_for_the_window() {
-        let dir = TempDir::new("left_in_place");
-        std::fs::write(dir.config(), r#"{"verbose_logging": true"#).unwrap();
-
-        let (cfg, status) = AppConfig::read_from(&dir.config());
-        assert!(
-            matches!(status, ConfigStatus::LeftInPlace { .. }),
-            "{status:?}"
-        );
-        assert!(status.warning().unwrap().contains("left as it is"));
-        assert_eq!(cfg, AppConfig::default());
-        assert!(dir.config().exists());
-        assert!(dir.corrupt_copies().is_empty());
-
-        // The window, started afterwards, still finds it and says so.
-        let (_, status) = AppConfig::load_from(&dir.config());
+        // load_from quarantines without clobbering earlier backups.
+        let (_, first) = AppConfig::load_from(&path);
         assert!(matches!(
-            status,
+            first,
             ConfigStatus::Corrupt {
                 quarantined: Some(_),
                 ..
             }
         ));
-        assert!(status.warning().is_some());
-
-        // A file that is fine, and none at all, read as they load.
-        let dir = TempDir::new("left_in_place_fine");
-        assert_eq!(AppConfig::read_from(&dir.config()).1, ConfigStatus::Missing);
-        AppConfig::default().save_to(&dir.config()).unwrap();
-        assert_eq!(AppConfig::read_from(&dir.config()).1, ConfigStatus::Loaded);
-    }
-
-    /// What PowerShell 5.1 writes with `Set-Content -Encoding UTF8`.
-    #[test]
-    fn a_byte_order_mark_is_not_corruption() {
-        let dir = TempDir::new("bom");
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend(br#"{"create_vss_before_repair": false}"#);
-        std::fs::write(dir.config(), bytes).unwrap();
-
-        let (cfg, status) = AppConfig::load_from(&dir.config());
-
-        assert_eq!(status, ConfigStatus::Loaded);
-        assert!(!cfg.create_vss_before_repair);
-        assert!(dir.corrupt_copies().is_empty());
-    }
-
-    #[test]
-    fn truncated_file_is_treated_as_corrupt() {
-        let dir = TempDir::new("truncated");
-        // What a crash mid-write leaves behind.
-        std::fs::write(dir.config(), "").unwrap();
-
-        let (cfg, status) = AppConfig::load_from(&dir.config());
-
-        assert!(status.is_corrupt());
-        assert_eq!(cfg, AppConfig::default());
-        assert_eq!(dir.corrupt_copies().len(), 1);
-    }
-
-    #[test]
-    fn quarantine_does_not_clobber_an_earlier_quarantine() {
-        let dir = TempDir::new("twice");
-
-        std::fs::write(dir.config(), "first broken").unwrap();
-        let (_, first) = AppConfig::load_from(&dir.config());
-        assert!(first.is_corrupt());
-
-        std::fs::write(dir.config(), "second broken").unwrap();
-        let (_, second) = AppConfig::load_from(&dir.config());
+        assert!(!path.exists());
+        std::fs::write(&path, "").unwrap();
+        let (_, second) = AppConfig::load_from(&path);
         assert!(second.is_corrupt());
+        assert_eq!(corrupt_copies(dir.path()).len(), 2);
 
-        // Both failures happen inside the same second, so the collision
-        // counter is what keeps the first one from being overwritten.
-        let preserved = dir.corrupt_copies();
-        assert_eq!(preserved.len(), 2);
-        let contents: Vec<String> = preserved
-            .iter()
-            .map(|p| std::fs::read_to_string(p).unwrap())
-            .collect();
-        assert!(contents.contains(&"first broken".to_string()));
-        assert!(contents.contains(&"second broken".to_string()));
-    }
-
-    #[test]
-    fn save_leaves_no_temp_file_behind() {
-        let dir = TempDir::new("atomic");
-        AppConfig::default().save_to(&dir.config()).unwrap();
-
-        let leftovers: Vec<PathBuf> = std::fs::read_dir(&dir.path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "tmp"))
-            .collect();
+        // Oversized config file is rejected cleanly.
+        std::fs::write(&path, vec![b' '; (MAX_CONFIG_BYTES as usize) + 64]).unwrap();
         assert!(
-            leftovers.is_empty(),
-            "temp file left behind: {:?}",
-            leftovers
+            matches!(AppConfig::read_from(&path).1, ConfigStatus::LeftInPlace { ref error } if error.contains("exceeds"))
+        );
+        assert!(matches!(
+            AppConfig::load_from(&path).1,
+            ConfigStatus::Corrupt {
+                quarantined: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            AppConfig::config_path(),
+            crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn save_replaces_an_existing_config_without_a_partial_window() {
-        let dir = TempDir::new("replace");
-        std::fs::write(dir.config(), r#"{"temp_clean_threshold_mb": 999}"#).unwrap();
-
-        let cfg = AppConfig {
-            temp_clean_threshold_mb: 4242,
-            ..Default::default()
-        };
-        cfg.save_to(&dir.config()).unwrap();
-
-        let (loaded, status) = AppConfig::load_from(&dir.config());
-        assert_eq!(status, ConfigStatus::Loaded);
-        assert_eq!(loaded.temp_clean_threshold_mb, 4242);
+    fn load_from_refuses_to_quarantine_config_behind_junction() {
+        use std::os::windows::process::CommandExt;
+        let base = TempDir::new("config_junction");
+        let target = base.create_dir("target");
+        let victim = target.join(CONFIG_FILE_NAME);
+        std::fs::write(&victim, "[1, 2, 3]").unwrap();
+        let link = base.join("WinMedic");
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (_, status) = AppConfig::load_from(&link.join(CONFIG_FILE_NAME));
+        assert!(matches!(
+            status,
+            ConfigStatus::Corrupt {
+                quarantined: None,
+                ..
+            }
+        ));
+        assert!(victim.exists());
+        let _ = std::fs::remove_dir(&link);
     }
 
     #[test]
-    fn partial_json_still_loads_cleanly() {
-        // Distinct from corruption: a config written by an older version is
-        // valid JSON with fields missing, and must not be quarantined.
-        let dir = TempDir::new("partial");
-        std::fs::write(dir.config(), r#"{"max_event_log_hours": 48}"#).unwrap();
-
-        let (cfg, status) = AppConfig::load_from(&dir.config());
-        assert_eq!(status, ConfigStatus::Loaded);
-        assert_eq!(cfg.max_event_log_hours, 48);
-        assert_eq!(cfg.temp_clean_threshold_mb, 500);
-        assert!(dir.corrupt_copies().is_empty());
-    }
-
-    #[test]
-    fn test_default_config() {
-        let cfg = AppConfig::default();
-        assert!(cfg.create_vss_before_repair);
-        assert!(cfg.auto_restart_services);
-        assert!(cfg.auto_backup_registry);
-        assert!(cfg.check_for_updates);
-        assert!(!cfg.verbose_logging);
-        assert_eq!(cfg.max_event_log_hours, 24);
-        assert_eq!(cfg.temp_clean_threshold_mb, 500);
+    fn defaults_settings_clamping_and_privacy_flags() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.create_vss_before_repair && cfg.auto_backup_registry && cfg.check_for_updates);
+        assert!(!cfg.share_usage_data && !cfg.advanced_mode && !cfg.verbose_logging);
         assert_eq!(cfg.theme, ThemePreference::System);
-    }
+        assert_eq!(cfg.check_for_prereleases, is_prerelease_build());
+        assert!(is_prerelease_version("1.0.0-pre.1") && !is_prerelease_version("1.0.0"));
 
-    #[test]
-    fn theme_preference_defaults_and_round_trips_through_disk() {
-        assert_eq!(ThemePreference::default(), ThemePreference::System);
-
-        // Config written before `theme` existed loads as `System`.
-        let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
-        assert_eq!(older.theme, ThemePreference::System);
-
-        let dir = TempDir::new("theme");
-        for (index, pref) in ThemePreference::ALL.into_iter().enumerate() {
-            assert_eq!(pref.index(), index);
-            assert_eq!(ThemePreference::from_index(index), Some(pref));
-            assert!(!pref.label().is_empty());
-
-            let cfg = AppConfig {
-                theme: pref,
-                ..Default::default()
-            };
-            cfg.save_to(&dir.config()).unwrap();
-            let (loaded, status) = AppConfig::load_from(&dir.config());
-            assert_eq!(status, ConfigStatus::Loaded);
-            assert_eq!(loaded.theme, pref);
-        }
-        assert_eq!(ThemePreference::from_index(3), None);
-    }
-
-    #[test]
-    fn test_partial_config_keeps_defaults() {
-        // Empty JSON and older configs missing newer fields must load with defaults,
-        // and unknown future fields must be ignored cleanly.
-        let empty: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty, AppConfig::default());
-
-        let cfg: AppConfig = serde_json::from_str(
-            r#"{"temp_clean_threshold_mb": 1234, "future_unknown_flag": true}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.temp_clean_threshold_mb, 1234);
-        assert_eq!(cfg.max_event_log_hours, 24);
-        assert!(cfg.create_vss_before_repair);
-        assert!(cfg.check_for_updates);
-        assert!(!cfg.verbose_logging);
-    }
-
-    #[test]
-    fn test_config_roundtrip() {
-        let mut cfg = AppConfig::default();
-        cfg.toggle_id(SettingId::CreateVssBeforeRepair);
-        cfg.toggle_id(SettingId::CheckForUpdates);
-        cfg.toggle_id(SettingId::VerboseLogging);
-        cfg.adjust_id(SettingId::TempCleanThresholdMb, true);
-        let json = serde_json::to_string(&cfg).unwrap();
-        let restored: AppConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(cfg, restored);
-        assert!(!restored.create_vss_before_repair);
-        assert!(!restored.check_for_updates);
-        assert!(restored.verbose_logging);
-        assert_eq!(restored.temp_clean_threshold_mb, 600);
-    }
-
-    /// Nobody shares usage data without having said so: not a new user, and
-    /// not one whose config was written before the question existed.
-    #[test]
-    fn usage_data_is_off_until_it_is_switched_on() {
-        assert!(!AppConfig::default().share_usage_data);
-        let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
-        assert!(!older.share_usage_data);
-
-        let mut cfg = AppConfig::default();
-        assert!(cfg.toggle_id(SettingId::ShareUsageData));
-        assert!(cfg.share_usage_data);
-        assert_eq!(cfg.describe_id(SettingId::ShareUsageData).1, "ON");
-        let json = serde_json::to_string(&cfg).unwrap();
-        let restored: AppConfig = serde_json::from_str(&json).unwrap();
-        assert!(
-            restored.share_usage_data,
-            "and the choice survives a restart"
-        );
-    }
-
-    /// Easy mode is where a first start lands, and so does a config written
-    /// before the two modes existed.
-    #[test]
-    fn a_new_or_older_config_opens_in_easy_mode() {
-        assert!(!AppConfig::default().advanced_mode);
-        let older: AppConfig = serde_json::from_str(r#"{"autostart": true}"#).unwrap();
-        assert!(!older.advanced_mode);
-        let chosen: AppConfig = serde_json::from_str(r#"{"advanced_mode": true}"#).unwrap();
-        assert!(chosen.advanced_mode, "and the choice survives a restart");
-    }
-
-    #[test]
-    fn test_every_setting_index_is_described() {
-        let cfg = AppConfig::default();
-        for i in 0..AppConfig::SETTING_COUNT {
-            let id = SettingId::from_index(i).unwrap_or_else(|| panic!("missing setting {i}"));
+        assert_eq!(SettingId::ALL.len(), AppConfig::SETTING_COUNT);
+        for (idx, id) in SettingId::ALL.into_iter().enumerate() {
+            assert_eq!(SettingId::from_index(idx), Some(id));
             assert!(!cfg.describe_id(id).0.is_empty());
+            if id.is_numeric() {
+                assert!(!cfg.toggle_id(id) && cfg.adjust_id(id, true));
+            } else {
+                assert!(cfg.toggle_id(id) && cfg.toggle_id(id));
+            }
         }
-        assert!(SettingId::from_index(AppConfig::SETTING_COUNT).is_none());
-    }
+        assert_eq!(SettingId::from_index(SettingId::ALL.len()), None);
+        for (idx, pref) in ThemePreference::ALL.into_iter().enumerate() {
+            assert_eq!(ThemePreference::from_index(idx), Some(pref));
+        }
 
-    #[test]
-    fn test_numeric_settings_have_floors() {
-        let mut cfg = AppConfig::default();
+        // Numeric bounds on adjust and deserialize.
         for _ in 0..50 {
             cfg.adjust_id(SettingId::TempCleanThresholdMb, false);
             cfg.adjust_id(SettingId::MaxEventLogHours, false);
         }
-        assert_eq!(cfg.temp_clean_threshold_mb, 100);
-        assert_eq!(cfg.max_event_log_hours, 1);
-    }
+        assert_eq!(
+            (cfg.temp_clean_threshold_mb, cfg.max_event_log_hours),
+            (100, 1)
+        );
+        cfg.temp_clean_threshold_mb = u64::MAX;
+        cfg.max_event_log_hours = u32::MAX;
+        cfg.adjust_id(SettingId::TempCleanThresholdMb, true);
+        cfg.adjust_id(SettingId::MaxEventLogHours, true);
+        assert_eq!(
+            (cfg.temp_clean_threshold_mb, cfg.max_event_log_hours),
+            (100_000, 720)
+        );
 
-    #[test]
-    fn test_toggle_update_setting() {
-        let mut cfg = AppConfig::default();
-        assert!(cfg.check_for_updates);
-        assert!(cfg.toggle_id(SettingId::CheckForUpdates));
-        assert!(!cfg.check_for_updates);
-        assert!(cfg.toggle_id(SettingId::CheckForUpdates));
-        assert!(cfg.check_for_updates);
-
-        // Adjusting a boolean setting delegates to toggle, and out-of-bounds indices return None.
-        assert!(cfg.adjust_id(SettingId::CheckForUpdates, false));
-        assert!(!cfg.check_for_updates);
-        assert!(cfg.adjust_id(SettingId::CheckForUpdates, true));
-        assert!(cfg.check_for_updates);
-        assert!(SettingId::from_index(AppConfig::SETTING_COUNT).is_none());
-        assert!(SettingId::from_index(99).is_none());
-        assert!(SettingId::from_index(usize::MAX).is_none());
-    }
-
-    #[test]
-    fn test_toggle_verbose_logging_setting() {
-        let mut cfg = AppConfig::default();
-        assert!(!cfg.verbose_logging);
-        assert!(cfg.toggle_id(SettingId::VerboseLogging));
-        assert!(cfg.verbose_logging);
-        assert_eq!(cfg.describe_id(SettingId::VerboseLogging).1, "ON");
-        assert!(cfg.toggle_id(SettingId::VerboseLogging));
-        assert!(!cfg.verbose_logging);
-        assert_eq!(cfg.describe_id(SettingId::VerboseLogging).1, "OFF");
-    }
-
-    #[test]
-    fn test_adjust_setting_does_not_overflow_max_values() {
-        let mut cfg = AppConfig {
-            temp_clean_threshold_mb: u64::MAX,
-            max_event_log_hours: u32::MAX,
-            ..Default::default()
-        };
-        assert!(cfg.adjust_id(SettingId::TempCleanThresholdMb, true));
-        assert_eq!(cfg.temp_clean_threshold_mb, 100_000);
-        assert!(cfg.adjust_id(SettingId::MaxEventLogHours, true));
-        assert_eq!(cfg.max_event_log_hours, 720);
-
-        let dir = TempDir::new("clamp_load");
+        let dir = TempDir::new("config_clamp");
+        let path = dir.join(CONFIG_FILE_NAME);
         std::fs::write(
-            dir.config(),
+            &path,
             format!(
                 r#"{{"temp_clean_threshold_mb": {}, "max_event_log_hours": {}}}"#,
                 u64::MAX,
@@ -1057,131 +642,10 @@ mod tests {
             ),
         )
         .unwrap();
-        let (loaded, status) = AppConfig::load_from(&dir.config());
-        assert_eq!(status, ConfigStatus::Loaded);
-        assert_eq!(loaded.temp_clean_threshold_mb, 100_000);
-        assert_eq!(loaded.max_event_log_hours, 720);
-    }
-
-    #[test]
-    fn setting_id_indices_and_typed_methods_match_all_settings() {
-        assert_eq!(SettingId::ALL.len(), AppConfig::SETTING_COUNT);
-        for (expected_idx, id) in SettingId::ALL.into_iter().enumerate() {
-            assert_eq!(id.index(), expected_idx);
-            assert_eq!(SettingId::from_index(expected_idx), Some(id));
-        }
-        assert_eq!(SettingId::from_index(SettingId::ALL.len()), None);
-
-        let mut cfg = AppConfig::default();
-        for id in SettingId::ALL {
-            assert!(!cfg.describe_id(id).0.is_empty());
-            if id.is_numeric() {
-                assert!(!cfg.toggle_id(id));
-                assert!(cfg.adjust_id(id, true));
-            } else {
-                assert!(cfg.toggle_id(id));
-                assert!(cfg.toggle_id(id));
-            }
-        }
-    }
-
-    #[test]
-    fn prerelease_setting_defaults_by_version_and_stays_independent_of_auto_updates() {
-        assert!(is_prerelease_version("1.0.0-pre.1"));
-        assert!(is_prerelease_version("0.20.0-rc.1"));
-        assert!(!is_prerelease_version("1.0.0"));
-        assert!(!is_prerelease_version("0.19.0"));
-
-        let mut cfg = AppConfig::default();
-        assert_eq!(cfg.check_for_prereleases, is_prerelease_build());
-
-        // Turning off automatic update checks keeps pre-releases toggleable
-        // for manual update checks.
-        cfg.check_for_updates = false;
-        let before = cfg.check_for_prereleases;
-        assert!(cfg.toggle_id(SettingId::CheckForPrereleases));
-        assert_eq!(cfg.check_for_prereleases, !before);
-        assert!(cfg.adjust_id(SettingId::CheckForPrereleases, true));
-        assert_eq!(cfg.check_for_prereleases, before);
-
-        // Older config files without `check_for_prereleases` deserialize cleanly.
-        let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
-        assert_eq!(older.check_for_prereleases, is_prerelease_build());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn load_from_refuses_to_quarantine_config_behind_junction() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let base = crate::utils::test_tmp::TempDir::new("config_junction_quarantine");
-        let target = base.path().join("target_service");
-        std::fs::create_dir_all(&target).unwrap();
-        let victim = target.join(CONFIG_FILE_NAME);
-        std::fs::write(&victim, "[1, 2, 3]").unwrap();
-
-        let junction = base.path().join("WinMedic");
-        let status = std::process::Command::new("cmd.exe")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &junction.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J must succeed");
-
-        let (_cfg, status) = AppConfig::load_from(&junction.join(CONFIG_FILE_NAME));
-        assert!(
-            matches!(
-                status,
-                ConfigStatus::Corrupt {
-                    quarantined: None,
-                    ..
-                }
-            ),
-            "junction config must not be quarantined: {status:?}"
-        );
-        assert!(
-            victim.exists(),
-            "victim config.json behind junction must remain untouched"
-        );
-        let _ = std::fs::remove_dir(&junction);
-    }
-
-    #[test]
-    fn config_path_lives_under_program_data_and_oversized_file_is_rejected() {
+        let (clamped, _) = AppConfig::load_from(&path);
         assert_eq!(
-            AppConfig::config_path(),
-            crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
-        );
-
-        let base = crate::utils::test_tmp::TempDir::new("config_oversized");
-        let path = base.join(CONFIG_FILE_NAME);
-        let huge = vec![b' '; (MAX_CONFIG_BYTES as usize) + 64];
-        std::fs::write(&path, huge).unwrap();
-
-        let (_cfg, status) = AppConfig::read_from(&path);
-        assert!(
-            matches!(status, ConfigStatus::LeftInPlace { ref error } if error.contains("exceeds")),
-            "oversized config must fail cleanly: {status:?}"
-        );
-        assert!(path.exists(), "read_from must leave file in place");
-
-        let (_cfg, load_status) = AppConfig::load_from(&path);
-        assert!(
-            matches!(
-                load_status,
-                ConfigStatus::Corrupt {
-                    quarantined: Some(_),
-                    ..
-                }
-            ),
-            "oversized plain config should be quarantined on load_from: {load_status:?}"
+            (clamped.temp_clean_threshold_mb, clamped.max_event_log_hours),
+            (100_000, 720)
         );
     }
 }

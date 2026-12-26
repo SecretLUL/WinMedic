@@ -1,24 +1,28 @@
 import { Theme } from "../theme.slint";
 import { HomeState, FindingsState } from "../types.slint";
 import {
+    CalloutBox,
+    DiffStrip,
+    EmptyState,
     FluentButton,
     FluentCard,
     FluentCheckbox,
     FluentDivider,
     FluentProgressBar,
-    FluentScrollbar,
-    FluentSectionHeader,
     FluentSegmentedControl,
+    ScrollArea,
+    SectionHeaderRow,
     StatusPill,
 } from "../components/mod.slint";
 import { FindingsView } from "findings.slint";
 
-// Advanced mode Home view — Windows 11 Fluent Petrol/Teal Master-Detail workspace.
+// Advanced mode Home view.
 export component HomeView inherits Rectangle {
     in property <HomeState> state;
     in property <FindingsState> findings;
     in-out property <length> scan-log-scroll-y: 0px;
     in-out property <length> repair-log-scroll-y: 0px;
+    in-out property <bool> details-expanded: false;
 
     callback start-scan();
     callback start-repairs();
@@ -27,8 +31,6 @@ export component HomeView inherits Rectangle {
     callback toggle-log-open();
     callback select-log-kind(int);
     callback copy-for-ai();
-
-    // Findings callbacks forwarded cleanly
     callback search-changed(string);
     callback search-focus-changed(bool);
     callback blur-search();
@@ -43,434 +45,189 @@ export component HomeView inherits Rectangle {
 
     background: Theme.canvas;
 
-    private property <color> headline-color: {
-        if (root.state.headline-tone == 1) { Theme.green }
-        else if (root.state.headline-tone == 2) { Theme.amber }
-        else if (root.state.headline-tone == 3) { Theme.red }
-        else if (root.state.headline-tone == 4) { Theme.blue }
-        else { Theme.text }
-    };
-
     VerticalLayout {
-        padding: 12px;
-        spacing: 10px;
+        padding: 12px; spacing: 10px;
 
-        // ----------------------------------------------------------------- Compact Header Card
         FluentCard {
-            vertical-stretch: 0;
-            card-padding: 12px;
+            vertical-stretch: 0; card-padding: 12px;
 
-            // Row 1: Issue count summary + color-coded Health badge + last scan timestamp
             HorizontalLayout {
-                spacing: 10px;
-                alignment: space-between;
-
+                spacing: 10px; alignment: space-between;
                 HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-                    horizontal-stretch: 1;
-
+                    spacing: 10px; alignment: start; horizontal-stretch: 1;
                     Text {
-                        text: root.state.headline;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-title;
-                        font-weight: 600;
-                        color: root.headline-color;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        accessible-role: text;
-                        accessible-label: root.state.headline;
+                        text: root.state.headline; font-size: Theme.font-title; font-weight: 600;
+                        color: Theme.tone-text(root.state.headline-tone);
+                        vertical-alignment: center; overflow: elide;
+                        accessible-role: text; accessible-label: root.state.headline;
                     }
-
                     if root.state.stage == 3 && root.state.health-text != "" : StatusPill {
-                        y: (parent.height - self.height) / 2;
-                        text: root.state.health-text;
-                        tone: root.state.health-tone;
+                        y: (parent.height - self.height) / 2; text: root.state.health-text; tone: root.state.health-tone;
                     }
-
                     if root.state.stage == 3 && root.state.has-last-repair && root.state.last-repaired-text != "" : StatusPill {
-                        y: (parent.height - self.height) / 2;
-                        text: root.state.last-repaired-text;
-                        tone: 1;
+                        y: (parent.height - self.height) / 2; text: root.state.last-repaired-text; tone: 1;
                     }
-
                     if root.state.stage == 3 && root.state.has-last-repair && root.state.last-failed-text != "" : StatusPill {
-                        y: (parent.height - self.height) / 2;
-                        text: root.state.last-failed-text;
-                        tone: 3;
+                        y: (parent.height - self.height) / 2; text: root.state.last-failed-text; tone: 3;
                     }
-
                     if root.state.stage == 3 && root.state.last-simulation-text != "" : StatusPill {
-                        y: (parent.height - self.height) / 2;
-                        text: root.state.last-simulation-text;
-                        tone: 4;
+                        y: (parent.height - self.height) / 2; text: root.state.last-simulation-text; tone: 4;
                     }
                 }
-
                 if root.state.stage == 3 && root.state.last-scan-text != "" : Text {
-                    text: root.state.last-scan-text;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    accessible-role: text;
-                    accessible-label: root.state.last-scan-text;
+                    text: root.state.last-scan-text; font-size: Theme.font-caption; color: Theme.muted;
+                    vertical-alignment: center; overflow: elide;
+                    accessible-role: text; accessible-label: root.state.last-scan-text;
                 }
             }
 
-            // Subtle guidance / safety note
             if root.state.body-text != "" : Text {
-                text: root.state.body-text;
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
+                text: root.state.body-text; font-size: Theme.font-caption;
                 font-weight: root.state.body-is-caution ? 600 : 400;
-                color: root.state.body-is-caution ? Theme.amber : Theme.muted;
-                wrap: word-wrap;
+                color: root.state.body-is-caution ? Theme.amber : Theme.muted; wrap: word-wrap;
             }
-
-            // Compact before/after Scan Diff strip (after a re-scan)
-            if root.state.stage == 3 && root.state.diff-summary != "" : Rectangle {
-                border-radius: Theme.radius-md;
-                background: Theme.canvas;
-                border-width: 1px;
-                border-color: Theme.border;
-
-                accessible-role: text;
-                accessible-label: root.state.diff-summary
-                    + (root.state.diff-badge != "" ? (", " + root.state.diff-badge) : "");
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 5px;
-                    padding-bottom: 5px;
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    Text {
-                        text: root.state.diff-summary;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        font-weight: 500;
-                        color: Theme.text;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                    }
-
-                    if root.state.diff-badge != "" : StatusPill {
-                        text: root.state.diff-badge;
-                        tone: root.state.diff-tone;
-                    }
-                }
+            if root.state.stage == 3 && root.state.diff-summary != "" : DiffStrip {
+                summary: root.state.diff-summary; badge: root.state.diff-badge; tone: root.state.diff-tone;
             }
-
-            // Active scan or repair progress bar
             if root.state.stage == 1 || root.state.stage == 2 : VerticalLayout {
                 spacing: 6px;
-
                 FluentProgressBar {
                     progress: root.state.progress-fraction;
                     indeterminate: root.state.progress-indeterminate;
-                    tone: root.state.progress-warn ? 2 : 0;
-                    bar-height: 8px;
+                    tone: root.state.progress-warn ? 2 : 0; bar-height: 8px;
                 }
-
-                Text {
-                    text: root.state.progress-line;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    overflow: elide;
+                Text { text: root.state.progress-line; font-size: Theme.font-caption; color: Theme.muted; overflow: elide; }
+            }
+            if root.state.failed-notices.length > 0 : CalloutBox {
+                tone: 3; pad-x: 10px; pad-y: 6px; content-spacing: 2px;
+                for notice in root.state.failed-notices : Text {
+                    text: notice; font-size: Theme.font-caption; color: Theme.red; wrap: word-wrap;
                 }
             }
 
-            // Failed module notices (when any check errored)
-            if root.state.failed-notices.length > 0 : Rectangle {
-                border-radius: Theme.radius-md;
-                background: Theme.danger-bg;
-                border-width: 1px;
-                border-color: Theme.danger-border;
-
-                VerticalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
-                    spacing: 2px;
-
-                    for notice in root.state.failed-notices : Text {
-                        text: notice;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        color: Theme.red;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
-            // Row 2: Primary/secondary actions with keycap badges + Logs toggle
             HorizontalLayout {
-                spacing: 8px;
-                alignment: space-between;
-
+                spacing: 8px; alignment: space-between;
                 HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-
-                    if root.state.stage == 0 : FluentButton {
-                        text: "Scan now";
-                        shortcut: "S";
-                        variant: "primary";
-                        clicked => { root.start-scan(); }
-                    }
-
+                    spacing: 8px; alignment: start;
+                    if root.state.stage == 0 : FluentButton { text: "Scan now"; shortcut: "S"; variant: "primary"; clicked => { root.start-scan(); } }
                     if root.state.stage == 1 || root.state.stage == 2 : FluentButton {
-                        text: root.state.cancel-label;
-                        shortcut: root.state.cancel-show-esc ? "Esc" : "";
-                        variant: "secondary";
-                        clicked => { root.cancel-operation(); }
+                        text: root.state.cancel-label; shortcut: root.state.cancel-show-esc ? "Esc" : "";
+                        variant: "secondary"; clicked => { root.cancel-operation(); }
                     }
-
                     if root.state.stage == 3 && root.state.open-count > 0 : FluentButton {
-                        text: root.state.repair-label;
-                        shortcut: "F";
-                        variant: "primary";
+                        text: root.state.repair-label; shortcut: "F"; variant: "primary";
                         enabled: root.state.selected-count > 0 && !root.state.is-busy;
                         clicked => { root.start-repairs(); }
                     }
-
                     if root.state.stage == 3 : FluentButton {
-                        text: "Scan again";
-                        shortcut: "S";
+                        text: "Scan again"; shortcut: "S";
                         variant: root.state.open-count == 0 ? "primary" : "secondary";
-                        enabled: !root.state.is-busy;
-                        clicked => { root.start-scan(); }
+                        enabled: !root.state.is-busy; clicked => { root.start-scan(); }
                     }
-
                     if root.state.stage == 3 : FluentCheckbox {
-                        checked: root.state.dry-run;
-                        enabled: !root.state.is-busy;
-                        label: "Simulate only";
-                        accessible-name: "Simulate only, change nothing";
+                        checked: root.state.dry-run; enabled: !root.state.is-busy;
+                        label: "Simulate only"; accessible-name: "Simulate only, change nothing";
                         toggled(_) => { root.toggle-dry-run(); }
                     }
+                    if root.state.show-restore-pill : StatusPill {
+                        y: (parent.height - self.height) / 2;
+                        text: root.state.restore-pill-on ? "Restore point" : "Restore point off";
+                        tone: root.state.restore-pill-on ? 1 : 2;
+                        bordered: !root.state.restore-pill-on;
+                    }
                 }
-
                 HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-
+                    spacing: 8px; alignment: end;
                     if root.state.stage == 3 : FluentButton {
                         text: root.state.ai-copied ? "Copied for AI" : "Copy for AI";
                         shortcut: root.state.ai-copied ? "" : "P";
                         variant: root.state.ai-copied ? "success" : "ai";
                         enabled: !root.state.is-busy;
-                        accessible-label-override: root.state.ai-copied
-                            ? "Diagnostic summary copied for AI"
-                            : "Copy redacted diagnostic summary for AI, shortcut P";
+                        accessible-label-override: root.state.ai-copied ? "Diagnostic summary copied for AI" : "Copy redacted diagnostic summary for AI, shortcut P";
                         clicked => { root.copy-for-ai(); }
                     }
-
                     FluentButton {
                         text: root.state.log-open ? "Hide logs" : ("Logs (" + root.state.log-lines.length + ")");
-                        shortcut: "L";
-                        variant: "secondary";
-                        expandable: true;
-                        expanded: root.state.log-open;
-                        accessible-label-override: (root.state.log-open ? "Hide" : "Show")
-                            + " logs, " + root.state.log-lines.length + " entries";
+                        shortcut: "L"; variant: "secondary"; expandable: true; expanded: root.state.log-open;
+                        accessible-label-override: (root.state.log-open ? "Hide" : "Show") + " logs, " + root.state.log-lines.length + " entries";
                         clicked => { root.toggle-log-open(); }
                     }
                 }
             }
         }
 
-        // ----------------------------------------------------------------- Module Progress List (Unscanned / Scanning / Healthy)
         if root.state.show-checks : Rectangle {
-            vertical-stretch: 1;
-            min-height: 160px;
-            background: Theme.card;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-lg;
-            clip: true;
+            vertical-stretch: 1; min-height: 160px; background: Theme.card;
+            border-width: 1px; border-color: Theme.border; border-radius: Theme.radius-lg; clip: true;
 
             VerticalLayout {
-                width: 100%;
-                height: 100%;
-                spacing: 0px;
-
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: 10px;
-                    padding-bottom: 10px;
-                    alignment: space-between;
-
-                    FluentSectionHeader {
-                        text: root.state.checks-heading;
-                    }
-
-                    Text {
-                        text: root.state.checks-caption;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                    }
+                width: 100%; height: 100%; spacing: 0px;
+                SectionHeaderRow {
+                    padding-left: 14px; padding-right: 14px; padding-top: 10px; padding-bottom: 10px;
+                    title: root.state.checks-heading; caption: root.state.checks-caption;
                 }
-
                 FluentDivider {}
 
-                if root.state.checks.length == 0 : VerticalLayout {
-                    vertical-stretch: 1;
-                    padding: 24px;
-                    alignment: center;
-
-                    Text {
-                        text: "No diagnostic modules configured.";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-body;
-                        color: Theme.muted;
-                        horizontal-alignment: center;
-                    }
+                if root.state.checks.length == 0 : EmptyState {
+                    vertical-stretch: 1; in-card: false; centered: true; pad: 24px;
+                    title: "No diagnostic modules configured.";
                 }
-
-                if root.state.checks.length > 0 : Rectangle {
-                    vertical-stretch: 1;
-                    clip: true;
-
-                    accessible-role: list;
-                    accessible-label: "Diagnostic modules";
+                if root.state.checks.length > 0 : ScrollArea {
+                    vertical-stretch: 1; pad-x: 8px; pad-y: 6px; bar-inset: 4px;
+                    accessible-role: list; accessible-label: "Diagnostic modules";
                     accessible-item-count: root.state.checks.length;
 
-                    checks-flick := Flickable {
-                        x: 8px;
-                        y: 6px;
-                        width: parent.width - 20px;
-                        height: parent.height - 12px;
-                        content-height: checks-list.preferred-height;
-                        interactive: false;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for item in root.state.checks : Rectangle {
+                            min-height: root.state.stage == 1 ? 50px : 40px;
+                            border-radius: Theme.radius-md; background: Colors.transparent;
+                            accessible-role: list-item;
+                            accessible-label: item.name
+                                + (item.status-text != "" ? (", " + item.status-text) : "")
+                                + (item.step-text != "" ? (", " + item.step-text) : "");
 
-                        checks-list := VerticalLayout {
-                            spacing: 4px;
-
-                            for item in root.state.checks : Rectangle {
-                                // Tall enough for both lines, so a row keeps
-                                // its height while its check starts and ends.
-                                min-height: root.state.stage == 1 ? 50px : 40px;
-                                border-radius: Theme.radius-md;
-                                background: Colors.transparent;
-
-                                accessible-role: list-item;
-                                accessible-label: item.name
-                                    + (item.status-text != "" ? (", " + item.status-text) : "")
-                                    + (item.step-text != "" ? (", " + item.step-text) : "");
-
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 12px;
+                                Rectangle {
+                                    horizontal-stretch: 0; width: 8px; height: 8px; border-radius: 4px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: item.status-tone == 4 ? Theme.accent : (item.status-tone == 0 ? Theme.border : Theme.tone-color(item.status-tone));
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; min-width: 300px;
+                                    max-width: root.state.stage == 1 ? 300px : 10000px;
+                                    spacing: 2px; alignment: center;
+                                    Text { text: item.name; font-size: Theme.font-body; font-weight: 600; color: Theme.text; overflow: elide; }
+                                    if item.step-text != "" : Text {
+                                        text: item.elapsed-text != "" ? (item.step-text + " " + item.elapsed-text) : item.step-text;
+                                        font-size: Theme.font-caption;
+                                        color: item.has-failure ? Theme.red : Theme.muted;
+                                        wrap: root.state.stage == 1 ? no-wrap : word-wrap; overflow: elide;
+                                    }
+                                }
+                                if root.state.stage == 1 : FluentProgressBar {
+                                    horizontal-stretch: 1; y: (parent.height - self.height) / 2;
+                                    progress: item.percent;
+                                    indeterminate: !item.is-done && !item.has-failure && item.percent <= 0.0 && item.status-tone == 4;
+                                    tone: item.has-failure ? 3 : (item.is-done ? 1 : 0); bar-height: 6px;
+                                }
                                 HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    padding-top: 6px;
-                                    padding-bottom: 6px;
-                                    spacing: 12px;
-
-                                    // Status accent dot
-                                    Rectangle {
-                                        horizontal-stretch: 0;
-                                        width: 8px;
-                                        height: 8px;
-                                        border-radius: 4px;
-                                        y: (parent.height - self.height) / 2;
-                                        background: item.status-tone == 1
-                                            ? Theme.green
-                                            : (item.status-tone == 2
-                                                ? Theme.amber
-                                                : (item.status-tone == 3
-                                                    ? Theme.red
-                                                    : (item.status-tone == 4 ? Theme.accent : Theme.border)));
-                                    }
-
-                                    // Module name + live step / elapsed text
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        min-width: 300px;
-                                        max-width: root.state.stage == 1 ? 300px : 10000px;
-                                        spacing: 2px;
-                                        alignment: center;
-
-                                        Text {
-                                            text: item.name;
-                                            font-family: Theme.font-family;
-                                            font-size: Theme.font-body;
-                                            font-weight: 600;
-                                            color: Theme.text;
-                                            overflow: elide;
-                                        }
-
-                                        if item.step-text != "" : Text {
-                                            text: item.elapsed-text != ""
-                                                ? (item.step-text + " " + item.elapsed-text)
-                                                : item.step-text;
-                                            font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
-                                            color: item.has-failure ? Theme.red : Theme.muted;
-                                            wrap: root.state.stage == 1 ? no-wrap : word-wrap;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    // Per-module Fluent progress bar during scans
-                                    if root.state.stage == 1 : VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-
-                                        FluentProgressBar {
-                                            progress: item.percent;
-                                            indeterminate: !item.is-done && !item.has-failure && item.percent <= 0.0 && item.status-tone == 4;
-                                            tone: item.has-failure ? 3 : (item.is-done ? 1 : 0);
-                                            bar-height: 6px;
-                                        }
-                                    }
-
-                                    // Semantic status pill in a column of its own, so
-                                    // every bar ends at the same place.
-                                    HorizontalLayout {
-                                        horizontal-stretch: 0;
-                                        width: root.state.stage == 1 ? 116px : 230px;
-                                        alignment: end;
-
-                                        if item.status-text != "" : StatusPill {
-                                            y: (parent.height - self.height) / 2;
-                                            text: item.status-text;
-                                            tone: item.status-tone;
-                                        }
+                                    horizontal-stretch: 0; width: root.state.stage == 1 ? 116px : 230px; alignment: end;
+                                    if item.status-text != "" : StatusPill {
+                                        y: (parent.height - self.height) / 2; text: item.status-text; tone: item.status-tone;
                                     }
                                 }
                             }
                         }
                     }
-
-                    FluentScrollbar {
-                        x: parent.width - 11px;
-                        y: 6px;
-                        height: parent.height - 12px;
-                        content-height: checks-flick.content-height;
-                        visible-height: checks-flick.height;
-                        content-y <=> checks-flick.content-y;
-                    }
                 }
             }
         }
 
-        // ----------------------------------------------------------------- Findings Master-Detail
         if !root.state.show-checks : FindingsView {
-            vertical-stretch: 1;
-            state: root.findings;
-            critical-count: root.findings.critical-count;
-            warning-count: root.findings.warning-count;
-            info-count: root.findings.info-count;
+            vertical-stretch: 1; state: root.findings;
+            details-expanded <=> root.details-expanded;
             search-changed(v) => { root.search-changed(v); }
             search-focus-changed(f) => { root.search-focus-changed(f); }
             blur-search => { root.blur-search(); }
@@ -484,191 +241,86 @@ export component HomeView inherits Rectangle {
             archive-issue(i) => { root.archive-issue(i); }
         }
 
-        // ----------------------------------------------------------------- Collapsible Monospace Log Panel
         if root.state.log-open : Rectangle {
             height: Math.clamp(root.height * 0.21, 112px, 210px);
-            background: Theme.card;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-lg;
-            clip: true;
+            background: Theme.card; border-width: 1px; border-color: Theme.border;
+            border-radius: Theme.radius-lg; clip: true;
 
             VerticalLayout {
-                width: 100%;
-                height: 100%;
-                spacing: 0px;
-
-                // Log panel header bar
+                width: 100%; height: 100%; spacing: 0px;
                 HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 10px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
-                    spacing: 10px;
-                    alignment: space-between;
-
+                    padding-left: 12px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px;
+                    spacing: 10px; alignment: space-between;
                     HorizontalLayout {
-                        spacing: 10px;
-                        alignment: start;
-
+                        spacing: 10px; alignment: start;
                         Text {
                             text: root.state.stage == 1 || root.state.stage == 2 ? "Live output" : "Logs";
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            font-weight: 600;
-                            color: Theme.text;
-                            vertical-alignment: center;
+                            font-size: Theme.font-body; font-weight: 600; color: Theme.text; vertical-alignment: center;
                         }
-
                         FluentSegmentedControl {
-                            width: 196px;
-                            options: ["Scan log", "Repair output"];
+                            width: 196px; options: ["Scan log", "Repair output"];
                             selected-index: root.state.log-kind;
                             selected(kind) => { root.select-log-kind(kind); }
                         }
-
                         Text {
-                            text: root.state.log-lines.length == 1
-                                ? "1 entry"
-                                : (root.state.log-lines.length + " entries");
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                            vertical-alignment: center;
+                            text: root.state.log-lines.length == 1 ? "1 entry" : (root.state.log-lines.length + " entries");
+                            font-size: Theme.font-caption; color: Theme.muted; vertical-alignment: center;
                         }
                     }
-
                     FluentButton {
-                        text: "Hide";
-                        shortcut: "L";
-                        variant: "subtle";
+                        text: "Hide"; shortcut: "L"; variant: "subtle";
                         accessible-label-override: "Hide the log panel";
-                        clicked => {
-                            root.blur-search();
-                            root.toggle-log-open();
-                        }
+                        clicked => { root.blur-search(); root.toggle-log-open(); }
                     }
                 }
-
                 FluentDivider {}
 
-                // Monospace log surface (`Theme.log-bg`)
                 Rectangle {
-                    vertical-stretch: 1;
-                    background: Theme.log-bg;
-                    clip: true;
-
+                    vertical-stretch: 1; background: Theme.log-bg; clip: true;
                     accessible-role: list;
                     accessible-label: root.state.log-kind == 1 ? "Repair output log" : "Scan log";
                     accessible-item-count: root.state.log-lines.length;
 
-                    if root.state.log-lines.length == 0 : VerticalLayout {
-                        width: 100%;
-                        height: 100%;
-                        padding: 16px;
-                        alignment: center;
-
-                        Text {
-                            text: root.state.log-kind == 1
-                                ? "No repair output yet. Run a repair or simulation to view live command output."
-                                : "No scan log entries yet. Start a scan to view live diagnostic output.";
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
+                    if root.state.log-lines.length == 0 : EmptyState {
+                        width: 100%; height: 100%; in-card: false; centered: true; pad: 16px;
+                        title: "";
+                        body: root.state.log-kind == 1
+                            ? "No repair output yet. Run a repair or simulation to view live command output."
+                            : "No scan log entries yet. Start a scan to view live diagnostic output.";
                     }
-
-                    if root.state.log-lines.length > 0 : log-viewport := Rectangle {
-                        width: 100%;
-                        height: 100%;
+                    if root.state.log-lines.length > 0 : log-viewport := ScrollArea {
+                        width: 100%; height: 100%; pad-left: 10px; pad-right: 0px; pad-y: 6px; bar-inset: 12px;
 
                         private property <int> active-log-kind: root.state.log-kind;
-                        private property <bool> restoring-scroll: false;
-                        private property <bool> layout-ready: log-flick.content-height > log-flick.height;
+                        private property <bool> restoring: false;
+                        private property <bool> ready: self.content-height > self.visible-height;
 
-                        changed active-log-kind => {
-                            self.restoring-scroll = true;
-                            let saved = self.active-log-kind == 1
-                                ? root.repair-log-scroll-y
-                                : root.scan-log-scroll-y;
-                            log-flick.content-y = self.layout-ready
-                                ? Math.clamp(saved, Math.min(0px, log-flick.height - log-flick.content-height), 0px)
+                        function restore-scroll() {
+                            let saved = root.state.log-kind == 1 ? root.repair-log-scroll-y : root.scan-log-scroll-y;
+                            self.restoring = true;
+                            self.content-y = self.ready
+                                ? Math.clamp(saved, Math.min(0px, self.visible-height - self.content-height), 0px)
                                 : saved;
-                            self.restoring-scroll = false;
+                            self.restoring = false;
                         }
 
-                        changed layout-ready => {
-                            if (self.layout-ready) {
-                                self.restoring-scroll = true;
-                                let saved = root.state.log-kind == 1
-                                    ? root.repair-log-scroll-y
-                                    : root.scan-log-scroll-y;
-                                log-flick.content-y = Math.clamp(
-                                    saved,
-                                    Math.min(0px, log-flick.height - log-flick.content-height),
-                                    0px
-                                );
-                                self.restoring-scroll = false;
+                        init => { self.restore-scroll(); }
+                        changed active-log-kind => { self.restore-scroll(); }
+                        changed ready => { if (self.ready) { self.restore-scroll(); } }
+                        changed content-y => {
+                            if (!self.restoring && self.ready) {
+                                if (root.state.log-kind == 1) { root.repair-log-scroll-y = self.content-y; }
+                                else { root.scan-log-scroll-y = self.content-y; }
                             }
                         }
 
-                        log-flick := Flickable {
-                            x: 10px;
-                            y: 6px;
-                            width: parent.width - 22px;
-                            height: parent.height - 12px;
-                            content-height: log-list.preferred-height;
-                            interactive: false;
-
-                            init => {
-                                log-viewport.restoring-scroll = true;
-                                let saved = root.state.log-kind == 1
-                                    ? root.repair-log-scroll-y
-                                    : root.scan-log-scroll-y;
-                                self.content-y = log-viewport.layout-ready
-                                    ? Math.clamp(saved, Math.min(0px, self.height - self.content-height), 0px)
-                                    : saved;
-                                log-viewport.restoring-scroll = false;
+                        VerticalLayout {
+                            spacing: 2px;
+                            for line in root.state.log-lines : Text {
+                                text: line.text; font-family: Theme.mono-family; font-size: Theme.font-caption;
+                                color: line.tone == 2 ? Theme.red : (line.tone == 1 ? Theme.green : (line.tone == 3 ? Theme.amber : Theme.text));
+                                wrap: word-wrap; accessible-role: list-item; accessible-label: line.text;
                             }
-
-                            changed content-y => {
-                                if (!log-viewport.restoring-scroll && log-viewport.layout-ready) {
-                                    if (root.state.log-kind == 1) {
-                                        root.repair-log-scroll-y = self.content-y;
-                                    } else {
-                                        root.scan-log-scroll-y = self.content-y;
-                                    }
-                                }
-                            }
-
-                            log-list := VerticalLayout {
-                                spacing: 2px;
-
-                                for line in root.state.log-lines : Text {
-                                    text: line.text;
-                                    font-family: Theme.mono-family;
-                                    font-size: Theme.font-caption;
-                                    color: line.tone == 2
-                                        ? Theme.red
-                                        : (line.tone == 1
-                                            ? Theme.green
-                                            : (line.tone == 3 ? Theme.amber : Theme.text));
-                                    wrap: word-wrap;
-                                    accessible-role: list-item;
-                                    accessible-label: line.text;
-                                }
-                            }
-                        }
-
-                        FluentScrollbar {
-                            x: parent.width - 11px;
-                            y: 6px;
-                            height: parent.height - 12px;
-                            content-height: log-flick.content-height;
-                            visible-height: log-flick.height;
-                            content-y <=> log-flick.content-y;
                         }
                     }
                 }

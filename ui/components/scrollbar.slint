@@ -1,7 +1,6 @@
 import { Theme } from "../theme.slint";
 
-// Vertical scrollbar for the Flickables of the window: click the track to jump,
-// drag the thumb to scroll. Takes no room while everything fits.
+// Vertical scrollbar that collapses when content fits.
 export component FluentScrollbar inherits Rectangle {
     in property <length> content-height;
     in property <length> visible-height;
@@ -29,7 +28,6 @@ export component FluentScrollbar inherits Rectangle {
         height: root.thumb-height;
         border-radius: 3px;
         background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.scroll-thumb);
-
         animate background { duration: Theme.anim-fast; }
     }
 
@@ -40,40 +38,48 @@ export component FluentScrollbar inherits Rectangle {
             if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                 let thumb-y = root.ratio * root.track-travel;
                 if (self.mouse-y < thumb-y || self.mouse-y > thumb-y + root.thumb-height) {
-                    let target-ratio = Math.clamp(
-                        (self.mouse-y - root.thumb-height / 2) / root.track-travel,
-                        0.0,
-                        1.0
-                    );
-                    root.content-y = -target-ratio * root.max-scroll;
+                    let target = Math.clamp((self.mouse-y - root.thumb-height / 2) / root.track-travel, 0.0, 1.0);
+                    root.content-y = -target * root.max-scroll;
                 }
                 root.drag-start-y = root.content-y;
             }
         }
         moved => {
             if (self.pressed && root.scrollable) {
-                let delta = self.mouse-y - self.pressed-y;
-                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
+                let scroll-delta = ((self.mouse-y - self.pressed-y) / root.track-travel) * root.max-scroll;
                 root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
             }
         }
     }
 }
 
-// Scrolls its children up and down, with the scrollbar drawn over their right
-// edge. Stands in for the standard ScrollView, whose bar all but disappears in
-// dark mode. The content keeps about 14px free on the right for the bar.
+// Flickable paired with FluentScrollbar so callers avoid repeating scrollbar wiring.
 export component ScrollArea inherits Rectangle {
+    in property <length> pad-x: 0px;
+    in property <length> pad-left: root.pad-x;
+    in property <length> pad-right: root.pad-x;
+    in property <length> pad-y: 0px;
+    in property <length> bar-inset: 0px;
+    in property <bool> clamp-on-resize: false;
     out property <length> visible-height: flick.height;
+    out property <length> content-height: flick.content-height;
     in-out property <length> content-y <=> flick.content-y;
 
     clip: true;
 
     flick := Flickable {
-        width: 100%;
-        height: 100%;
+        x: root.pad-left;
+        y: root.pad-y;
+        width: Math.max(0px, parent.width - root.pad-left - root.pad-right - root.bar-inset);
+        height: Math.max(0px, parent.height - root.pad-y * 2);
         content-width: self.width;
         interactive: false;
+
+        changed content-height => {
+            if (root.clamp-on-resize) {
+                self.content-y = Math.clamp(self.content-y, Math.min(0px, self.height - self.content-height), 0px);
+            }
+        }
 
         @children
     }
@@ -81,7 +87,7 @@ export component ScrollArea inherits Rectangle {
     FluentScrollbar {
         x: parent.width - 11px;
         y: 4px;
-        height: parent.height - 8px;
+        height: Math.max(0px, parent.height - 8px);
         content-height: flick.content-height;
         visible-height: flick.height;
         content-y <=> flick.content-y;

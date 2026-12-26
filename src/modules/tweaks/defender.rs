@@ -1,7 +1,103 @@
 use super::policies::{PolicyHit, is_on};
-use crate::engine::issue::Severity;
-use crate::utils::registry::{RegKeyValues, expand_hive};
+use crate::engine::issue::{Issue, RiskScore, Severity};
+use crate::modules::Unchecked;
+use crate::utils::cmd::CommandRunner;
+use crate::utils::registry::{RegKeyValues, RegView, SafeRegistry, expand_hive};
 use serde::Deserialize;
+use std::time::Duration;
+
+pub(super) const DEFENDER_EXCLUSIONS_NOT_CHECKED: &str =
+    "Windows Defender exclusions were not checked: Defender preferences could not be read.";
+
+pub(super) async fn defender_status(runner: &dyn CommandRunner) -> Option<DefenderStatus> {
+    let out = runner
+        .query_powershell(DEFENDER_STATUS_SCRIPT, Duration::from_secs(30))
+        .await
+        .ok()?;
+    out.stdout
+        .contains("MP|")
+        .then(|| parse_defender_status(&out.stdout))
+}
+
+/// Runs `gpupdate` first because Defender ignores deleted policy values until notified.
+pub(super) async fn defender_came_on(runner: &dyn CommandRunner, wait: Duration) -> bool {
+    let _ = runner
+        .run("gpupdate.exe", POLICY_REFRESH_ARGS, Duration::from_secs(60))
+        .await;
+    for _ in 0..3 {
+        tokio::time::sleep(wait).await;
+        if defender_status(runner).await.is_some_and(|s| s.realtime_on) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) async fn scan_exclusions(
+    runner: &dyn CommandRunner,
+    safe: &SafeRegistry,
+    not_checked: &Unchecked,
+) -> Vec<Issue> {
+    let mut combined = DefenderExclusions::default();
+    let mp = match runner
+        .query_powershell(DEFENDER_EXCLUSIONS_SCRIPT, Duration::from_secs(20))
+        .await
+    {
+        Ok(o) if o.success => parse_defender_exclusions_json(&o.stdout),
+        Ok(o) => Err(format!("exit {:?}", o.exit_code)),
+        Err(e) => Err(e),
+    };
+    if let Ok(m) = &mp {
+        combined.paths.extend(m.paths.iter().cloned());
+        combined.extensions.extend(m.extensions.iter().cloned());
+    }
+    if let Ok(Some(pol)) = safe
+        .query_key(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
+            RegView::Default,
+            true,
+        )
+        .await
+    {
+        let p = policy_defender_exclusions(&pol);
+        combined.paths.extend(p.paths);
+        combined.extensions.extend(p.extensions);
+    }
+    let broad = broad_defender_exclusions(&combined);
+    if broad.is_empty() {
+        if mp.is_err() {
+            not_checked.push(DEFENDER_EXCLUSIONS_NOT_CHECKED);
+        }
+        return vec![];
+    }
+    let mut details = Vec::new();
+    if !broad.paths.is_empty() {
+        details.push(format!("Excluded paths: {}", broad.paths.join(", ")));
+    }
+    if !broad.extensions.is_empty() {
+        details.push(format!(
+            "Excluded extensions: {}",
+            broad.extensions.join(", ")
+        ));
+    }
+    vec![
+        super::tweak_issue(
+            DEFENDER_BROAD_EXCLUSIONS_ID,
+            "Microsoft Defender has overly broad exclusions",
+            Severity::Warning,
+            RiskScore::Low,
+            "Microsoft Defender skips scanning entire drives, core Windows folders, or high-risk executable/script extensions.",
+            details.join("\n"),
+            "Review and remove overly broad exclusions in Windows Security -> Exclusions",
+            vec![
+                "By hand: Open Windows Security -> Virus & threat protection -> Manage settings -> Exclusions.".into(),
+                "By hand: Remove whole-drive, system-folder, or global executable extension exclusions.".into(),
+                "By hand: Run a Microsoft Defender Full Scan if you did not add these yourself.".into(),
+            ],
+        )
+        .with_advice_only(),
+    ]
+}
 
 pub const DEFENDER_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender";
 pub(super) const DEFENDER_RTP_POLICY_KEY: &str =
@@ -12,14 +108,11 @@ pub(super) const DEFENDER_POLICY_EXCLUSION_EXTS_KEY: &str =
     r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Extensions";
 pub const DEFENDER_OFF: &str = "tweak_policy_defender_off";
 pub const DEFENDER_BROAD_EXCLUSIONS_ID: &str = "tweak_defender_broad_exclusions";
-/// What `gpupdate.exe` is given to have Windows announce a refresh of the
-/// computer's policies, as it was run when Defender came back on (#296).
+/// Forces Windows to notify Defender of removed registry policies.
 pub(super) const POLICY_REFRESH_ARGS: &[&str] = &["/target:computer", "/force"];
 
-/// The policy values debloat tools set to switch Microsoft Defender off,
-/// among `defender` (its policy key, read with `/s`).
 pub fn defender_policy_hit(defender: &[RegKeyValues]) -> Option<PolicyHit> {
-    let values: Vec<(&'static str, &'static str)> = [
+    let values: Vec<_> = [
         (DEFENDER_POLICY_KEY, "DisableAntiSpyware"),
         (DEFENDER_POLICY_KEY, "DisableAntiVirus"),
         (DEFENDER_RTP_POLICY_KEY, "DisableRealtimeMonitoring"),
@@ -29,7 +122,7 @@ pub fn defender_policy_hit(defender: &[RegKeyValues]) -> Option<PolicyHit> {
         (DEFENDER_RTP_POLICY_KEY, "DisableScanOnRealtimeEnable"),
     ]
     .into_iter()
-    .filter(|(key, name)| is_on(defender, key, name))
+    .filter(|(k, n)| is_on(defender, k, n))
     .collect();
     (!values.is_empty()).then_some(PolicyHit {
         id: DEFENDER_OFF,
@@ -40,23 +133,12 @@ pub fn defender_policy_hit(defender: &[RegKeyValues]) -> Option<PolicyHit> {
     })
 }
 
-/// Whether Defender's real-time protection runs (`MP|True`), and every
-/// antivirus Windows Security knows as `AV|productState|instanceGuid|name`.
-/// `True`, the state number and the GUID are the same in every language.
-/// A query that fails prints `MP|FAILED|...` or `AV|FAILED|...`: the list of
-/// products was read with `SilentlyContinue`, so "Windows Security did not
-/// answer" and "no antivirus" looked the same.
+/// Emits `MP|FAILED|...` / `AV|FAILED|...` so query failure is distinct from "no AV".
 pub(super) const DEFENDER_STATUS_SCRIPT: &str = "try { 'MP|{0}' -f (Get-MpComputerStatus -ErrorAction Stop).RealTimeProtectionEnabled } catch { 'MP|FAILED|' + $_.FullyQualifiedErrorId }; try { Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object { 'AV|{0}|{1}|{2}' -f $_.productState, $_.instanceGuid, $_.displayName } } catch { 'AV|FAILED|' + $_.FullyQualifiedErrorId }";
 
-/// Whether `dsregcmd /status` says the device is joined to Entra ID
-/// (`AzureAdJoined : YES`) or to an on-premises registration service
-/// (`EnterpriseJoined : YES`). Returns `Some(true)` if joined, `Some(false)` if
-/// the status explicitly reports `NO`, or `None` when neither field was found or
-/// carried an unrecognized value. The tool prints English on every Windows.
-/// `WorkplaceJoined`, a work account added to a private PC, is no join.
+/// `WorkplaceJoined` (personal PC work account) does not count as managed.
 pub fn parse_entra_joined(dsregcmd_status: &str) -> Option<bool> {
-    let mut saw_no = false;
-    let mut saw_unknown = false;
+    let (mut saw_no, mut saw_unknown) = (false, false);
     for line in dsregcmd_status.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -72,22 +154,13 @@ pub fn parse_entra_joined(dsregcmd_status: &str) -> Option<bool> {
     (saw_no && !saw_unknown).then_some(false)
 }
 
-/// Microsoft Defender's `instanceGuid` in Windows Security.
 const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 
-/// What `DEFENDER_STATUS_SCRIPT` printed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefenderStatus {
-    /// Real-time protection on; `false` also when Defender does not answer.
     pub realtime_on: bool,
-    /// Other antivirus products Windows Security reports switched on.
     pub other_antivirus: Vec<String>,
-    /// Defender did not say whether its protection runs. A Defender that
-    /// is switched off does not answer either, so this alone still counts
-    /// as off.
     pub realtime_failed: bool,
-    /// Windows Security did not list the antivirus products: whether
-    /// another one protects this PC is not known.
     pub antivirus_failed: bool,
 }
 
@@ -100,15 +173,11 @@ pub fn parse_defender_status(output: &str) -> DefenderStatus {
         } else if line.starts_with("AV|FAILED") {
             status.antivirus_failed = true;
         } else if let Some(rest) = line.strip_prefix("AV|") {
-            let mut fields = rest.splitn(3, '|');
-            let (Some(state), Some(guid), Some(name)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            // Bits 12-15 of productState: 1 is switched on.
-            let on = state.parse::<u32>().is_ok_and(|s| (s >> 12) & 0xF == 1);
-            if on && !guid.eq_ignore_ascii_case(DEFENDER_GUID) {
+            let mut f = rest.splitn(3, '|');
+            if let (Some(state), Some(guid), Some(name)) = (f.next(), f.next(), f.next())
+                && state.parse::<u32>().is_ok_and(|s| (s >> 12) & 0xF == 1)
+                && !guid.eq_ignore_ascii_case(DEFENDER_GUID)
+            {
                 status.other_antivirus.push(name.to_string());
             }
         }
@@ -116,10 +185,7 @@ pub fn parse_defender_status(output: &str) -> DefenderStatus {
     status
 }
 
-/// Query Windows Defender exclusions (`ExclusionPath` and `ExclusionExtension`)
-/// as language-independent JSON. Checks Administrator elevation first because
-/// unelevated `Get-MpPreference` returns a placeholder `"N/A: Must be an
-/// administrator..."` string since KB5007651.
+/// Checks elevation first because unelevated `Get-MpPreference` returns a placeholder string.
 pub(super) const DEFENDER_EXCLUSIONS_SCRIPT: &str = r#"try {
   $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   if (-not $isAdmin) {
@@ -136,14 +202,12 @@ pub(super) const DEFENDER_EXCLUSIONS_SCRIPT: &str = r#"try {
   [PSCustomObject]@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
 }"#;
 
-/// Raw exclusions returned by `Get-MpPreference` and/or Defender policy keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefenderExclusions {
     pub paths: Vec<String>,
     pub extensions: Vec<String>,
 }
 
-/// Only the obviously dangerous, overly broad exclusions worth warning about.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BroadDefenderExclusions {
     pub paths: Vec<String>,
@@ -171,9 +235,7 @@ fn json_string_list(val: &serde_json::Value) -> Vec<String> {
     match val {
         serde_json::Value::Array(items) => items
             .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
             .map(ToString::to_string)
             .collect(),
         serde_json::Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
@@ -182,14 +244,11 @@ fn json_string_list(val: &serde_json::Value) -> Vec<String> {
 }
 
 fn looks_like_unprivileged_placeholder(item: &str) -> bool {
-    let trimmed = item.trim();
-    trimmed
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("N/A:"))
-        && trimmed.to_ascii_lowercase().contains("administrator")
+    let t = item.trim();
+    t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("N/A:"))
+        && t.to_ascii_lowercase().contains("administrator")
 }
 
-/// Parse the JSON emitted by `DEFENDER_EXCLUSIONS_SCRIPT`.
 pub fn parse_defender_exclusions_json(stdout: &str) -> Result<DefenderExclusions, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -204,107 +263,73 @@ pub fn parse_defender_exclusions_json(stdout: &str) -> Result<DefenderExclusions
     }
     let paths = json_string_list(&resp.paths);
     let extensions = json_string_list(&resp.extensions);
-    if paths.iter().any(|p| looks_like_unprivileged_placeholder(p))
-        || extensions
-            .iter()
-            .any(|e| looks_like_unprivileged_placeholder(e))
+    if paths
+        .iter()
+        .chain(&extensions)
+        .any(|s| looks_like_unprivileged_placeholder(s))
     {
         return Err("Defender exclusions require Administrator privileges to inspect".to_string());
     }
     Ok(DefenderExclusions { paths, extensions })
 }
 
-/// Extract exclusions configured via Defender Group Policy keys
-/// (`...\Windows Defender\Exclusions\Paths` and `...\Extensions`), where each
-/// value name is an excluded path or extension.
 pub fn policy_defender_exclusions(defender_policy: &[RegKeyValues]) -> DefenderExclusions {
     let paths_key = expand_hive(DEFENDER_POLICY_EXCLUSION_PATHS_KEY);
     let exts_key = expand_hive(DEFENDER_POLICY_EXCLUSION_EXTS_KEY);
+    let names = |e: &RegKeyValues| -> Vec<String> {
+        e.values
+            .iter()
+            .map(|v| v.name.trim())
+            .filter(|n| !n.is_empty() && !(n.starts_with('(') && n.ends_with(')')))
+            .map(ToString::to_string)
+            .collect()
+    };
     let mut out = DefenderExclusions::default();
     for entry in defender_policy {
         let full = expand_hive(&entry.key);
         if full.eq_ignore_ascii_case(&paths_key) {
-            out.paths.extend(
-                entry
-                    .values
-                    .iter()
-                    .map(|v| v.name.trim())
-                    .filter(|n| !n.is_empty() && !(n.starts_with('(') && n.ends_with(')')))
-                    .map(ToString::to_string),
-            );
+            out.paths.extend(names(entry));
         } else if full.eq_ignore_ascii_case(&exts_key) {
-            out.extensions.extend(
-                entry
-                    .values
-                    .iter()
-                    .map(|v| v.name.trim())
-                    .filter(|n| !n.is_empty() && !(n.starts_with('(') && n.ends_with(')')))
-                    .map(ToString::to_string),
-            );
+            out.extensions.extend(names(entry));
         }
     }
     out
 }
 
-/// Whether `raw` is an obviously dangerous, system-wide Defender path exclusion.
-///
-/// Matches ONLY:
-/// - Global wildcards (`*`, `*.*`, `*\`, `\*`, `?:`, `?:\`, `?:\*`)
-/// - Whole drive roots (`C:`, `C:\`, `C:\*`, `D:\`, ...)
-/// - Top-level system/user roots (`<Drive>:\Windows`, `<Drive>:\Users`,
-///   `<Drive>:\ProgramData`, plus `%SystemRoot%`, `%windir%`, `%ProgramData%`,
-///   `%ALLUSERSPROFILE%`, `%SystemDrive%\Windows|Users|ProgramData`, with
-///   optional trailing `\` or `\*`).
-///
-/// Normal project, game, or user subfolders (`C:\Users\Alice\Projects`,
-/// `C:\ProgramData\MyApp`, `D:\Games`) are NEVER matched.
+/// Matches only global wildcards, drive roots, or top-level Windows/Users/ProgramData roots.
 pub fn is_broad_exclusion_path(raw: &str) -> bool {
     let cleaned = raw.trim().trim_matches('"').trim().replace('/', "\\");
     if cleaned.is_empty() {
         return false;
     }
-
-    let without_wildcard = cleaned
+    let base = cleaned
         .strip_suffix(r"\*")
         .unwrap_or(&cleaned)
         .trim_end_matches('\\');
-
-    if matches!(without_wildcard, "" | "*" | "*.*" | "?" | "?:") {
+    if matches!(base, "" | "*" | "*.*" | "?" | "?:") {
         return true;
     }
-
-    let bytes = without_wildcard.as_bytes();
-    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    let b = base.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         return true;
     }
-
-    let lower = without_wildcard.to_ascii_lowercase();
+    let lower = base.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "%systemdrive%" | "%systemroot%" | "%windir%" | "%programdata%" | "%allusersprofile%"
     ) {
         return true;
     }
-
-    let rest = if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\'
-    {
+    let rest = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
         Some(&lower[3..])
     } else {
         lower.strip_prefix(r"%systemdrive%\")
     };
-
     matches!(rest, Some("windows" | "users" | "programdata"))
 }
 
-/// High-risk executable/script file extensions that should never be excluded
-/// globally from antivirus scanning.
 const DANGEROUS_GLOBAL_EXTENSIONS: &[&str] = &["exe", "dll", "ps1", "bat", "cmd", "vbs", "scr"];
 
-/// Whether `raw` is a dangerous global Defender extension exclusion (`*`, `.exe`,
-/// `.dll`, `.ps1`, `.bat`, `.cmd`, `.vbs`, `.scr`).
 pub fn is_broad_exclusion_extension(raw: &str) -> bool {
     let cleaned = raw.trim().trim_matches('"').trim();
     if cleaned.is_empty() {
@@ -320,28 +345,19 @@ pub fn is_broad_exclusion_extension(raw: &str) -> bool {
     DANGEROUS_GLOBAL_EXTENSIONS.contains(&ext.as_str())
 }
 
-/// Filter `exclusions` down to only the obviously dangerous broad entries,
-/// deduplicating case-insensitively while preserving order.
+fn dedup_matching(items: &[String], pred: fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in items {
+        if pred(s) && !out.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
 pub fn broad_defender_exclusions(exclusions: &DefenderExclusions) -> BroadDefenderExclusions {
-    let mut paths: Vec<String> = Vec::new();
-    for p in &exclusions.paths {
-        if is_broad_exclusion_path(p)
-            && !paths
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(p))
-        {
-            paths.push(p.clone());
-        }
+    BroadDefenderExclusions {
+        paths: dedup_matching(&exclusions.paths, is_broad_exclusion_path),
+        extensions: dedup_matching(&exclusions.extensions, is_broad_exclusion_extension),
     }
-    let mut extensions: Vec<String> = Vec::new();
-    for e in &exclusions.extensions {
-        if is_broad_exclusion_extension(e)
-            && !extensions
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(e))
-        {
-            extensions.push(e.clone());
-        }
-    }
-    BroadDefenderExclusions { paths, extensions }
 }

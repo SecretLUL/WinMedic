@@ -1,19 +1,11 @@
-//! Shell, core tool locks, and orphaned Image File Execution Options (IFEO)
-//! `Debugger` entries.
-//!
-//! Pure `Winlogon\Shell` and tool/privacy policy rules live in
-//! [`crate::modules::windows_rules`]. This module retains online IFEO
-//! `Debugger` target probing and re-exports the shared rules for `tweaks`.
+//! Shell, core tool locks, and orphaned IFEO `Debugger` probes.
 
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::registry_startup::{
     CandidateParseConfig, IMPLICIT_EXECUTABLE_EXTENSIONS, PROGRAM_EXTENSIONS,
     all_candidates_missing, is_executable_gone, parse_command_candidates,
 };
 use crate::modules::windows_rules::expand_system_root;
-pub(super) use crate::modules::windows_rules::policies::{
-    APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
-    HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY, disable_regedit_policy_hit,
-};
 pub use crate::modules::windows_rules::policies::{
     POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
     POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, tool_and_privacy_policy_hits,
@@ -22,18 +14,19 @@ pub(super) use crate::modules::windows_rules::winlogon::WINLOGON_KEY;
 use crate::modules::windows_rules::winlogon::{
     WinlogonTarget, is_default_winlogon_shell as shared_is_default_winlogon_shell,
 };
+use crate::modules::{ModuleConfig, Unchecked};
 use crate::utils::pnp::slug;
+use crate::utils::registry::{BackupSpec, RegData, RegView, SafeRegistry};
 use crate::utils::system_info::on_fixed_drive;
 use std::path::{Path, PathBuf};
+
+pub(super) const SHELL_TOOLS_NOT_CHECKED: &str = "Shell and tool locks (IFEO / Winlogon) were not checked: their registry keys could not be read.";
 
 pub(super) const IFEO_BASE_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 pub const IFEO_ID_PREFIX: &str = "tweak_ifeo_";
-
 pub const WINLOGON_SHELL_ID: &str = "tweak_winlogon_shell";
 
-/// Core Windows tools whose IFEO `Debugger` hijack breaks troubleshooting or
-/// the desktop itself when the target executable is missing.
 pub(super) const IFEO_CORE_TOOLS: &[&str] = &[
     "taskmgr.exe",
     "cmd.exe",
@@ -55,14 +48,10 @@ pub fn ifeo_tool_for_issue(issue_id: &str) -> Option<&'static str> {
     IFEO_CORE_TOOLS
         .iter()
         .copied()
-        .find(|tool| ifeo_issue_id(tool) == issue_id)
+        .find(|t| ifeo_issue_id(t) == issue_id)
 }
 
-/// Return the missing target path if `debugger_value` is an orphaned IFEO
-/// `Debugger` pointing to an absolute path on a fixed drive that no longer
-/// exists. Returns `None` if the target exists, is empty, uses unknown
-/// environment variables, lives on a non-fixed/network drive, or is a bare
-/// command name resolved via `PATH`.
+/// Returns the missing fixed-drive target, or `None` for existing/remote/env-var/bare commands.
 pub fn orphaned_debugger_target(
     debugger_value: &str,
     windows_root: &Path,
@@ -76,41 +65,207 @@ pub fn orphaned_debugger_target(
         },
         |s| expand_system_root(s, windows_root),
     )?;
-    // Unknown environment variables anywhere in the candidate path(s) cannot be
-    // resolved reliably from an elevated session; fail safe rather than
-    // producing a false positive (checking all candidates catches `%VAR%` after
-    // spaces in unquoted paths such as `C:\Program Files\%MYAPP%\tool.exe`).
+    // Fail safe if any candidate still contains an unexpanded `%VAR%`.
     if parsed
         .candidates
         .iter()
-        .any(|candidate| candidate.to_string_lossy().contains('%'))
+        .any(|c| c.to_string_lossy().contains('%'))
+        || !parsed.primary.is_absolute()
+        || !on_fixed_drive(&parsed.primary, drive_type)
     {
-        return None;
-    }
-    if !parsed.primary.is_absolute() || !on_fixed_drive(&parsed.primary, drive_type) {
         return None;
     }
     all_candidates_missing(&parsed.candidates, is_executable_gone).then_some(parsed.primary)
 }
 
-/// Whether `shell_value` is Windows' standard `explorer.exe` desktop shell.
 pub fn is_default_winlogon_shell(shell_value: &str, windows_root: &Path) -> bool {
     shared_is_default_winlogon_shell(shell_value, WinlogonTarget::Online { windows_root })
 }
 
-/// Classify a non-default `Winlogon\Shell` value: returns `true` when it is
-/// empty or points to a missing executable on a fixed drive (desktop cannot
-/// load at all).
 pub fn is_winlogon_shell_missing_target(
     shell_value: &str,
     windows_root: &Path,
     drive_type: &dyn Fn(char) -> u32,
 ) -> bool {
     let trimmed = shell_value.trim();
-    if trimmed.is_empty() {
-        return true;
+    trimmed.is_empty() || orphaned_debugger_target(trimmed, windows_root, drive_type).is_some()
+}
+
+pub(super) async fn scan(
+    safe: &SafeRegistry,
+    cfg: &ModuleConfig,
+    win: &Path,
+    drive_type: &(dyn Fn(char) -> u32 + Sync),
+    not_checked: &Unchecked,
+) -> Vec<Issue> {
+    let (mut issues, mut err) = (Vec::new(), false);
+    for tool in IFEO_CORE_TOOLS {
+        let key = ifeo_key(tool);
+        match safe.read_value(&key, "Debugger", RegView::Default).await {
+            Ok(Some(v)) => {
+                if let Some(missing) = orphaned_debugger_target(&v.data, win, drive_type) {
+                    let mut steps = Vec::new();
+                    if cfg.auto_backup_registry {
+                        steps.push(format!("Back up Debugger of {key} to the registry backups"));
+                    }
+                    steps.extend([
+                        format!("reg delete \"{key}\" /v Debugger /f"),
+                        "Read Debugger back and confirm it is gone".into(),
+                    ]);
+                    issues.push(
+                        super::tweak_issue(
+                            ifeo_issue_id(tool),
+                            format!("Orphaned IFEO debugger blocks '{tool}'"),
+                            if tool.eq_ignore_ascii_case("explorer.exe") {
+                                Severity::Critical
+                            } else {
+                                Severity::Warning
+                            },
+                            RiskScore::Medium,
+                            format!(
+                                "Image File Execution Options redirects '{tool}' to '{}', which no longer exists.",
+                                missing.display()
+                            ),
+                            format!("{key}\\Debugger = {}\nMissing target: {}", v.data, missing.display()),
+                            format!("Back up and remove the orphaned Debugger value for '{tool}'"),
+                            steps,
+                        )
+                        .with_benefit(RepairBenefit::WindowsParts),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(_) => err = true,
+        }
     }
-    orphaned_debugger_target(trimmed, windows_root, drive_type).is_some()
+    match safe
+        .read_value(WINLOGON_KEY, "Shell", RegView::Default)
+        .await
+    {
+        Ok(Some(v)) if !is_default_winlogon_shell(&v.data, win) => {
+            let missing = is_winlogon_shell_missing_target(&v.data, win, drive_type);
+            let mut steps = Vec::new();
+            if cfg.auto_backup_registry {
+                steps.push(format!(
+                    "Back up Shell of {WINLOGON_KEY} to the registry backups"
+                ));
+            }
+            steps.extend([
+                format!("reg add \"{WINLOGON_KEY}\" /v Shell /t REG_SZ /d explorer.exe /f"),
+                "Read Winlogon\\Shell back and confirm it is explorer.exe".into(),
+                "Sign out or restart Windows".into(),
+            ]);
+            let mut i = super::tweak_issue(
+                WINLOGON_SHELL_ID,
+                "Windows desktop shell (Winlogon\\Shell) is modified",
+                if missing { Severity::Critical } else { Severity::Warning },
+                RiskScore::High,
+                format!(
+                    "Winlogon\\Shell is set to '{}' instead of 'explorer.exe'{}.",
+                    v.data.trim(),
+                    if missing { ", and that target is missing or empty" } else { "; leave unticked if intentional" }
+                ),
+                format!("{WINLOGON_KEY}\\Shell = {}", v.data),
+                "Restore Winlogon\\Shell to explorer.exe after backing up the current value and restart Windows",
+                steps,
+            )
+            .with_requires_reboot(true)
+            .with_benefit(RepairBenefit::WindowsParts);
+            i.is_selected = false;
+            issues.push(i);
+        }
+        Ok(_) => {}
+        Err(_) => err = true,
+    }
+    if err {
+        not_checked.push(SHELL_TOOLS_NOT_CHECKED);
+    }
+    issues
+}
+
+pub(super) async fn fix_ifeo(
+    issue_id: &str,
+    safe: &SafeRegistry,
+    cfg: &ModuleConfig,
+    win: &Path,
+    drive_type: &(dyn Fn(char) -> u32 + Sync),
+) -> Result<String, String> {
+    let tool = ifeo_tool_for_issue(issue_id)
+        .ok_or_else(|| format!("Unknown IFEO issue id: {issue_id}"))?;
+    let key = ifeo_key(tool);
+    let Some(cur) = safe
+        .read_value(&key, "Debugger", RegView::Default)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(format!(
+            "The IFEO Debugger value for '{tool}' is already gone."
+        ));
+    };
+    if orphaned_debugger_target(&cur.data, win, drive_type).is_none() {
+        return Err(format!(
+            "The IFEO Debugger for '{tool}' ('{}') points to an existing or non-local target. Nothing was changed.",
+            cur.data
+        ));
+    }
+    safe.delete_value_verified(
+        &key,
+        "Debugger",
+        RegView::Default,
+        Some(BackupSpec::value(
+            &key,
+            "Debugger",
+            RegView::Default,
+            format!("Before removing orphaned IFEO Debugger for '{tool}'"),
+        )),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Removed orphaned IFEO Debugger value for '{tool}'.{}",
+        super::backup_note(
+            cfg.auto_backup_registry,
+            " A registry backup was taken first."
+        )
+    ))
+}
+
+pub(super) async fn fix_winlogon_shell(
+    safe: &SafeRegistry,
+    cfg: &ModuleConfig,
+    win: &Path,
+) -> Result<String, String> {
+    let Some(cur) = safe
+        .read_value(WINLOGON_KEY, "Shell", RegView::Default)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok("Winlogon\\Shell is not overridden - nothing to change.".into());
+    };
+    if is_default_winlogon_shell(&cur.data, win) {
+        return Ok("Winlogon\\Shell already points to explorer.exe - nothing to change.".into());
+    }
+    safe.set_value_verified(
+        WINLOGON_KEY,
+        "Shell",
+        &RegData::Sz("explorer.exe".into()),
+        RegView::Default,
+        Some(BackupSpec::value(
+            WINLOGON_KEY,
+            "Shell",
+            RegView::Default,
+            "Before restoring Winlogon\\Shell to explorer.exe",
+        )),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Restored Winlogon\\Shell to explorer.exe. Restart Windows.{}",
+        super::backup_note(
+            cfg.auto_backup_registry,
+            " Its old value is in the registry backups."
+        )
+    ))
 }
 
 #[cfg(test)]
@@ -120,129 +275,54 @@ mod tests {
     use crate::utils::test_tmp::TempDir;
 
     #[test]
-    fn unquoted_orphaned_debugger_and_winlogon_shell_ignore_existing_dir_prefixes() {
-        let dir = TempDir::new("shell_tools_dir_prefix");
-        let win_root = dir.create_dir("Windows");
-        // Mirrors `C:\Program Files` existing as a directory alongside
-        // `C:\Program Files (x86)\OldApp\old.exe`.
-        let _prefix_dir = dir.create_dir("Program Files");
-        let present_dir = dir.create_dir(r"Program Files (x86)\PresentApp");
-        let present_exe = present_dir.join("app.exe");
-        std::fs::write(&present_exe, b"MZ").unwrap();
-
-        let missing_exe = dir.join(r"Program Files (x86)\OldApp\old.exe");
+    fn ifeo_and_shell_respect_prefix_exes_and_env_var_failsafe() {
+        let dir = TempDir::new("shell_tools");
+        let win = dir.create_dir("Windows");
+        let _pfx = dir.create_dir("Program Files");
+        let present = dir
+            .create_dir(r"Program Files (x86)\PresentApp")
+            .join("app.exe");
+        std::fs::write(&present, b"MZ").unwrap();
+        let missing = dir.join(r"Program Files (x86)\OldApp\old.exe");
         let fixed = |_: char| DRIVE_FIXED;
-
-        let missing_cmd = format!("{} --tray", missing_exe.display());
-        let present_cmd = format!("{} --tray", present_exe.display());
-
-        assert_eq!(
-            orphaned_debugger_target(&missing_cmd, &win_root, &fixed),
-            Some(missing_exe.clone()),
-            "existing directory prefix must not hide an orphaned unquoted IFEO debugger"
+        let (mc, pc) = (
+            format!("{} --tray", missing.display()),
+            format!("{} --tray", present.display()),
         );
+        assert_eq!(orphaned_debugger_target(&mc, &win, &fixed), Some(missing));
+        assert!(is_winlogon_shell_missing_target(&mc, &win, &fixed));
+        assert_eq!(orphaned_debugger_target(&pc, &win, &fixed), None);
+        assert!(!is_winlogon_shell_missing_target(&pc, &win, &fixed));
+
+        let root = dir.path().display();
+        for cmd in [
+            format!(r"{root}\Program Files\%CUSTOM%\dbg.exe"),
+            format!(r"{root}\Program Files (x86)\Tools\%LOCALAPPDATA%\shell.exe --min"),
+            r"%SystemRoot%\System32\%CUSTOM%\missing.exe".into(),
+            r"%LOCALAPPDATA%\My App\missing.exe".into(),
+            format!(r#""{root}\Program Files\%CUSTOM%\dbg.exe" /t"#),
+        ] {
+            assert!(
+                orphaned_debugger_target(&cmd, &win, &fixed).is_none()
+                    && !is_winlogon_shell_missing_target(&cmd, &win, &fixed),
+                "{cmd}"
+            );
+        }
+
+        let mq = dir.join(r"Program Files\OldApp\missing.exe");
+        assert_eq!(
+            orphaned_debugger_target(&format!(r#""{}" %1"#, mq.display()), &win, &fixed),
+            Some(mq)
+        );
+        assert_eq!(
+            orphaned_debugger_target(r"%SystemRoot%\System32\missing_dbg.exe", &win, &fixed),
+            Some(win.join(r"System32\missing_dbg.exe"))
+        );
+
+        std::fs::write(dir.join("Program Files.exe"), b"MZ").unwrap();
         assert!(
-            is_winlogon_shell_missing_target(&missing_cmd, &win_root, &fixed),
-            "existing directory prefix must not hide a missing unquoted Winlogon\\Shell"
-        );
-
-        assert_eq!(
-            orphaned_debugger_target(&present_cmd, &win_root, &fixed),
-            None,
-            "existing unquoted executable under Program Files (x86) must not be flagged"
-        );
-        assert!(
-            !is_winlogon_shell_missing_target(&present_cmd, &win_root, &fixed),
-            "existing unquoted Winlogon\\Shell must not be treated as missing"
-        );
-
-        // If an actual file exists at a CreateProcessW space prefix (e.g.
-        // `Program Files.exe`), Windows would execute it, so it is NOT orphaned.
-        let prefix_exe = dir.join("Program Files.exe");
-        std::fs::write(&prefix_exe, b"MZ").unwrap();
-        assert_eq!(
-            orphaned_debugger_target(&missing_cmd, &win_root, &fixed),
-            None,
-            "an existing executable file at a space-separated prefix must prevent false orphan detection"
-        );
-        assert!(
-            !is_winlogon_shell_missing_target(&missing_cmd, &win_root, &fixed),
-            "an existing executable file at a space-separated prefix must prevent missing-shell classification"
-        );
-    }
-
-    #[test]
-    fn env_var_failsafe_applies_to_entire_unquoted_path_not_only_first_candidate() {
-        let dir = TempDir::new("shell_tools_env_var");
-        let win_root = dir.create_dir("Windows");
-        let _prefix_dir = dir.create_dir("Program Files");
-        let fixed = |_: char| DRIVE_FIXED;
-
-        let unquoted_mid_var = format!(
-            r"{}\Program Files\%CUSTOM_APP%\debugger.exe",
-            dir.path().display()
-        );
-        assert_eq!(
-            orphaned_debugger_target(&unquoted_mid_var, &win_root, &fixed),
-            None,
-            "unquoted path with %VAR% after spaces must fail safe"
-        );
-        assert!(
-            !is_winlogon_shell_missing_target(&unquoted_mid_var, &win_root, &fixed),
-            "unquoted Winlogon\\Shell with %VAR% after spaces must fail safe"
-        );
-
-        let unquoted_with_args = format!(
-            r"{}\Program Files (x86)\My Tools\%LOCALAPPDATA%\shell.exe --minimized",
-            dir.path().display()
-        );
-        assert_eq!(
-            orphaned_debugger_target(&unquoted_with_args, &win_root, &fixed),
-            None
-        );
-        assert!(!is_winlogon_shell_missing_target(
-            &unquoted_with_args,
-            &win_root,
-            &fixed
-        ));
-
-        assert_eq!(
-            orphaned_debugger_target(
-                r"%SystemRoot%\System32\%CUSTOM%\missing.exe",
-                &win_root,
-                &fixed
-            ),
-            None
-        );
-        assert_eq!(
-            orphaned_debugger_target(r"%LOCALAPPDATA%\My App\missing.exe", &win_root, &fixed),
-            None
-        );
-
-        let quoted_var = format!(
-            r#""{}\Program Files\%CUSTOM%\debugger.exe" /t"#,
-            dir.path().display()
-        );
-        assert_eq!(
-            orphaned_debugger_target(&quoted_var, &win_root, &fixed),
-            None
-        );
-
-        let missing_quoted_target = dir.join(r"Program Files\OldApp\missing.exe");
-        let quoted_with_arg_pct = format!(r#""{}" %1"#, missing_quoted_target.display());
-        assert_eq!(
-            orphaned_debugger_target(&quoted_with_arg_pct, &win_root, &fixed),
-            Some(missing_quoted_target)
-        );
-
-        let expected_sysroot_target = win_root.join(r"System32\missing_debugger.exe");
-        assert_eq!(
-            orphaned_debugger_target(
-                r"%SystemRoot%\System32\missing_debugger.exe",
-                &win_root,
-                &fixed
-            ),
-            Some(expected_sysroot_target)
+            orphaned_debugger_target(&mc, &win, &fixed).is_none()
+                && !is_winlogon_shell_missing_target(&mc, &win, &fixed)
         );
     }
 }

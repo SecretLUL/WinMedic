@@ -1,23 +1,4 @@
 //! Windows Search Index (`Windows.edb`) health diagnostics and opt-in rebuild.
-//!
-//! Detects Jet/ESE database corruption logged by `ESENT` (Application log
-//! Events `454`, `467`, `474`, `490` referencing `Windows.edb` or
-//! `SearchIndexer`) as well as recurring `Windows Search Service` error events
-//! (`Level=1` or `Level=2`). All event queries use language-neutral XML
-//! (`wevtutil qe ... /f:xml`).
-//!
-//! If the `WSearch` service is intentionally disabled (or absent on the current
-//! Windows edition), this module stays silent because disabled services are
-//! handled by `tweaks`.
-//!
-//! The opt-in repair (`RiskScore::High`, unselected by default) triggers a
-//! clean Windows Search index rebuild by stopping `WSearch`, creating an
-//! HKLM-anchored registry backup of
-//! `HKLM\SOFTWARE\Microsoft\Windows Search\SetupCompletedSuccessfully`, writing
-//! `SetupCompletedSuccessfully = 0` (`REG_DWORD`), reading the value back, and
-//! starting `WSearch` again. If any step fails after `WSearch` has been
-//! stopped, `WSearch` is always started back up inline before returning an
-//! error.
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::modules::{
@@ -28,7 +9,8 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
 use crate::utils::registry::{
-    BackupSpec, RegData, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+    BackupSpec, InMemoryRegistryStore, RegData, RegView, RegistryStore, SafeRegistry,
+    WindowsRegistryStore,
 };
 use crate::utils::service::{
     self, RestartOutcome, SERVICE_DISABLED, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
@@ -42,119 +24,60 @@ use tokio::sync::mpsc::Sender;
 
 pub const SEARCH_INDEX_CORRUPT_ID: &str = "search_index_corrupt";
 pub const WSEARCH_SERVICE: &str = "WSearch";
-
-/// Registry key storing the Windows Search setup/index completion flag.
 pub const WINDOWS_SEARCH_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows Search";
-
-/// `REG_DWORD` value set to `0` to trigger a clean `Windows.edb` rebuild when
-/// `WSearch` restarts.
 pub const SETUP_COMPLETED_VALUE: &str = "SetupCompletedSuccessfully";
-
-/// Application event-log provider for ESE/Jet database engine events.
 pub const ESENT_PROVIDER: &str = "ESENT";
-
-/// Application event-log XML `Provider/@Name` for Windows Search Service events.
-///
-/// Event Viewer displays `EventSourceName="Windows Search Service"`, whereas
-/// the XML `<Provider Name='Microsoft-Windows-Search' .../>` attribute used by
-/// `wevtutil` XPath queries and `EventRecord::provider` is
-/// `"Microsoft-Windows-Search"`.
 pub const WSEARCH_EVENT_PROVIDER: &str = "Microsoft-Windows-Search";
-
-/// ESENT database corruption / recovery failure Event IDs for `Windows.edb`:
-/// - `454`: Database recovery / restore failed with unexpected error
-/// - `467`: Database corruption detected
-/// - `474`: Database page read verification failed (checksum/page corruption)
-/// - `490`: Attempt to open database file failed
 pub const ESENT_CORRUPTION_EVENT_IDS: [u32; 4] = [454, 467, 474, 490];
-
 pub const SEARCH_LOOKBACK_DAYS: u64 = 14;
 const SEARCH_EVENT_LIMIT: usize = 50;
-
-/// Minimum recurring `Windows Search Service` Level 1/2 errors within the
-/// lookback window required to raise a finding on their own (a single isolated
-/// error on shutdown or boot is ignored).
 pub const SEARCH_SERVICE_ERROR_MIN_EVENTS: usize = 3;
-
-/// `Microsoft-Windows-Search` Application log Event IDs emitted when Windows
-/// Search removes, resets, or creates the search index (verified against the
-/// `Microsoft-Windows-Search` manifest / `tquery.dll` on Windows 11):
-/// - `1004` (`0x400003EC`, Info): creating the new search index
-/// - `1005` (`0x400003ED`, Info): successfully created the new search index
-/// - `1008` (`0x800003F0`, Warning): starting up and removing the old search index
-/// - `1010` (`0x400003F2`, Info): successfully removed the old search index
-/// - `3041` (`0x40000BE1`, Info): resetting the index
-///
-/// Event `1009` (`0xC00003F1`) is intentionally excluded: in the Windows
-/// Search manifest it is a Level-2 Error ("An exception occurred in %2"),
-/// not an index reset event.
+/// Non-error index reset/creation events; `1009` is excluded because it is a Level-2 Error.
 pub const WSEARCH_REBUILD_EVENT_IDS: [u32; 5] = [1004, 1005, 1008, 1010, 3041];
-
-/// Registry value under `HKLM\SOFTWARE\WinMedic` storing the UTC RFC 3339
-/// timestamp of the last WinMedic-triggered search index rebuild.
 #[cfg(windows)]
-const REBUILD_TIMESTAMP_VALUE: &str = "SearchIndexRebuiltAt";
+const REBUILD_TS_VALUE: &str = "SearchIndexRebuiltAt";
 
-/// Injectable probe returning the creation time of `Windows.edb`, if known.
 pub type EdbCreatedProbe = Arc<dyn Fn() -> Option<DateTime<Utc>> + Send + Sync>;
-
-/// Injectable UTC clock for deterministic rebuild timestamp recording in tests.
 pub type SearchClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
-const WSEARCH_SERVICE_NOT_CHECKED: &str =
+const WSEARCH_NC: &str =
     "Windows Search Index was not checked: the WSearch service start type could not be read.";
-const ESENT_NOT_CHECKED: &str = "Windows Search database corruption events (ESENT) were not checked: the Application event log could not be read.";
-const WSEARCH_EVENTS_NOT_CHECKED: &str = "Windows Search Service error events were not checked: the Application event log could not be read.";
+const ESENT_NC: &str = "Windows Search database corruption events (ESENT) were not checked: the Application event log could not be read.";
+const WSEARCH_ERR_NC: &str = "Windows Search Service error events were not checked: the Application event log could not be read.";
 
-/// `wevtutil` arguments for ESENT database corruption events (`454`, `467`,
-/// `474`, `490`) in the Application log over the last [`SEARCH_LOOKBACK_DAYS`]
-/// days, returned as language-neutral XML.
+fn app_query(xpath: &str, max: usize) -> Vec<String> {
+    let ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
+    event_query(
+        "Application",
+        &format!("{xpath} and TimeCreated[timediff(@SystemTime) <= {ms}]"),
+        max,
+    )
+}
 pub fn esent_corruption_query() -> Vec<String> {
-    let lookback_ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
-    event_query(
-        "Application",
+    app_query(
         &format!(
-            "Provider[@Name='{ESENT_PROVIDER}'] and (EventID=454 or EventID=467 or EventID=474 or EventID=490) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
+            "Provider[@Name='{ESENT_PROVIDER}'] and (EventID=454 or EventID=467 or EventID=474 or EventID=490)"
         ),
         SEARCH_EVENT_LIMIT,
     )
 }
-
-/// `wevtutil` arguments for `Windows Search Service` Critical/Error events
-/// (`Level=1` or `Level=2`) in the Application log over the last
-/// [`SEARCH_LOOKBACK_DAYS`] days, returned as language-neutral XML.
 pub fn wsearch_errors_query() -> Vec<String> {
-    let lookback_ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
-    event_query(
-        "Application",
-        &format!(
-            "Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and (Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
-        ),
+    app_query(
+        &format!("Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and (Level=1 or Level=2)"),
         SEARCH_EVENT_LIMIT,
     )
 }
-
-/// `wevtutil` arguments for `Windows Search Service` index creation/removal/reset
-/// events ([`WSEARCH_REBUILD_EVENT_IDS`]) in the Application log over the last
-/// [`SEARCH_LOOKBACK_DAYS`] days, used to establish a post-rebuild cutoff.
 pub fn wsearch_rebuild_query() -> Vec<String> {
-    let lookback_ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
-    let id_filter = WSEARCH_REBUILD_EVENT_IDS
+    let ids = WSEARCH_REBUILD_EVENT_IDS
         .iter()
         .map(|id| format!("EventID={id}"))
         .collect::<Vec<_>>()
         .join(" or ");
-    event_query(
-        "Application",
-        &format!(
-            "Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and ({id_filter}) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
-        ),
+    app_query(
+        &format!("Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and ({ids})"),
         10,
     )
 }
-
-/// Return the newest timestamp among non-error `Microsoft-Windows-Search` index
-/// creation/removal/reset events ([`WSEARCH_REBUILD_EVENT_IDS`]).
 pub fn latest_wsearch_rebuild_event(events: &[EventRecord]) -> Option<DateTime<Utc>> {
     events
         .iter()
@@ -166,56 +89,47 @@ pub fn latest_wsearch_rebuild_event(events: &[EventRecord]) -> Option<DateTime<U
         .filter_map(logged_at)
         .max()
 }
-
-/// Keep only events logged strictly after `cutoff` (preserving events whose
-/// timestamp could not be parsed so untimed errors are never silently dropped).
+/// Keeps events logged strictly after `cutoff`, retaining untimed events.
 pub fn filter_events_after_cutoff(
     events: Vec<EventRecord>,
     cutoff: Option<DateTime<Utc>>,
 ) -> Vec<EventRecord> {
-    let Some(cutoff) = cutoff else {
-        return events;
-    };
-    events
-        .into_iter()
-        .filter(|ev| logged_at(ev).is_none_or(|ts| ts > cutoff))
-        .collect()
+    match cutoff {
+        Some(c) => events
+            .into_iter()
+            .filter(|ev| logged_at(ev).is_none_or(|ts| ts > c))
+            .collect(),
+        None => events,
+    }
 }
 
-fn default_windows_search_app_dir(data_dir: Option<&str>) -> PathBuf {
-    let program_data = crate::utils::known_folders::program_data()
+fn default_app_dir(data_dir: Option<&str>) -> PathBuf {
+    let pd = crate::utils::known_folders::program_data()
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     let base = data_dir
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|raw| {
-            let trimmed = raw.trim_end_matches(['\\', '/']);
-            if !trimmed.contains('%') {
-                return Some(PathBuf::from(trimmed));
+            let t = raw.trim_end_matches(['\\', '/']);
+            if !t.contains('%') {
+                return Some(PathBuf::from(t));
             }
-            let prefix = "%programdata%";
-            if trimmed
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-            {
-                let rest = trimmed[prefix.len()..].trim_start_matches(['\\', '/']);
-                if !rest.contains('%') {
-                    return Some(program_data.join(rest));
-                }
-            }
-            None
+            let rest = t
+                .get(.."%programdata%".len())
+                .filter(|h| h.eq_ignore_ascii_case("%programdata%"))?;
+            let tail = t[rest.len()..].trim_start_matches(['\\', '/']);
+            (!tail.contains('%')).then(|| pd.join(tail))
         })
-        .unwrap_or_else(|| program_data.join(r"Microsoft\Search\Data"));
+        .unwrap_or_else(|| pd.join(r"Microsoft\Search\Data"));
     base.join(r"Applications\Windows")
 }
 
-fn windows_edb_created_at(app_dir: &Path) -> Option<DateTime<Utc>> {
-    // Check both legacy ESENT (Windows.edb) and Windows 11 SQLite (Windows.db)
-    // catalog files and take the newest creation timestamp.
+fn edb_created_at(app_dir: &Path) -> Option<DateTime<Utc>> {
+    // Check both legacy ESENT (Windows.edb) and Windows 11 SQLite (Windows.db).
     ["Windows.edb", "Windows.db"]
         .into_iter()
-        .filter_map(|name| {
-            std::fs::metadata(app_dir.join(name))
+        .filter_map(|n| {
+            std::fs::metadata(app_dir.join(n))
                 .ok()?
                 .created()
                 .ok()
@@ -224,146 +138,97 @@ fn windows_edb_created_at(app_dir: &Path) -> Option<DateTime<Utc>> {
         .max()
 }
 
-/// Whether an ESENT `EventRecord` is one of the corruption IDs (`454`, `467`,
-/// `474`, `490`) AND references `Windows.edb` or `SearchIndexer` in its
-/// `EventData` payloads.
-///
-/// Unrelated ESENT databases (such as `DataStore.edb`, `srudb.dat`, or
-/// `WebCacheV01.dat`) are filtered out so they never trigger a Windows Search
-/// index rebuild.
-pub fn is_search_esent_corruption(event: &EventRecord) -> bool {
-    if !event.provider.eq_ignore_ascii_case(ESENT_PROVIDER)
-        || !ESENT_CORRUPTION_EVENT_IDS.contains(&event.event_id)
-    {
-        return false;
-    }
-    event.data.iter().any(|(_, value)| {
-        let lower = value.to_ascii_lowercase();
-        lower.contains("windows.edb") || lower.contains("searchindexer")
-    })
+/// Filters out unrelated ESENT databases (e.g. `DataStore.edb`, `srudb.dat`).
+pub fn is_search_esent_corruption(e: &EventRecord) -> bool {
+    e.provider.eq_ignore_ascii_case(ESENT_PROVIDER)
+        && ESENT_CORRUPTION_EVENT_IDS.contains(&e.event_id)
+        && e.data.iter().any(|(_, v)| {
+            let l = v.to_ascii_lowercase();
+            l.contains("windows.edb") || l.contains("searchindexer")
+        })
 }
-
-/// Whether an `EventRecord` is a Critical or Error (`Level` 1 or 2) event from
-/// `Windows Search Service`.
-pub fn is_wsearch_service_error(event: &EventRecord) -> bool {
-    event.provider.eq_ignore_ascii_case(WSEARCH_EVENT_PROVIDER)
-        && matches!(event.level, Some(1 | 2))
+pub fn is_wsearch_service_error(e: &EventRecord) -> bool {
+    e.provider.eq_ignore_ascii_case(WSEARCH_EVENT_PROVIDER) && matches!(e.level, Some(1 | 2))
 }
-
-pub fn filter_search_esent_events(events: &[EventRecord]) -> Vec<EventRecord> {
-    events
-        .iter()
+pub fn filter_search_esent_events(ev: &[EventRecord]) -> Vec<EventRecord> {
+    ev.iter()
         .filter(|e| is_search_esent_corruption(e))
         .cloned()
         .collect()
 }
-
-pub fn filter_wsearch_error_events(events: &[EventRecord]) -> Vec<EventRecord> {
-    events
-        .iter()
+pub fn filter_wsearch_error_events(ev: &[EventRecord]) -> Vec<EventRecord> {
+    ev.iter()
         .filter(|e| is_wsearch_service_error(e))
         .cloned()
         .collect()
 }
 
-/// Build the opt-in [`Issue`] when Windows Search database corruption or
-/// recurring service errors are detected, or `None` when evidence is below
-/// threshold.
 pub fn search_index_finding(
-    module_id: &str,
-    esent_events: &[EventRecord],
-    service_errors: &[EventRecord],
-    auto_backup_registry: bool,
+    mod_id: &str,
+    esent: &[EventRecord],
+    svc_err: &[EventRecord],
+    auto_backup: bool,
 ) -> Option<Issue> {
-    let has_esent_corruption = !esent_events.is_empty();
-    let has_recurring_errors = service_errors.len() >= SEARCH_SERVICE_ERROR_MIN_EVENTS;
-    if !has_esent_corruption && !has_recurring_errors {
+    let has_esent = !esent.is_empty();
+    if !has_esent && svc_err.len() < SEARCH_SERVICE_ERROR_MIN_EVENTS {
         return None;
     }
-
-    let (severity, title, description) = if has_esent_corruption {
+    let (sev, title, desc) = if has_esent {
         (
             Severity::Critical,
             format!(
                 "Windows Search database (Windows.edb) corruption detected ({} ESENT event(s))",
-                esent_events.len()
+                esent.len()
             ),
-            "Windows logged ESENT Jet database corruption errors for SearchIndexer / Windows.edb in the Application log. A corrupted search index causes missing or broken Start menu, Explorer, and Outlook search results and high background CPU/disk usage. Rebuilding the index triggers Windows Search to recreate Windows.edb cleanly in the background.".to_string(),
+            "Windows logged ESENT Jet database corruption errors for SearchIndexer / Windows.edb in the Application log. A corrupted search index causes missing or broken Start menu, Explorer, and Outlook search results and high background CPU/disk usage. Rebuilding the index triggers Windows Search to recreate Windows.edb cleanly in the background.",
         )
     } else {
         (
             Severity::Warning,
             format!(
                 "Recurring Windows Search Service errors ({} errors in the last {SEARCH_LOOKBACK_DAYS} days)",
-                service_errors.len()
+                svc_err.len()
             ),
-            "Windows Search Service logged recurring Critical/Error events in the Application log. Persistent indexer failures often indicate a damaged Windows.edb catalog that can be resolved by triggering a clean index rebuild.".to_string(),
+            "Windows Search Service logged recurring Critical/Error events in the Application log. Persistent indexer failures often indicate a damaged Windows.edb catalog that can be resolved by triggering a clean index rebuild.",
         )
     };
-
     let mut details = Vec::new();
-    if has_esent_corruption {
+    if has_esent {
         let mut by_id: BTreeMap<u32, usize> = BTreeMap::new();
-        for ev in esent_events {
+        for ev in esent {
             *by_id.entry(ev.event_id).or_insert(0) += 1;
         }
-        let breakdown = by_id
+        let bd = by_id
             .iter()
-            .map(|(id, count)| format!("Event {id} x{count}"))
+            .map(|(id, c)| format!("Event {id} x{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        details.push(format!(
-            "ESENT Windows.edb / SearchIndexer events (last {SEARCH_LOOKBACK_DAYS} days): {} ({breakdown})",
-            esent_events.len()
-        ));
-        for ev in esent_events.iter().take(5) {
-            details.push(format!("  {}", ev.summary()));
-        }
+        details.push(format!("ESENT Windows.edb / SearchIndexer events (last {SEARCH_LOOKBACK_DAYS} days): {} ({bd})", esent.len()));
+        details.extend(esent.iter().take(5).map(|ev| format!("  {}", ev.summary())));
     }
-    if !service_errors.is_empty() {
+    if !svc_err.is_empty() {
         details.push(format!(
             "Windows Search Service Level 1/2 errors (last {SEARCH_LOOKBACK_DAYS} days): {}",
-            service_errors.len()
+            svc_err.len()
         ));
-        for ev in service_errors.iter().take(5) {
-            details.push(format!("  {}", ev.summary()));
-        }
+        details.extend(
+            svc_err
+                .iter()
+                .take(5)
+                .map(|ev| format!("  {}", ev.summary())),
+        );
     }
     details.push(format!(
         "Rebuild trigger: {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} = 0 (REG_DWORD)"
     ));
-
-    let mut fix_steps = vec![
-        "Stop the Windows Search service (WSearch) and verify it stopped via sc query".to_string(),
-    ];
-    if auto_backup_registry {
-        fix_steps.push(format!(
-            "Create an HKLM-anchored registry backup of {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE}"
-        ));
+    let mut steps =
+        vec!["Stop the Windows Search service (WSearch) and verify it stopped via sc query".into()];
+    if auto_backup {
+        steps.push(format!("Create an HKLM-anchored registry backup of {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE}"));
     }
-    fix_steps.push(format!(
-        "Set {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} to 0 (REG_DWORD) and read it back"
-    ));
-    fix_steps.push(
-        "Start WSearch again and verify it is running so Windows rebuilds Windows.edb in the background"
-            .to_string(),
-    );
-
-    let mut issue = Issue::new(
-        SEARCH_INDEX_CORRUPT_ID,
-        module_id,
-        title,
-        "Windows Search",
-        severity,
-        RiskScore::High,
-        description,
-        details.join("\n"),
-        "Trigger a clean Windows Search index rebuild (re-indexing runs in the background and may temporarily increase disk/CPU usage)",
-        fix_steps,
-    )
-    .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_pace(RepairPace::Quick)
-    .with_benefit(RepairBenefit::WindowsParts);
+    steps.extend([format!("Set {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} to 0 (REG_DWORD) and read it back"), "Start WSearch again and verify it is running so Windows rebuilds Windows.edb in the background".into()]);
+    let mut issue = Issue::new(SEARCH_INDEX_CORRUPT_ID, mod_id, title, "Windows Search", sev, RiskScore::High, desc, details.join("\n"), "Trigger a clean Windows Search index rebuild (re-indexing runs in the background and may temporarily increase disk/CPU usage)", steps)
+        .with_repair_phase(RepairPhase::PoliciesAndServices).with_pace(RepairPace::Quick).with_benefit(RepairBenefit::WindowsParts);
     issue.is_selected = false;
     Some(issue)
 }
@@ -383,18 +248,15 @@ pub struct SearchIndexModule {
 impl SearchIndexModule {
     pub fn new(config: ModuleConfig) -> Self {
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
-        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
-        Self::with_runner(config, runner).with_registry(registry)
+        let reg: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(reg)
     }
-
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             config,
             runner,
-            registry,
-            backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
+            registry: Arc::new(InMemoryRegistryStore::new()),
+            backup_dir: RegBackupManager::new().backup_dir().into(),
             not_checked: Default::default(),
             edb_created: None,
             clock: Arc::new(Utc::now),
@@ -402,262 +264,222 @@ impl SearchIndexModule {
             rebuild_marker_path: None,
         }
     }
-
-    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
-        self.registry = registry;
+    pub fn with_registry(mut self, r: Arc<dyn RegistryStore>) -> Self {
+        self.registry = r;
         self
     }
-
-    fn safe_registry(&self) -> SafeRegistry {
+    pub fn with_backup_dir(mut self, d: PathBuf) -> Self {
+        self.backup_dir = d;
+        self
+    }
+    pub fn with_edb_created(mut self, p: EdbCreatedProbe) -> Self {
+        self.edb_created = Some(p);
+        self
+    }
+    pub fn with_clock(mut self, c: SearchClock) -> Self {
+        self.clock = c;
+        self
+    }
+    pub fn with_rebuild_marker(mut self, p: PathBuf) -> Self {
+        self.rebuild_marker_path = Some(p);
+        self
+    }
+    fn safe_reg(&self) -> SafeRegistry {
         SafeRegistry::new(Arc::clone(&self.registry))
             .with_backup_dir(self.backup_dir.clone())
             .with_auto_backup(self.config.auto_backup_registry)
     }
 
-    /// For tests: redirect registry backups and anchors to a temporary folder.
-    pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
-        self.backup_dir = dir;
-        self
-    }
-
-    /// For tests: override `Windows.edb` creation-time probing without touching
-    /// host files.
-    pub fn with_edb_created(mut self, probe: EdbCreatedProbe) -> Self {
-        self.edb_created = Some(probe);
-        self
-    }
-
-    /// For tests: override the UTC clock used to timestamp triggered rebuilds.
-    pub fn with_clock(mut self, clock: SearchClock) -> Self {
-        self.clock = clock;
-        self
-    }
-
-    /// For tests: persist and read the post-rebuild timestamp marker at a
-    /// temporary file path instead of the live admin-only HKLM key.
-    pub fn with_rebuild_marker(mut self, path: PathBuf) -> Self {
-        self.rebuild_marker_path = Some(path);
-        self
-    }
-
-    fn record_rebuild_timestamp(&self, when: DateTime<Utc>) {
-        if let Ok(mut guard) = self.last_rebuilt_at.lock() {
-            *guard = (*guard).max(Some(when));
+    fn record_rebuild(&self, when: DateTime<Utc>) {
+        if let Ok(mut g) = self.last_rebuilt_at.lock() {
+            *g = (*g).max(Some(when));
         }
-        if let Some(path) = &self.rebuild_marker_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        if let Some(p) = &self.rebuild_marker_path {
+            if let Some(par) = p.parent() {
+                let _ = std::fs::create_dir_all(par);
             }
-            let _ = std::fs::write(path, when.to_rfc3339());
+            let _ = std::fs::write(p, when.to_rfc3339());
             return;
         }
         #[cfg(windows)]
         if !cfg!(test)
             && self.registry.is_live_host()
-            && let Ok(key) =
+            && let Ok(k) =
                 crate::utils::acl::create_admin_only_key(crate::safety::reg_backup::MACHINE_KEY)
         {
-            let _ = key.set_value(REBUILD_TIMESTAMP_VALUE, &when.to_rfc3339());
+            let _ = k.set_value(REBUILD_TS_VALUE, &when.to_rfc3339());
         }
     }
 
-    async fn read_persisted_rebuild_timestamp(&self) -> Option<DateTime<Utc>> {
-        if let Some(path) = &self.rebuild_marker_path {
-            let text = std::fs::read_to_string(path).ok()?;
-            return DateTime::parse_from_rfc3339(text.trim())
+    async fn read_rebuild_ts(&self) -> Option<DateTime<Utc>> {
+        let parse = |s: &str| {
+            DateTime::parse_from_rfc3339(s.trim())
                 .ok()
-                .map(|dt| dt.with_timezone(&Utc));
+                .map(|dt| dt.with_timezone(&Utc))
+        };
+        if let Some(p) = &self.rebuild_marker_path {
+            return parse(&std::fs::read_to_string(p).ok()?);
         }
         #[cfg(windows)]
         if !cfg!(test) && self.registry.is_live_host() {
-            let key_path = format!(r"HKLM\{}", crate::safety::reg_backup::MACHINE_KEY);
-            let val = self
-                .safe_registry()
-                .read_value(&key_path, REBUILD_TIMESTAMP_VALUE, RegView::Wow64_64)
-                .await
-                .ok()??;
-            return DateTime::parse_from_rfc3339(val.data.trim())
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc));
+            let k = format!(r"HKLM\{}", crate::safety::reg_backup::MACHINE_KEY);
+            return parse(
+                &self
+                    .safe_reg()
+                    .read_value(&k, REBUILD_TS_VALUE, RegView::Wow64_64)
+                    .await
+                    .ok()??
+                    .data,
+            );
         }
         None
     }
 
-    async fn probe_edb_created(&self) -> Option<DateTime<Utc>> {
-        if let Some(probe) = &self.edb_created {
-            return (probe)();
+    async fn probe_edb(&self) -> Option<DateTime<Utc>> {
+        if let Some(p) = &self.edb_created {
+            return (p)();
         }
         if cfg!(test) || !self.registry.is_live_host() {
             return None;
         }
-        let data_dir = self
-            .safe_registry()
+        let dir = self
+            .safe_reg()
             .read_value(WINDOWS_SEARCH_KEY, "DataDirectory", RegView::Default)
             .await
             .ok()
             .flatten()
             .map(|v| v.data);
-        windows_edb_created_at(&default_windows_search_app_dir(data_dir.as_deref()))
+        edb_created_at(&default_app_dir(dir.as_deref()))
     }
 
-    async fn resolve_post_rebuild_cutoff(&self, dbg: &DebugTrace) -> Option<DateTime<Utc>> {
-        let in_memory = self.last_rebuilt_at.lock().ok().and_then(|g| *g);
-        let persisted = self.read_persisted_rebuild_timestamp().await;
-        let edb_created = self.probe_edb_created().await;
-
-        let rebuild_query = wsearch_rebuild_query();
-        let rebuild_args: Vec<&str> = rebuild_query.iter().map(String::as_str).collect();
-        let rebuild_event = match read_events(
-            dbg.run(
-                &self.runner,
-                "wevtutil.exe",
-                &rebuild_args,
-                Duration::from_secs(10),
-            )
-            .await,
-        ) {
-            Ok(events) => latest_wsearch_rebuild_event(&events),
-            Err(_) => None,
-        };
-
-        [in_memory, persisted, edb_created, rebuild_event]
-            .into_iter()
-            .flatten()
-            .max()
-    }
-
-    fn restart_error_note(restart: &RestartOutcome) -> String {
-        restart.error_note(
-            "WSearch was started again cleanly.",
-            "Start WSearch manually or restart Windows.",
-            "Start WSearch manually or restart Windows.",
+    async fn post_rebuild_cutoff(&self, dbg: &DebugTrace) -> Option<DateTime<Utc>> {
+        let mem = self.last_rebuilt_at.lock().ok().and_then(|g| *g);
+        let q = wsearch_rebuild_query();
+        let args: Vec<&str> = q.iter().map(String::as_str).collect();
+        let ev = read_events(
+            dbg.run(&self.runner, "wevtutil.exe", &args, Duration::from_secs(10))
+                .await,
         )
+        .ok()
+        .and_then(|e| latest_wsearch_rebuild_event(&e));
+        [
+            mem,
+            self.read_rebuild_ts().await,
+            self.probe_edb().await,
+            ev,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
     }
 
-    /// Trigger a clean Windows Search index rebuild:
-    /// 1. Guard on `auto_restart_services` and verify `WSearch` is not disabled.
-    /// 2. Stop `WSearch` (and running dependents) and verify stopped via `sc query`.
-    /// 3. Create an HKLM-anchored registry backup (when `auto_backup_registry` is true).
-    /// 4. Write `SetupCompletedSuccessfully = 0` (`REG_DWORD`) and read it back.
-    /// 5. Start `WSearch` and verify running via `sc query` (and always restart on errors).
+    #[allow(clippy::too_many_arguments)]
+    async fn query_filtered(
+        &self,
+        dbg: &DebugTrace,
+        query: Vec<String>,
+        cutoff: Option<DateTime<Utc>>,
+        filter: fn(&[EventRecord]) -> Vec<EventRecord>,
+        key: &str,
+        nc: &str,
+        warn: &str,
+    ) -> Vec<EventRecord> {
+        let args: Vec<&str> = query.iter().map(String::as_str).collect();
+        match read_events(
+            dbg.run(&self.runner, "wevtutil.exe", &args, Duration::from_secs(15))
+                .await,
+        ) {
+            Ok(ev) => {
+                let f = filter_events_after_cutoff(filter(&ev), cutoff);
+                dbg.kv(key, f.len().to_string()).await;
+                f
+            }
+            Err(err) => {
+                self.not_checked.push(nc);
+                dbg.warn(format!("{warn}: {err}")).await;
+                Vec::new()
+            }
+        }
+    }
+
     async fn rebuild_search_index(
         &self,
         progress_tx: Option<&Sender<FixProgress>>,
     ) -> Result<String, String> {
-        let tx_opt = progress_tx.cloned();
+        let tx = progress_tx.cloned();
+        let step = async |msg: &str| send_fix_step(&tx, SEARCH_INDEX_CORRUPT_ID, msg).await;
         if self.config.auto_restart_services {
-            send_fix_step(
-                &tx_opt,
-                SEARCH_INDEX_CORRUPT_ID,
-                "Stopping WSearch and verifying stopped state...",
-            )
-            .await;
+            step("Stopping WSearch and verifying stopped state...").await;
         }
-
-        let safe_reg = self.safe_registry();
-        let outcome = service::with_stopped_services(
+        let safe_reg = self.safe_reg();
+        let policy = ScopedStopPolicy {
+            auto_restart_services: self.config.auto_restart_services,
+            require_enabled: true,
+        };
+        let out = service::with_stopped_services(
             self.runner.clone(),
             &[WSEARCH_SERVICE],
-            ScopedStopPolicy {
-                auto_restart_services: self.config.auto_restart_services,
-                require_enabled: true,
-            },
+            policy,
             || async {
                 if self.config.auto_backup_registry {
-                    send_fix_step(
-                        &tx_opt,
-                        SEARCH_INDEX_CORRUPT_ID,
-                        "Backing up Windows Search SetupCompletedSuccessfully registry value...",
-                    )
-                    .await;
+                    step("Backing up Windows Search SetupCompletedSuccessfully registry value...")
+                        .await;
                 }
-
-                send_fix_step(
-                    &tx_opt,
-                    SEARCH_INDEX_CORRUPT_ID,
-                    "Setting SetupCompletedSuccessfully = 0 (REG_DWORD)...",
-                )
-                .await;
-
+                step("Setting SetupCompletedSuccessfully = 0 (REG_DWORD)...").await;
+                let spec = BackupSpec::value_or_key(
+                    WINDOWS_SEARCH_KEY,
+                    SETUP_COMPLETED_VALUE,
+                    RegView::Default,
+                    "Before triggering Windows Search index rebuild",
+                );
                 safe_reg
                     .set_value_verified(
                         WINDOWS_SEARCH_KEY,
                         SETUP_COMPLETED_VALUE,
                         &RegData::Dword(0),
                         RegView::Default,
-                        Some(BackupSpec::value_or_key(
-                            WINDOWS_SEARCH_KEY,
-                            SETUP_COMPLETED_VALUE,
-                            RegView::Default,
-                            "Before triggering Windows Search index rebuild",
-                        )),
+                        Some(spec),
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-
-                send_fix_step(
-                    &tx_opt,
-                    SEARCH_INDEX_CORRUPT_ID,
-                    "Starting WSearch and verifying running state...",
-                )
-                .await;
+                step("Starting WSearch and verifying running state...").await;
                 Ok::<(), String>(())
             },
         )
         .await;
-
-        let ScopedStopOutput { restart, .. } = match outcome {
-            Ok(out) => out,
-            Err(ScopedStopError::RestartDisallowed) => {
-                return Err(
-                    "Skipped: rebuilding the Windows Search index requires stopping and restarting WSearch. Turn on 'Restart services automatically' in the settings."
-                        .to_string(),
-                );
-            }
-            Err(ScopedStopError::NotInstalled(_)) => {
-                return Err(
-                    "Aborted: the Windows Search service (WSearch) is not installed on this system."
-                        .to_string(),
-                );
-            }
-            Err(ScopedStopError::Disabled(_)) => {
-                return Err(
-                    "Aborted: the Windows Search service (WSearch) is disabled. Re-enable WSearch first before rebuilding the search index."
-                        .to_string(),
-                );
-            }
-            Err(ScopedStopError::ConfigQueryFailed { error, .. }) => return Err(error),
-            Err(ScopedStopError::StopFailed { error, restart }) => {
-                return Err(format!(
-                    "Aborted: {error}, so {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was not modified. {}",
-                    Self::restart_error_note(&restart)
-                ));
-            }
-            Err(ScopedStopError::WorkFailed { error, restart }) => {
-                return Err(format!("{error} {}", Self::restart_error_note(&restart)));
-            }
+        let note = |r: &RestartOutcome| {
+            r.error_note(
+                "WSearch was started again cleanly.",
+                "Start WSearch manually or restart Windows.",
+                "Start WSearch manually or restart Windows.",
+            )
         };
-
+        let ScopedStopOutput { restart, .. } = out.map_err(|e| match e {
+            ScopedStopError::RestartDisallowed => "Skipped: rebuilding the Windows Search index requires stopping and restarting WSearch. Turn on 'Restart services automatically' in the settings.".into(),
+            ScopedStopError::NotInstalled(_) => "Aborted: the Windows Search service (WSearch) is not installed on this system.".into(),
+            ScopedStopError::Disabled(_) => "Aborted: the Windows Search service (WSearch) is disabled. Re-enable WSearch first before rebuilding the search index.".into(),
+            ScopedStopError::ConfigQueryFailed { error, .. } => error,
+            ScopedStopError::StopFailed { error, restart } => format!("Aborted: {error}, so {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was not modified. {}", note(&restart)),
+            ScopedStopError::WorkFailed { error, restart } => format!("{error} {}", note(&restart)),
+        })?;
         match restart {
             RestartOutcome::AllRunning => {}
-            RestartOutcome::NotRunning(not_running) => {
+            RestartOutcome::NotRunning(nr) => {
                 return Err(format!(
                     "{WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was set to 0, but the following service(s) did not start again: {}. Start WSearch manually or restart Windows to begin re-indexing.",
-                    RestartOutcome::format_not_running(&not_running)
+                    RestartOutcome::format_not_running(&nr)
                 ));
             }
-            RestartOutcome::VerifyFailed(err) => return Err(err),
+            RestartOutcome::VerifyFailed(e) => return Err(e),
         }
-
-        self.record_rebuild_timestamp((self.clock)());
-
+        self.record_rebuild((self.clock)());
+        let bnote = if self.config.auto_backup_registry {
+            " The previous registry value was saved to the registry backups."
+        } else {
+            ""
+        };
         Ok(format!(
-            "Triggered a clean Windows Search index rebuild ({WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} = 0 verified) and confirmed WSearch is running. Windows will rebuild Windows.edb in the background.{}",
-            if self.config.auto_backup_registry {
-                " The previous registry value was saved to the registry backups."
-            } else {
-                ""
-            }
+            "Triggered a clean Windows Search index rebuild ({WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} = 0 verified) and confirmed WSearch is running. Windows will rebuild Windows.edb in the background.{bnote}"
         ))
     }
 }
@@ -667,19 +489,15 @@ impl DiagnosticModule for SearchIndexModule {
     fn id(&self) -> &'static str {
         "search_index"
     }
-
     fn name(&self) -> &'static str {
         "Windows Search Index"
     }
-
     fn description(&self) -> &'static str {
         "Detects Windows.edb ESENT corruption and recurring Windows Search Service indexing errors"
     }
-
     fn icon(&self) -> &'static str {
         "[SRC]"
     }
-
     fn not_checked(&self) -> Vec<String> {
         self.not_checked.notes()
     }
@@ -690,22 +508,19 @@ impl DiagnosticModule for SearchIndexModule {
     ) -> Result<Vec<Issue>, String> {
         self.not_checked.clear();
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
-
-        send_progress(
-            &progress_tx,
-            self.id(),
+        let prog = async |pct, msg: &str, d: Option<&str>| {
+            send_progress(&progress_tx, self.id(), pct, msg, d).await
+        };
+        prog(
             15,
             "Checking Windows Search service (WSearch) configuration...",
             Some("Querying WSearch start type via sc qc..."),
         )
         .await;
-
         match service::start_type(&*self.runner, WSEARCH_SERVICE).await {
             Ok(Some(SERVICE_DISABLED)) => {
                 dbg.kv("wsearch_start_type", "4 (disabled; skipped)").await;
-                send_progress(
-                    &progress_tx,
-                    self.id(),
+                prog(
                     100,
                     "Windows Search is disabled — index check skipped",
                     Some("WSearch is intentionally disabled; handled by Tweaks & Policies."),
@@ -716,40 +531,21 @@ impl DiagnosticModule for SearchIndexModule {
             Ok(None) => {
                 dbg.kv("wsearch_start_type", "not installed (skipped)")
                     .await;
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    100,
-                    "Windows Search service not installed — skipped",
-                    None,
-                )
-                .await;
+                prog(100, "Windows Search service not installed — skipped", None).await;
                 return Ok(Vec::new());
             }
-            Ok(Some(start)) => {
-                dbg.kv("wsearch_start_type", start.to_string()).await;
-            }
+            Ok(Some(st)) => dbg.kv("wsearch_start_type", st.to_string()).await,
             Err(err) => {
-                self.not_checked.push(WSEARCH_SERVICE_NOT_CHECKED);
+                self.not_checked.push(WSEARCH_NC);
                 dbg.warn(format!("Could not read WSearch start type: {err}"))
                     .await;
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    100,
-                    "Windows Search Index not checked",
-                    Some(&err),
-                )
-                .await;
+                prog(100, "Windows Search Index not checked", Some(&err)).await;
                 return Ok(Vec::new());
             }
         }
-
-        // If SetupCompletedSuccessfully == 0, Windows Search is actively
-        // rebuilding Windows.edb right now. Do not re-flag pre-rebuild errors
-        // or interrupt the rebuild in progress.
+        // Skip while a triggered rebuild is actively running (`SetupCompletedSuccessfully == 0`).
         if let Ok(Some(val)) = self
-            .safe_registry()
+            .safe_reg()
             .read_value(WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE, RegView::Default)
             .await
         {
@@ -759,114 +555,55 @@ impl DiagnosticModule for SearchIndexModule {
                     "0 (index rebuild in progress; skipped)",
                 )
                 .await;
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    100,
-                    "Windows Search index rebuild is currently in progress — check skipped",
-                    Some("SetupCompletedSuccessfully is 0; waiting for Windows Search to finish rebuilding."),
-                )
-                .await;
+                prog(100, "Windows Search index rebuild is currently in progress — check skipped", Some("SetupCompletedSuccessfully is 0; waiting for Windows Search to finish rebuilding.")).await;
                 return Ok(Vec::new());
             }
             dbg.kv("setup_completed_successfully", val.data).await;
         }
-
-        let cutoff = self.resolve_post_rebuild_cutoff(&dbg).await;
+        let cutoff = self.post_rebuild_cutoff(&dbg).await;
         if let Some(ts) = cutoff {
             dbg.kv("post_rebuild_cutoff_utc", ts.to_rfc3339()).await;
         }
-
-        send_progress(
-            &progress_tx,
-            self.id(),
+        prog(
             45,
             "Checking Application log for ESENT Windows.edb corruption...",
             Some("Querying ESENT Events 454, 467, 474, 490 via wevtutil XML..."),
         )
         .await;
-
-        let esent_query = esent_corruption_query();
-        let esent_args: Vec<&str> = esent_query.iter().map(String::as_str).collect();
-        let esent_events = match read_events(
-            dbg.run(
-                &self.runner,
-                "wevtutil.exe",
-                &esent_args,
-                Duration::from_secs(15),
+        let esent = self
+            .query_filtered(
+                &dbg,
+                esent_corruption_query(),
+                cutoff,
+                filter_search_esent_events,
+                "search_esent_corruption_events",
+                ESENT_NC,
+                "ESENT corruption query failed",
             )
-            .await,
-        ) {
-            Ok(events) => {
-                let filtered =
-                    filter_events_after_cutoff(filter_search_esent_events(&events), cutoff);
-                dbg.kv("search_esent_corruption_events", filtered.len().to_string())
-                    .await;
-                filtered
-            }
-            Err(err) => {
-                self.not_checked.push(ESENT_NOT_CHECKED);
-                dbg.warn(format!("ESENT corruption query failed: {err}"))
-                    .await;
-                Vec::new()
-            }
-        };
-
-        send_progress(
-            &progress_tx,
-            self.id(),
+            .await;
+        prog(
             75,
             "Checking Application log for recurring Windows Search Service errors...",
             Some("Querying Windows Search Service Level 1/2 errors via wevtutil XML..."),
         )
         .await;
-
-        let svc_query = wsearch_errors_query();
-        let svc_args: Vec<&str> = svc_query.iter().map(String::as_str).collect();
-        let service_errors = match read_events(
-            dbg.run(
-                &self.runner,
-                "wevtutil.exe",
-                &svc_args,
-                Duration::from_secs(15),
+        let errs = self
+            .query_filtered(
+                &dbg,
+                wsearch_errors_query(),
+                cutoff,
+                filter_wsearch_error_events,
+                "wsearch_service_errors",
+                WSEARCH_ERR_NC,
+                "Windows Search Service error query failed",
             )
-            .await,
-        ) {
-            Ok(events) => {
-                let filtered =
-                    filter_events_after_cutoff(filter_wsearch_error_events(&events), cutoff);
-                dbg.kv("wsearch_service_errors", filtered.len().to_string())
-                    .await;
-                filtered
-            }
-            Err(err) => {
-                self.not_checked.push(WSEARCH_EVENTS_NOT_CHECKED);
-                dbg.warn(format!("Windows Search Service error query failed: {err}"))
-                    .await;
-                Vec::new()
-            }
-        };
-
-        let mut issues = Vec::new();
-        if let Some(issue) = search_index_finding(
-            self.id(),
-            &esent_events,
-            &service_errors,
-            self.config.auto_backup_registry,
-        ) {
-            issues.push(issue);
-        }
-
-        send_progress(
-            &progress_tx,
-            self.id(),
-            100,
-            "Windows Search Index diagnostics complete",
-            None,
+            .await;
+        prog(100, "Windows Search Index diagnostics complete", None).await;
+        Ok(
+            search_index_finding(self.id(), &esent, &errs, self.config.auto_backup_registry)
+                .into_iter()
+                .collect(),
         )
-        .await;
-
-        Ok(issues)
     }
 
     async fn fix(

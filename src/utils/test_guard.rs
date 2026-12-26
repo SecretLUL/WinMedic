@@ -399,16 +399,6 @@ fn inline_test_helper() {
     }
 
     #[test]
-    fn no_test_builds_real_self_updater() {
-        let mut offenders = all_test_lines_mentioning("SelfUpdateService::real(", &[]);
-        offenders.extend(all_test_lines_mentioning("Fetcher::curl(", &[]));
-        assert!(
-            offenders.is_empty(),
-            "tests must never reach GitHub or replace the test binary; use install() with a stub Fetcher: {offenders:?}"
-        );
-    }
-
-    #[test]
     fn no_test_builds_real_engine_or_all_modules() {
         let mut offenders = all_test_lines_mentioning("DiagnosticEngine::new(", &[]);
         offenders.extend(all_test_lines_mentioning("get_all_modules(", &[]));

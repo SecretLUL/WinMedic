@@ -1,62 +1,48 @@
-//! Command-line argument parsing, typed command resolution, headless
-//! execution, and `--uninstall`.
-//!
-//! Raw CLI flags are parsed into [`CliArgs`] and resolved once via
-//! [`CliCommand::resolve`] (`command.rs`). All four CLI modules (`cli`,
-//! `cli_inspect`, `cli_fix`, `cli_safety`) route JSON/text redaction and
-//! stdout/stderr outcome emission through [`output`] (`output.rs`).
+//! Command-line parsing, typed command resolution, headless execution, and `--uninstall`.
 
 pub mod command;
 pub mod output;
 
 pub use command::{
     CliArgs, CliCommand, InspectCommand, IssueIdError, MAX_ISSUE_ID_LEN, SafetyCommand, ScanAction,
-    ScanCommand, ScanTarget, TargetedFixCommand, TargetedFixMode, parse_issue_id_list,
-    validate_issue_id,
+    ScanCommand, ScanTarget, TargetedFixCommand, parse_issue_id_list, validate_issue_id,
 };
 pub use output::{
-    CliOutcome, OutputOptions, RedactionError, redact_json_str, redact_json_value,
-    redact_slice_via_json, redact_str, redact_text, redact_value_into, redact_via_json,
+    CliOutcome, OutputOptions, RedactionError, emit_json_outcome, emit_serializable_outcome,
+    redact_json_str, redact_json_value, redact_slice_via_json, redact_str, redact_text,
+    redact_value_into, redact_via_json,
 };
 
-use crate::app;
-use crate::cli_fix;
-use crate::cli_inspect;
-use crate::cli_safety;
 use crate::config::{AppConfig, ConfigStatus};
 use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
-use crate::engine::exit_code;
 use crate::engine::issue::Issue;
 use crate::engine::reporter::{DiagnosticReporter, REDACTED_HOSTNAME, ReportInput};
 use crate::engine::runner::{
     DiagnosticEngine, PostRepairCleanup, RepairEvent, RepairOptions, ScanEvent,
 };
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot, ScanSnapshotStore};
-use crate::modules;
 use crate::modules::offline::{
     OfflineModule, OfflineTarget, flush_pending_unloads, unload_all_live_hives_sync,
 };
-use crate::safety::audit::AuditLogger;
-use crate::safety::reg_backup;
+use crate::safety::audit::{AuditEntry, AuditLogger};
 use crate::safety::restore_point::RestorePointService;
-use crate::utils;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::crash_report::Identity;
 use crate::utils::self_remove::remove_own_folder_checked;
-
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use crate::{app, cli_fix, cli_inspect, cli_safety, engine::exit_code, modules, safety, utils};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
 
-/// System side effects performed by `--uninstall`, abstracted for testing.
 pub struct UninstallEnv {
     pub config_path: PathBuf,
     pub backup_dir: PathBuf,
-    /// `%APPDATA%\WinMedic`, which a version before 1.1 may have left behind.
     pub legacy_data_dir: Option<PathBuf>,
     pub end_running_helper: Box<dyn Fn()>,
     pub remove_helper_task: Box<dyn Fn() -> Result<bool, String>>,
@@ -68,18 +54,16 @@ impl UninstallEnv {
     pub fn real() -> Self {
         Self {
             config_path: AppConfig::config_path(),
-            backup_dir: reg_backup::default_backup_dir(),
+            backup_dir: safety::reg_backup::default_backup_dir(),
             legacy_data_dir: utils::known_folders::legacy_app_data_dir(),
             end_running_helper: Box::new(utils::legacy_registrations::end_running_helper),
             remove_helper_task: Box::new(utils::legacy_registrations::remove_helper_task),
             remove_legacy_autostart: Box::new(utils::legacy_registrations::remove_legacy_autostart),
-            delete_machine_anchors: Box::new(reg_backup::delete_machine_anchors),
+            delete_machine_anchors: Box::new(safety::reg_backup::delete_machine_anchors),
         }
     }
 }
 
-/// `--helper`: the scheduled task of a version up to 1.1 has started this one.
-/// It takes itself out, for a PC where WinMedic is updated but never opened.
 pub fn run_retired_helper() -> u8 {
     match utils::legacy_registrations::remove_helper_task() {
         Ok(_) => exit_code::OK,
@@ -90,99 +74,80 @@ pub fn run_retired_helper() -> u8 {
     }
 }
 
-/// `--uninstall`: take out of Windows what an earlier WinMedic put there, so
-/// deleting the executable leaves nothing behind that points at it.
 pub fn run_uninstall(purge: bool) -> u8 {
     run_uninstall_with(purge, &UninstallEnv::real())
 }
 
-/// Testable implementation of `--uninstall` / `--uninstall --purge`.
-///
-/// Validates every purged folder with [`remove_own_folder_checked`] so a
-/// non-WinMedic or relative path can never be deleted, ancestor junctions are
-/// rejected, and dangling junctions are removed safely as links rather than
-/// skipped.
-pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
-    let data_dir = env.config_path.parent().map(Path::to_path_buf);
-    let mut failures = 0;
-    let mut report = |what: &str, result: Result<(), String>| match result {
-        Ok(()) => println!("[OK]   {what}"),
+fn log_step(what: &str, res: Result<bool, String>, quiet: bool, fails: &mut usize) {
+    match res {
+        Ok(true) => println!("[OK]   {what}"),
+        Ok(false) if quiet => {}
+        Ok(false) => println!("[OK]   Nothing to delete in {what}"),
         Err(e) => {
-            failures += 1;
+            *fails += 1;
             eprintln!("[FAIL] {what}: {e}");
         }
-    };
+    }
+}
 
-    // Stop an earlier version's background scan still in flight before deleting
-    // the task or data folders (matches self_remove::remove_this_installation).
+/// Remove legacy registrations; with `purge`, delete only validated WinMedic folders.
+pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
+    let data_dir = env.config_path.parent().map(Path::to_path_buf);
+    let mut fails = 0;
+    // Stop any running helper before removing its task or purging data folders.
     (env.end_running_helper)();
-    match (env.remove_helper_task)() {
-        Ok(true) => println!("[OK]   Removed the background scan task of an earlier version"),
-        Ok(false) => {}
-        Err(e) => report(
-            "Removed the background scan task of an earlier version",
-            Err(e),
-        ),
-    }
-    match (env.remove_legacy_autostart)() {
-        Ok(true) => println!("[OK]   Removed the old \"Start with Windows\" entry"),
-        Ok(false) => {}
-        Err(e) => report("Removed the old \"Start with Windows\" entry", Err(e)),
-    }
-
+    log_step(
+        "Removed helper task",
+        (env.remove_helper_task)(),
+        true,
+        &mut fails,
+    );
+    log_step(
+        "Removed legacy autostart",
+        (env.remove_legacy_autostart)(),
+        true,
+        &mut fails,
+    );
     if purge {
-        let shared_dir = env.backup_dir.parent().map(Path::to_path_buf);
-        let mut dirs_to_purge: Vec<PathBuf> = Vec::new();
-        let own_dirs = data_dir
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for d in data_dir
             .into_iter()
-            .chain(shared_dir)
-            .chain(env.legacy_data_dir.clone());
-        for dir in own_dirs {
-            let duplicate = dirs_to_purge.iter().any(|existing| {
-                existing
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&dir.to_string_lossy())
-            });
-            if !duplicate {
-                dirs_to_purge.push(dir);
+            .chain(env.backup_dir.parent().map(Path::to_path_buf))
+            .chain(env.legacy_data_dir.clone())
+        {
+            if !dirs
+                .iter()
+                .any(|x| x.as_os_str().eq_ignore_ascii_case(d.as_os_str()))
+            {
+                dirs.push(d);
             }
         }
-        for dir in dirs_to_purge {
-            let require_admin_acl = matches!(
+        for dir in dirs {
+            let admin = matches!(
                 utils::known_folders::classify_app_dir(&dir),
                 utils::known_folders::AppDirMatch::Root(_)
             );
-            match remove_own_folder_checked(&dir, require_admin_acl) {
-                Ok(true) => println!("[OK]   Deleted {}", dir.display()),
-                Ok(false) => println!("[OK]   Nothing to delete in {}", dir.display()),
-                Err(e) => report(&format!("Deleted {}", dir.display()), Err(e)),
-            }
-        }
-        let anchors = format!(r"HKLM\{}", reg_backup::MACHINE_KEY);
-        match (env.delete_machine_anchors)() {
-            Ok(true) => println!("[OK]   Deleted {anchors}"),
-            Ok(false) => println!("[OK]   Nothing to delete in {anchors}"),
-            Err(e) => report(&format!("Deleted {anchors}"), Err(e)),
-        }
-    } else if let Some(dir) = data_dir {
-        if env.backup_dir.parent().is_some_and(|p| {
-            p.to_string_lossy()
-                .eq_ignore_ascii_case(&dir.to_string_lossy())
-        }) {
-            println!(
-                "       Settings, logs, and registry backups stay in {} (--purge deletes them).",
+            let res = remove_own_folder_checked(&dir, admin);
+            let lbl = format!(
+                "{} {}",
+                if matches!(res, Ok(true)) {
+                    "Deleted"
+                } else {
+                    "Check"
+                },
                 dir.display()
             );
-        } else {
-            println!(
-                "       Settings and logs stay in {}, registry backups in {} (--purge deletes them).",
-                dir.display(),
-                env.backup_dir.display()
-            );
+            log_step(&lbl, res, false, &mut fails);
         }
+        let anc = format!(r"HKLM\{}", safety::reg_backup::MACHINE_KEY);
+        log_step(&anc, (env.delete_machine_anchors)(), false, &mut fails);
+    } else if let Some(dir) = data_dir {
+        println!(
+            "       Settings and logs stay in {} (--purge deletes them).",
+            dir.display()
+        );
     }
-
-    if failures == 0 {
+    if fails == 0 {
         println!("\nwinmedic.exe can be deleted now.");
         exit_code::OK
     } else {
@@ -197,104 +162,77 @@ pub fn compute_headless_exit_code(
     cancelled: bool,
     report_missing: bool,
 ) -> u8 {
-    let code = if cancelled {
+    let c = if cancelled {
         exit_code::CANCELLED
     } else {
         exit_code::from_issues(issues, failed_fixes, failed_modules)
     };
     if report_missing {
-        exit_code::without_report(code)
+        exit_code::without_report(c)
     } else {
-        code
+        c
     }
 }
 
-/// External dependencies for [`run_headless_with`], keeping production wired to
-/// the real machine while allowing unit tests to supply mock engines and
-/// sandboxed paths.
 pub struct HeadlessEnv {
     pub config: AppConfig,
     pub config_status: ConfigStatus,
     pub audit_logger: AuditLogger,
     pub engine: Arc<DiagnosticEngine>,
     pub cancel: CancellationToken,
-    /// Where the compact before/after scan snapshot is persisted. Inert in
-    /// tests; wired to [`ScanSnapshotStore::real`] in [`run_headless_command`].
     pub snapshot_store: ScanSnapshotStore,
-    /// Command runner used by `--offline <WindowsDir>` (live OS runner in
-    /// [`run_headless_command`], mock runner in tests).
     pub offline_runner: Arc<dyn CommandRunner>,
-    /// Whether `--offline` targets the real OS (allowing synchronous Drop hive
-    /// unload fallback when no Tokio runtime is available). Always `false` in tests.
     pub offline_live: bool,
-    /// System context and redaction identity used when `--output-ai` renders
-    /// an AI diagnostic prompt (injected in tests so host env/registry are never read).
     pub ai_prompt_context: AiPromptContext,
 }
 
-/// Run a resolved read-only inspection command (`--status`, `--show`,
-/// `--list-modules`, or `--history`) against the live machine.
-pub fn run_inspection_command(command: &InspectCommand, output: OutputOptions) -> u8 {
-    run_inspection_command_with(command, output, &cli_inspect::InspectEnv::real()).emit()
+pub fn run_inspection_command(cmd: &InspectCommand, output: OutputOptions) -> u8 {
+    run_inspection_command_with(cmd, output, &cli_inspect::InspectEnv::real()).emit()
 }
 
-/// Testable read-only inspection dispatcher accepting an injected [`cli_inspect::InspectEnv`].
 pub fn run_inspection_command_with(
-    command: &InspectCommand,
-    output: OutputOptions,
+    cmd: &InspectCommand,
+    o: OutputOptions,
     env: &cli_inspect::InspectEnv,
 ) -> CliOutcome {
-    match command {
-        InspectCommand::Status => cli_inspect::run_status_with(output, env),
-        InspectCommand::Show { issue_id } => cli_inspect::run_show_with(issue_id, output, env),
-        InspectCommand::ListModules => cli_inspect::run_list_modules_with(output, env),
-        InspectCommand::History { last } => cli_inspect::run_history_with(*last, output, env),
+    match cmd {
+        InspectCommand::Status => cli_inspect::run_status_with(o, env),
+        InspectCommand::Show { issue_id } => cli_inspect::run_show_with(issue_id, o, env),
+        InspectCommand::ListModules => cli_inspect::run_list_modules_with(o, env),
+        InspectCommand::History { last } => cli_inspect::run_history_with(*last, o, env),
     }
 }
 
-/// Dispatch an already-resolved [`CliCommand`] against the real machine.
-pub async fn run_headless_command(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
-    match command {
+pub async fn run_headless_command(cmd: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
+    match cmd {
         CliCommand::Inspect { command, output } => Ok(run_inspection_command(&command, output)),
-        CliCommand::Safety { command, output } => {
-            let outcome = match command {
-                SafetyCommand::Backups => cli_safety::run_backups(output).await,
-                SafetyCommand::Rollback { backup_id, dry_run } => {
-                    cli_safety::run_rollback(&backup_id, dry_run, output).await
-                }
-                SafetyCommand::Archive { issue_id } => cli_safety::run_archive(&issue_id, output),
-                SafetyCommand::Unarchive { issue_id } => {
-                    cli_safety::run_unarchive(&issue_id, output)
-                }
-            };
-            Ok(outcome.emit())
+        CliCommand::Safety { command, output } => Ok(match command {
+            SafetyCommand::Backups => cli_safety::run_backups(output).await,
+            SafetyCommand::Rollback { backup_id, dry_run } => {
+                cli_safety::run_rollback(&backup_id, dry_run, output).await
+            }
+            SafetyCommand::Archive { issue_id } => cli_safety::run_archive(&issue_id, output),
+            SafetyCommand::Unarchive { issue_id } => cli_safety::run_unarchive(&issue_id, output),
         }
+        .emit()),
         CliCommand::Uninstall { purge } => Ok(run_uninstall(purge)),
         CliCommand::Helper => Ok(run_retired_helper()),
         CliCommand::Gui => Err("GUI mode must be launched via run_gui.".into()),
-        command @ (CliCommand::Fix(_) | CliCommand::Scan(_)) => {
-            // Read, not loaded: a damaged file stays where it is for the window, the
-            // one place that can show the user what happened to their settings.
+        cmd @ (CliCommand::Fix(_) | CliCommand::Scan(_)) => {
             let (config, config_status) = AppConfig::read_reporting();
-
-            // Ctrl+C cancels the run instead of leaving orphaned DISM/chkdsk children
-            // or mounted offline registry hives.
-            let cancel = CancellationToken::new();
-            let ctrlc_token = cancel.clone();
+            let (cancel, audit_logger) = (CancellationToken::new(), AuditLogger::real());
+            let c = cancel.clone();
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    ctrlc_token.cancel();
+                    c.cancel();
                 }
             });
-
-            let audit_logger = AuditLogger::real();
             let engine = Arc::new(
                 DiagnosticEngine::new(&config)
                     .with_restore_points(RestorePointService::real())
                     .with_audit_log(audit_logger.clone())
                     .with_post_repair_cleanup(PostRepairCleanup::real()),
             );
-
             let env = HeadlessEnv {
                 config,
                 config_status,
@@ -306,3002 +244,724 @@ pub async fn run_headless_command(command: CliCommand) -> Result<u8, Box<dyn std
                 offline_live: true,
                 ai_prompt_context: AiPromptContext::for_this_pc(),
             };
-
-            run_headless_command_with(command, env, |json| println!("{json}")).await
+            run_headless_cmd_with(cmd, env, |j| println!("{j}")).await
         }
     }
 }
 
-/// Testable headless runner accepting explicit config, engine, audit log, and
-/// cancellation token.
-pub async fn run_headless_with(
-    args: CliArgs,
+async fn run_headless_cmd_with(
+    cmd: CliCommand,
     env: HeadlessEnv,
+    mut emit: impl FnMut(&str),
 ) -> Result<u8, Box<dyn std::error::Error>> {
-    run_headless_impl(args, env, |json| println!("{json}")).await
-}
-
-async fn run_headless_impl(
-    args: CliArgs,
-    env: HeadlessEnv,
-    emit_json: impl FnMut(&str),
-) -> Result<u8, Box<dyn std::error::Error>> {
-    let command = match CliCommand::resolve(args) {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            return Ok(CliOutcome::stderr(exit_code::USAGE, format!("WinMedic: {err}")).emit());
-        }
-    };
-    run_headless_command_with(command, env, emit_json).await
-}
-
-async fn run_headless_command_with(
-    command: CliCommand,
-    env: HeadlessEnv,
-    mut emit_json: impl FnMut(&str),
-) -> Result<u8, Box<dyn std::error::Error>> {
-    // Goes to stderr so it cannot corrupt `--json` output being piped into
-    // something. A run using default settings the user did not choose is worth
-    // knowing about even in a scripted context.
-    if let Some(warning) = env.config_status.warning() {
-        eprintln!("WinMedic: {}", warning);
+    if let Some(w) = env.config_status.warning() {
+        eprintln!("WinMedic: {w}");
     }
-
-    match command {
-        CliCommand::Fix(fix_cmd) => {
-            let fix_opts = cli_fix::CliFixOptions::from(fix_cmd);
-            let fix_env = cli_fix::CliFixEnv {
+    match cmd {
+        CliCommand::Fix(fc) => {
+            let fenv = cli_fix::CliFixEnv {
                 config: env.config.clone(),
                 engine: env.engine.clone(),
                 cancel: env.cancel.clone(),
                 initial_issues: None,
                 identity: env.ai_prompt_context.identity.clone(),
             };
-            let outcome = cli_fix::run_targeted_fix_with(&fix_opts, &fix_env).await;
-            if fix_opts.json {
-                if let Some(ref json) = outcome.stdout {
-                    emit_json(json);
+            let out = cli_fix::run_targeted_fix_with(&fc, &fenv).await;
+            if fc.output.json {
+                if let Some(ref j) = out.stdout {
+                    emit(j);
                 }
-                Ok(outcome.exit_code)
+                Ok(out.exit_code)
             } else {
-                Ok(outcome.emit())
+                Ok(out.emit())
             }
         }
-        CliCommand::Scan(scan_cmd) => run_scan_command(scan_cmd, env, emit_json).await,
-        CliCommand::Inspect { .. }
-        | CliCommand::Safety { .. }
-        | CliCommand::Uninstall { .. }
-        | CliCommand::Helper
-        | CliCommand::Gui => Err(
-            "Inspection, backup, rollback, archive, uninstall, helper, and GUI commands must be dispatched via run_inspection_command / run_headless_command."
-                .into(),
-        ),
+        CliCommand::Scan(scan) => run_scan_command(scan, env, emit).await,
+        _ => Err("Invalid headless command dispatch.".into()),
     }
 }
 
-struct PreparedScan<'a> {
-    engine: Arc<DiagnosticEngine>,
-    selected_modules: Option<Vec<Arc<dyn modules::DiagnosticModule>>>,
-    offline_dir: Option<&'a Path>,
+#[allow(clippy::too_many_arguments)]
+fn emit_scan_json(
+    issues: &[Issue],
+    health_score: u8,
+    audit_entries: &[AuditEntry],
+    not_checked: &[String],
+    scan_diff: Option<&ScanDiff>,
+    out: OutputOptions,
+    id: &Identity,
+    emit: &mut impl FnMut(&str),
+) {
+    let hostname = out.redact.then_some(REDACTED_HOSTNAME);
+    let raw = DiagnosticReporter::render_json(&ReportInput {
+        issues,
+        health_score,
+        audit_entries,
+        archived: 0,
+        not_checked,
+        scan_diff,
+        hostname,
+    });
+    emit(&if out.redact {
+        redact_json_str(&raw, id)
+    } else {
+        raw
+    });
 }
 
-struct ScanRenderCtx<'a> {
-    output: OutputOptions,
-    identity: &'a Identity,
-}
-
-impl ScanRenderCtx<'_> {
-    fn quiet(&self) -> bool {
-        self.output.json
+fn write_art<E: std::fmt::Display>(
+    path: &Path,
+    lbl: &str,
+    out: OutputOptions,
+    id: &Identity,
+    can: bool,
+    f: impl FnOnce(&Path) -> Result<(), E>,
+) -> bool {
+    let p = redact_str(&path.display().to_string(), out.redact, id).into_owned();
+    if can {
+        eprintln!("Skipped {lbl} '{p}': scan cancelled.");
+        return false;
     }
-
-    fn redact(&self) -> bool {
-        self.output.redact
-    }
-
-    fn scrub<'s>(&self, text: &'s str) -> Cow<'s, str> {
-        redact_str(text, self.output.redact, self.identity)
-    }
-
-    fn scrub_path(&self, path: &Path) -> String {
-        let display = path.display().to_string();
-        self.scrub(&display).into_owned()
-    }
-
-    fn format_scan_start_line(&self, prepared: &PreparedScan<'_>) -> String {
-        if let Some(dir) = prepared.offline_dir {
-            format!(
-                "Starting offline WinMedic diagnostics for {}...",
-                self.scrub_path(dir)
-            )
-        } else if let Some(ref selected) = prepared.selected_modules {
-            let ids = selected
-                .iter()
-                .map(|m| m.id())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("Starting filtered WinMedic diagnostic engine ({ids})...")
-        } else {
-            "Starting the WinMedic diagnostic engine...".to_string()
+    match f(path) {
+        Ok(()) => {
+            if !out.json {
+                println!("{lbl} saved: {p}");
+            }
+            false
         }
-    }
-
-    fn emit_scan_json(
-        &self,
-        issues: &[Issue],
-        health_score: u8,
-        audit_entries: &[crate::safety::audit::AuditEntry],
-        notes: &[String],
-        scan_diff: Option<&ScanDiff>,
-        emit_json: &mut impl FnMut(&str),
-    ) {
-        let raw = DiagnosticReporter::render_json(&ReportInput {
-            issues,
-            health_score,
-            audit_entries,
-            archived: 0,
-            not_checked: notes,
-            scan_diff,
-            hostname: self.output.redact.then_some(REDACTED_HOSTNAME),
-        });
-        if self.output.redact {
-            emit_json(&redact_json_str(&raw, self.identity));
-        } else {
-            emit_json(&raw);
-        }
-    }
-
-    fn write_artifact<E: std::fmt::Display>(
-        &self,
-        path: &Path,
-        title_label: &str,
-        lower_label: &str,
-        scan_cancelled: bool,
-        write: impl FnOnce(&Path) -> Result<(), E>,
-    ) -> bool {
-        let safe_path = self.scrub_path(path);
-        if scan_cancelled {
+        Err(e) => {
             eprintln!(
-                "The {lower_label} was not written to '{safe_path}': the scan was cancelled."
+                "Could not save {lbl} '{p}': {}",
+                redact_str(&e.to_string(), out.redact, id)
             );
-            return false;
-        }
-        match write(path) {
-            Ok(()) => {
-                if !self.quiet() {
-                    println!("{title_label} saved: {safe_path}");
-                }
-                false
-            }
-            Err(e) => {
-                let err_text = e.to_string();
-                eprintln!(
-                    "Could not save the {lower_label} to '{safe_path}': {}",
-                    self.scrub(&err_text)
-                );
-                true
-            }
+            true
         }
     }
 }
 
-struct ReportPayload<'a> {
-    issues: Cow<'a, [Issue]>,
-    notes: Cow<'a, [String]>,
-    scan_diff: Option<Cow<'a, ScanDiff>>,
-}
+type PrepRep<'a> = (
+    Cow<'a, [Issue]>,
+    Cow<'a, [String]>,
+    Option<Cow<'a, ScanDiff>>,
+);
 
-impl<'a> ReportPayload<'a> {
-    fn prepare(
-        issues: &'a [Issue],
-        notes: &'a [String],
-        scan_diff: Option<&'a ScanDiff>,
-        ctx: &ScanRenderCtx<'_>,
-    ) -> Result<Self, RedactionError> {
-        if ctx.redact() {
-            Ok(Self {
-                issues: Cow::Owned(redact_slice_via_json(issues, ctx.identity)?),
-                notes: Cow::Owned(notes.iter().map(|n| redact_text(n, ctx.identity)).collect()),
-                scan_diff: scan_diff
-                    .map(|diff| redact_via_json(diff, ctx.identity).map(Cow::Owned))
-                    .transpose()?,
-            })
-        } else {
-            Ok(Self {
-                issues: Cow::Borrowed(issues),
-                notes: Cow::Borrowed(notes),
-                scan_diff: scan_diff.map(Cow::Borrowed),
-            })
-        }
+fn prep_rep<'a>(
+    i: &'a [Issue],
+    n: &'a [String],
+    d: Option<&'a ScanDiff>,
+    o: OutputOptions,
+    id: &Identity,
+) -> Result<PrepRep<'a>, RedactionError> {
+    if !o.redact {
+        return Ok((Cow::Borrowed(i), Cow::Borrowed(n), d.map(Cow::Borrowed)));
     }
+    Ok((
+        Cow::Owned(redact_slice_via_json(i, id)?),
+        Cow::Owned(n.iter().map(|x| redact_text(x, id)).collect()),
+        d.map(|x| redact_via_json(x, id).map(Cow::Owned))
+            .transpose()?,
+    ))
 }
 
-struct ScanPhaseOutcome {
-    raw_issues: Vec<Issue>,
-    notes: Vec<String>,
-    failed_modules: HashMap<String, String>,
-    cancelled: bool,
-}
-
-struct RepairPhaseOutcome {
-    issues: Vec<Issue>,
-    fixed: usize,
-    failed: usize,
-    cancelled: bool,
-}
-
-fn prepare_scan_target<'a>(
-    target: &'a ScanTarget,
-    env: &HeadlessEnv,
-    ctx: &ScanRenderCtx<'_>,
-) -> Result<PreparedScan<'a>, u8> {
-    match target {
-        ScanTarget::Offline { windows_dir } => {
-            let target = match OfflineTarget::from_windows_dir(windows_dir) {
-                Ok(target) => target,
-                Err(err) => {
-                    return Err(CliOutcome::stderr(
-                        exit_code::USAGE,
-                        format!("WinMedic: {}", ctx.scrub(&err)),
-                    )
-                    .emit());
-                }
-            };
-            let offline_mod = if env.offline_live {
-                OfflineModule::real(target, env.cancel.clone())
-                    .backing_up_registry(env.config.auto_backup_registry)
-            } else {
-                OfflineModule::with_runner(target, env.offline_runner.clone(), env.cancel.clone())
-                    .backing_up_registry(env.config.auto_backup_registry)
-            };
-            let mut engine = DiagnosticEngine::with_modules(vec![Arc::new(offline_mod)])
-                .with_audit_log(env.audit_logger.clone());
-            engine.verbose_logging = env.config.verbose_logging;
-            Ok(PreparedScan {
-                engine: Arc::new(engine),
-                selected_modules: None,
-                offline_dir: Some(windows_dir.as_path()),
-            })
-        }
-        ScanTarget::Online { filter } => {
-            let selected_modules = if let Some(filter) = filter {
-                match env.engine.filter_modules(filter) {
-                    Ok(modules) => Some(modules),
-                    Err(err) => {
-                        return Err(CliOutcome::stderr(
-                            exit_code::USAGE,
-                            format!("WinMedic: {}", ctx.scrub(&err.to_string())),
-                        )
-                        .emit());
-                    }
-                }
-            } else {
-                None
-            };
-            Ok(PreparedScan {
-                engine: env.engine.clone(),
-                selected_modules,
-                offline_dir: None,
-            })
-        }
-    }
-}
-
-async fn flush_offline_hives(is_offline: bool, offline_live: bool) {
-    if is_offline {
-        // Ensure any Drop-triggered hive unload completes before exiting or
-        // starting offline DISM/SFC repairs.
+async fn flush_hives(off: bool, live: bool) {
+    if off {
         flush_pending_unloads(Duration::from_secs(10)).await;
-        if offline_live {
+        if live {
             unload_all_live_hives_sync();
         }
     }
 }
 
-async fn execute_scan_phase(
-    prepared: &PreparedScan<'_>,
-    dry_run: bool,
-    env: &HeadlessEnv,
-    ctx: &ScanRenderCtx<'_>,
-) -> Result<ScanPhaseOutcome, Box<dyn std::error::Error>> {
-    let (tx, mut rx) = channel::<ScanEvent>(100);
+async fn run_scan_command(
+    scan: ScanCommand,
+    env: HeadlessEnv,
+    mut emit: impl FnMut(&str),
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let (out, id) = (scan.output, &env.ai_prompt_context.identity);
+    let sc = |s: &str| redact_str(s, out.redact, id).into_owned();
+    let is_off = matches!(scan.target, ScanTarget::Offline { .. });
+    let is_filt = matches!(scan.target, ScanTarget::Online { filter: Some(_) });
+    let (runs_rep, dry, no_vss) = (scan.runs_repairs(), scan.is_dry_run(), scan.no_vss());
+    let (engine, sel, off_dir) = match (|| -> Result<_, String> {
+        Ok(match &scan.target {
+            ScanTarget::Offline { windows_dir } => {
+                let t = OfflineTarget::from_windows_dir(windows_dir)?;
+                let m = if env.offline_live {
+                    OfflineModule::real(t, env.cancel.clone())
+                } else {
+                    OfflineModule::with_runner(t, env.offline_runner.clone(), env.cancel.clone())
+                }
+                .backing_up_registry(env.config.auto_backup_registry);
+                let mut e = DiagnosticEngine::with_modules(vec![Arc::new(m)])
+                    .with_audit_log(env.audit_logger.clone());
+                e.verbose_logging = env.config.verbose_logging;
+                (Arc::new(e), None, Some(windows_dir.as_path()))
+            }
+            ScanTarget::Online { filter: Some(f) } => (
+                env.engine.clone(),
+                Some(env.engine.filter_modules(f).map_err(|e| e.to_string())?),
+                None,
+            ),
+            ScanTarget::Online { filter: None } => (env.engine.clone(), None, None),
+        })
+    })() {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(
+                CliOutcome::stderr(exit_code::USAGE, format!("WinMedic: {}", sc(&e))).emit(),
+            );
+        }
+    };
 
-    if !ctx.quiet() {
+    let started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let this_run =
+        || DiagnosticReporter::audit_since(&env.audit_logger.history_since(&started), &started);
+    let (tx, mut rx) = channel::<ScanEvent>(100);
+    if !out.json {
         DiagnosticReporter::print_banner();
-        println!("{}\n", ctx.format_scan_start_line(prepared));
-        if dry_run {
-            println!("[!] SIMULATION MODE: nothing will be changed.\n");
+        if let Some(d) = off_dir {
+            println!("Offline scan: {}\n", sc(&d.display().to_string()));
+        } else if let Some(ref s) = sel {
+            println!(
+                "Filtered scan: {}\n",
+                s.iter().map(|m| m.id()).collect::<Vec<_>>().join(", ")
+            );
+        } else {
+            println!("Starting WinMedic scan...\n");
+        }
+        if dry {
+            println!("[!] SIMULATION MODE.\n");
         }
     }
-
-    let scan_cancel = env.cancel.clone();
-    let engine_for_scan = prepared.engine.clone();
-    let scan_modules = prepared.selected_modules.clone();
-    let engine_handle = tokio::spawn(async move {
-        match scan_modules {
-            Some(modules) => {
-                engine_for_scan
-                    .run_scan_modules(&modules, tx, scan_cancel)
-                    .await
-            }
-            None => engine_for_scan.run_scan(tx, scan_cancel).await,
+    let (st, se, sm) = (env.cancel.clone(), engine.clone(), sel);
+    let sh = tokio::spawn(async move {
+        if let Some(m) = sm {
+            se.run_scan_modules(&m, tx, st).await
+        } else {
+            se.run_scan(tx, st).await
         }
     });
-
-    let mut cancelled = false;
-    let mut failed_modules = HashMap::new();
-    let mut not_checked = Vec::new();
-
+    let (mut scan_can, mut failed_mods, mut not_checked) = (false, HashMap::new(), Vec::new());
     while let Some(evt) = rx.recv().await {
         match &evt {
-            ScanEvent::ScanCancelled { .. } => cancelled = true,
+            ScanEvent::ScanCancelled { .. } => scan_can = true,
             ScanEvent::ModuleFinished {
                 module_id,
-                not_checked: notes,
+                not_checked: n,
                 ..
-            } => not_checked.extend(modules::NotChecked::of(module_id, notes)),
+            } => not_checked.extend(modules::NotChecked::of(module_id, n)),
             ScanEvent::ModuleFailed { module_id, error } => {
-                failed_modules.insert(module_id.clone(), error.clone());
+                failed_mods.insert(module_id.clone(), error.clone());
             }
             _ => {}
         }
-        if ctx.quiet() {
+        if out.json {
             continue;
         }
+        let mut msg = None;
         match evt {
-            ScanEvent::ModuleStarted(id) => println!("Scanning module '{}'...", id),
-            ScanEvent::ModuleProgressUpdate(prog) => {
-                if let Some(msg) = prog.log_message {
-                    println!("   └─ {}", ctx.scrub(&msg));
-                }
+            ScanEvent::ModuleStarted(m) => msg = Some(format!("Scanning '{m}'...")),
+            ScanEvent::ModuleProgressUpdate(p) => {
+                msg = p.log_message.map(|m| format!("   └─ {}", sc(&m)))
             }
             ScanEvent::ModuleFinished {
                 module_id,
                 issues,
                 not_checked,
             } => {
-                println!(
-                    "[OK] Module '{}' finished ({} issues found)",
-                    module_id,
-                    issues.len()
-                );
-                for note in not_checked {
-                    println!("[!] {}", ctx.scrub(&note));
+                println!("[OK] Module '{module_id}' ({} issues)", issues.len());
+                for n in not_checked {
+                    println!("[!] {}", sc(&n));
                 }
             }
             ScanEvent::ModuleFailed { module_id, error } => {
-                println!("[X] Module '{}' failed: {}", module_id, ctx.scrub(&error));
+                msg = Some(format!("[X] Module '{module_id}' failed: {}", sc(&error)))
             }
             ScanEvent::ScanCancelled {
-                completed_modules,
-                total_modules,
-            } => {
-                println!(
-                    "\n[STOP] Cancelled after {}/{} modules.",
-                    completed_modules, total_modules
-                );
-            }
+                completed_modules: c,
+                total_modules: t,
+            } => msg = Some(format!("[STOP] Cancelled {c}/{t}")),
             ScanEvent::ScanCompleted { .. } => {}
         }
-    }
-
-    let raw_issues = engine_handle.await?;
-    flush_offline_hives(prepared.offline_dir.is_some(), env.offline_live).await;
-    let notes = not_checked.into_iter().map(|n| n.note).collect();
-
-    Ok(ScanPhaseOutcome {
-        raw_issues,
-        notes,
-        failed_modules,
-        cancelled,
-    })
-}
-
-fn compute_scan_diff(
-    issues: &[Issue],
-    health_score: u8,
-    snapshot_store: &ScanSnapshotStore,
-    ctx: &ScanRenderCtx<'_>,
-) -> Option<ScanDiff> {
-    let current_snapshot = ScanSnapshot::from_issues(issues, health_score);
-    let diff = snapshot_store
-        .load()
-        .map(|previous| ScanDiff::compute(&previous, &current_snapshot));
-    let snapshot_to_save = current_snapshot.with_previous_diff(diff.clone());
-    if let Err(err) = snapshot_store.save(&snapshot_to_save) {
-        eprintln!(
-            "WinMedic: could not save scan snapshot: {}",
-            ctx.scrub(&err)
-        );
-    }
-    diff
-}
-
-async fn execute_repair_phase(
-    engine: Arc<DiagnosticEngine>,
-    mut issues: Vec<Issue>,
-    options: RepairOptions,
-    is_offline: bool,
-    env: &HeadlessEnv,
-    ctx: &ScanRenderCtx<'_>,
-) -> Result<RepairPhaseOutcome, Box<dyn std::error::Error>> {
-    let dry_run = options.dry_run;
-    if !ctx.quiet() {
-        println!(
-            "\n{}",
-            if dry_run {
-                "Simulating repairs (nothing will be changed)..."
-            } else {
-                "Starting automatic repairs..."
-            }
-        );
-    }
-
-    let (fix_tx, mut fix_rx) = channel(100);
-    let fix_cancel = env.cancel.clone();
-    let fix_handle = tokio::spawn(async move {
-        let outcome = engine
-            .run_repairs(&mut issues, options, fix_tx, fix_cancel)
-            .await;
-        (issues, outcome)
-    });
-
-    while let Some(evt) = fix_rx.recv().await {
-        if ctx.quiet() {
-            continue;
-        }
-        match evt {
-            RepairEvent::DryRunStarted { issue_count } => {
-                println!("Simulating {} issue(s).", issue_count)
-            }
-            RepairEvent::VssStarted => {
-                println!("Creating a Windows System Restore point...")
-            }
-            RepairEvent::VssCompleted { success, message } => println!(
-                "   └─ VSS Status: {} ({})",
-                if success { "Created" } else { "Notice" },
-                ctx.scrub(&message)
-            ),
-            RepairEvent::RestorePointMissing { message } => println!(
-                "[X] Nothing was repaired: {}\n    Run again with --no-vss to repair without a restore point.",
-                ctx.scrub(&message)
-            ),
-            RepairEvent::FixStarted { title, .. } => {
-                println!("Fix: {}", ctx.scrub(&title))
-            }
-            RepairEvent::FixStep { step, .. } => {
-                println!("   ... {}", ctx.scrub(&step))
-            }
-            RepairEvent::FixOutput { line, .. } => {
-                println!("   [LOG] {}", ctx.scrub(&line))
-            }
-            RepairEvent::FixFinished { result, .. } => match result {
-                Ok(repaired) => println!("   [OK] {}", ctx.scrub(&repaired.message())),
-                Err(message) => println!("   [X] Failed: {}", ctx.scrub(&message)),
-            },
-            RepairEvent::FixCancelled { .. } => {
-                println!("   [STOP] Cancelled by the user.")
-            }
-            RepairEvent::RepairsCancelled {
-                fixed_count,
-                failed_count,
-                remaining,
-            } => println!(
-                "\n[STOP] Cancelled: {} done, {} failed, {} skipped.",
-                fixed_count, failed_count, remaining
-            ),
-            RepairEvent::AllRepairsCompleted { .. } => {}
+        if let Some(m) = msg {
+            println!("{m}");
         }
     }
-
-    let (issues, outcome) = fix_handle.await?;
-    let (fixed, failed) = outcome.counts();
-    flush_offline_hives(is_offline, env.offline_live).await;
-
-    if !ctx.quiet() {
-        println!(
-            "\n{}: {} {}, {} failed.\n",
-            if dry_run {
-                "Simulation finished"
-            } else {
-                "Repairs finished"
-            },
-            fixed,
-            if dry_run { "planned" } else { "fixed" },
-            failed
-        );
-    }
-
-    Ok(RepairPhaseOutcome {
-        issues,
-        fixed,
-        failed,
-        cancelled: outcome.is_cancelled(),
-    })
-}
-
-struct ScanArtifacts<'a> {
-    issues: &'a [Issue],
-    archived_count: usize,
-    notes: &'a [String],
-    scan_diff: Option<&'a ScanDiff>,
-    scan_cancelled: bool,
-}
-
-fn write_scan_outputs(
-    scan: &ScanCommand,
-    artifacts: &ScanArtifacts<'_>,
-    audit_entries: impl FnOnce() -> Vec<crate::safety::audit::AuditEntry>,
-    env: &HeadlessEnv,
-    ctx: &ScanRenderCtx<'_>,
-) -> bool {
-    let mut report_missing = false;
-
-    if let Some(ref out_path) = scan.output_report {
-        report_missing |= ctx.write_artifact(
-            out_path,
-            "Report",
-            "report",
-            artifacts.scan_cancelled,
-            |path| -> Result<(), String> {
-                let health = DiagnosticEngine::calculate_health_score(artifacts.issues);
-                let entries = audit_entries();
-                let payload = ReportPayload::prepare(
-                    artifacts.issues,
-                    artifacts.notes,
-                    artifacts.scan_diff,
-                    ctx,
-                )
-                .map_err(|e| e.to_string())?;
-                let audit: Cow<'_, [crate::safety::audit::AuditEntry]> = if ctx.redact() {
-                    Cow::Owned(
-                        redact_slice_via_json(&entries, ctx.identity).map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    Cow::Borrowed(&entries)
-                };
-                DiagnosticReporter::save_report(
-                    path,
-                    &ReportInput {
-                        issues: &payload.issues,
-                        health_score: health,
-                        audit_entries: &audit,
-                        archived: artifacts.archived_count,
-                        not_checked: &payload.notes,
-                        scan_diff: payload.scan_diff.as_deref(),
-                        hostname: ctx.redact().then_some(REDACTED_HOSTNAME),
-                    },
-                )
-                .map_err(|e| e.to_string())
-            },
-        );
-    }
-
-    if let Some(ref ai_path) = scan.output_ai {
-        report_missing |= ctx.write_artifact(
-            ai_path,
-            "AI summary",
-            "AI summary",
-            artifacts.scan_cancelled,
-            |path| {
-                let health = DiagnosticEngine::calculate_health_score(artifacts.issues);
-                let prompt = build_ai_prompt(
-                    &AiPromptInput {
-                        issues: artifacts.issues,
-                        health_score: health,
-                        scan_diff: artifacts.scan_diff,
-                        not_checked: artifacts.notes,
-                        archived_count: artifacts.archived_count,
-                    },
-                    &env.ai_prompt_context,
-                );
-                crate::utils::fs_stats::write_atomic_no_follow(path, prompt.as_bytes())
-            },
-        );
-    }
-
-    report_missing
-}
-
-async fn run_scan_command(
-    scan: ScanCommand,
-    env: HeadlessEnv,
-    mut emit_json: impl FnMut(&str),
-) -> Result<u8, Box<dyn std::error::Error>> {
-    let ctx = ScanRenderCtx {
-        output: scan.output,
-        identity: &env.ai_prompt_context.identity,
-    };
-    let is_offline = matches!(scan.target, ScanTarget::Offline { .. });
-    let is_filtered = matches!(scan.target, ScanTarget::Online { filter: Some(_) });
-    let runs_repairs = scan.runs_repairs();
-    let dry_run = scan.is_dry_run();
-    let no_vss = scan.no_vss();
-
-    let prepared = match prepare_scan_target(&scan.target, &env, &ctx) {
-        Ok(prepared) => prepared,
-        Err(code) => return Ok(code),
-    };
-
-    // A report covers what this run did, not the whole audit history.
-    let run_started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let this_run = || {
-        DiagnosticReporter::audit_since(&env.audit_logger.history_since(&run_started), &run_started)
-    };
-
-    let scan_phase = execute_scan_phase(&prepared, dry_run, &env, &ctx).await?;
-    let scan_cancelled = scan_phase.cancelled;
-    let failed_modules = scan_phase.failed_modules;
-    let notes = scan_phase.notes;
-
-    // Archived findings are left out of everything below, as in the window:
-    // the score, the reports, the repairs and the exit code.
-    let (mut issues, archived) = if is_offline {
-        (scan_phase.raw_issues, Vec::new())
+    let raw = sh.await?;
+    flush_hives(is_off, env.offline_live).await;
+    let notes: Vec<String> = not_checked.into_iter().map(|n| n.note).collect();
+    let (mut issues, archived) = if is_off {
+        (raw, Vec::new())
     } else {
-        app::archive::split(scan_phase.raw_issues, &env.config.archived_findings)
+        app::archive::split(raw, &env.config.archived_findings)
     };
-
-    let health_score = DiagnosticEngine::calculate_health_score(&issues);
-    // Before/after scan diff against the previous completed full online scan.
-    // Offline, filtered (--only/--skip), cancelled, or failed-module runs
-    // never compute a misleading partial diff or overwrite the baseline.
-    let mut scan_diff = if is_offline || is_filtered || scan_cancelled || !failed_modules.is_empty()
-    {
+    let score = DiagnosticEngine::calculate_health_score(&issues);
+    let mut scan_diff = if is_off || is_filt || scan_can || !failed_mods.is_empty() {
         None
     } else {
-        compute_scan_diff(&issues, health_score, &env.snapshot_store, &ctx)
+        let cur = ScanSnapshot::from_issues(&issues, score);
+        let d = env
+            .snapshot_store
+            .load()
+            .map(|p| ScanDiff::compute(&p, &cur));
+        if let Err(e) = env.snapshot_store.save(&cur.with_previous_diff(d.clone())) {
+            eprintln!("WinMedic: snapshot save: {}", sc(&e));
+        }
+        d
     };
 
-    // With repairs to follow, the JSON document is emitted at the very end so it
-    // reflects the post-repair state instead of a snapshot that is already stale.
-    let defer_json = ctx.quiet() && runs_repairs && !scan_cancelled;
-    let mut redaction_failed = false;
-    if !ctx.quiet() {
-        match ReportPayload::prepare(&issues, &notes, scan_diff.as_ref(), &ctx) {
-            Ok(payload) => {
-                DiagnosticReporter::print_cli_report(
-                    &payload.issues,
-                    health_score,
-                    archived.len(),
-                    &payload.notes,
-                );
-                if let Some(ref diff) = payload.scan_diff {
-                    print_cli_scan_diff(diff);
+    let defer = out.json && runs_rep && !scan_can;
+    let mut red_err = false;
+    if !out.json {
+        match prep_rep(&issues, &notes, scan_diff.as_ref(), out, id) {
+            Ok((ri, rn, rd)) => {
+                DiagnosticReporter::print_cli_report(&ri, score, archived.len(), &rn);
+                if let Some(ref d) = rd {
+                    println!("\n{}", d.summary_line());
                 }
             }
-            Err(err) => {
-                redaction_failed = true;
-                eprintln!(
-                    "WinMedic: could not redact diagnostic report safely: {}",
-                    ctx.scrub(&err.to_string())
-                );
+            Err(e) => {
+                red_err = true;
+                eprintln!("WinMedic: redact failed: {}", sc(&e.to_string()));
             }
         }
-    } else if !defer_json {
-        ctx.emit_scan_json(
+    } else if !defer {
+        emit_scan_json(
             &issues,
-            health_score,
+            score,
             &this_run(),
             &notes,
             scan_diff.as_ref(),
-            &mut emit_json,
+            out,
+            id,
+            &mut emit,
         );
     }
 
-    let mut failed_fixes = 0;
-    let mut repairs_cancelled = false;
-
-    if runs_repairs && !scan_cancelled {
-        let options = RepairOptions {
-            create_vss: !is_offline && !no_vss && env.config.create_vss_before_repair,
-            dry_run,
+    let (mut failed_fixes, mut rep_can) = (0, false);
+    if runs_rep && !scan_can {
+        let opts = RepairOptions {
+            create_vss: !is_off && !no_vss && env.config.create_vss_before_repair,
+            dry_run: dry,
             verbose_logging: env.config.verbose_logging,
         };
-        let repair_phase = execute_repair_phase(
-            prepared.engine.clone(),
-            std::mem::take(&mut issues),
-            options,
-            is_offline,
-            &env,
-            &ctx,
-        )
-        .await?;
-        issues = repair_phase.issues;
-        failed_fixes = repair_phase.failed;
-        repairs_cancelled = repair_phase.cancelled;
-        if !dry_run && repair_phase.fixed > 0 {
-            // The pre-repair diff reflects the before-repair score and open
-            // findings; clear it (matching the GUI) so post-repair reports
-            // (--json, --output, --output-ai) do not contradict the updated
-            // issues and health score.
+        let (ftx, mut frx) = channel(100);
+        let (fc, fe) = (env.cancel.clone(), engine.clone());
+        let fh = tokio::spawn(async move {
+            let o = fe.run_repairs(&mut issues, opts, ftx, fc).await;
+            (issues, o)
+        });
+        while let Some(evt) = frx.recv().await {
+            if out.json {
+                continue;
+            }
+            let msg = match evt {
+                RepairEvent::DryRunStarted { issue_count: n } => {
+                    format!("Simulating {n} issue(s).")
+                }
+                RepairEvent::VssStarted => "Creating restore point...".into(),
+                RepairEvent::VssCompleted { success, message } => {
+                    let tag = if success { "OK" } else { "X" };
+                    format!("   [{tag}] Restore point: {}", sc(&message))
+                }
+                RepairEvent::RestorePointMissing { message } => {
+                    format!("[X] No restore point: {}", sc(&message))
+                }
+                RepairEvent::FixStarted { title, .. } => format!("Fix: {}", sc(&title)),
+                RepairEvent::FixStep { step, .. } => format!("   ... {}", sc(&step)),
+                RepairEvent::FixOutput { line, .. } => format!("   [LOG] {}", sc(&line)),
+                RepairEvent::FixFinished { result: Ok(r), .. } => {
+                    format!("   [OK] {}", sc(&r.message()))
+                }
+                RepairEvent::FixFinished { result: Err(m), .. } => format!("   [X] {}", sc(&m)),
+                RepairEvent::FixCancelled { .. } => "   [STOP] Cancelled.".into(),
+                RepairEvent::RepairsCancelled {
+                    fixed_count: f,
+                    failed_count: x,
+                    remaining: r,
+                } => format!("[STOP] Repairs cancelled: {f} fixed, {x} failed, {r} remaining."),
+                RepairEvent::AllRepairsCompleted { .. } => continue,
+            };
+            println!("{msg}");
+        }
+        let (rep, ro) = fh.await?;
+        let (fixed, failed) = ro.counts();
+        flush_hives(is_off, env.offline_live).await;
+        if !out.json {
+            println!("Done: {fixed} ok, {failed} failed.");
+        }
+        issues = rep;
+        failed_fixes = failed;
+        rep_can = ro.is_cancelled();
+        if !dry && fixed > 0 {
             scan_diff = None;
         }
     }
-
-    if defer_json {
-        ctx.emit_scan_json(
+    let fscore = DiagnosticEngine::calculate_health_score(&issues);
+    if defer {
+        emit_scan_json(
             &issues,
-            DiagnosticEngine::calculate_health_score(&issues),
+            fscore,
             &this_run(),
             &notes,
             scan_diff.as_ref(),
-            &mut emit_json,
+            out,
+            id,
+            &mut emit,
         );
     }
-
-    let artifacts = ScanArtifacts {
-        issues: &issues,
-        archived_count: archived.len(),
-        notes: &notes,
-        scan_diff: scan_diff.as_ref(),
-        scan_cancelled,
-    };
-    let report_missing =
-        redaction_failed || write_scan_outputs(&scan, &artifacts, this_run, &env, &ctx);
-
+    let mut miss = red_err;
+    if let Some(ref p) = scan.output_report {
+        miss |= write_art(
+            p,
+            "report",
+            out,
+            id,
+            scan_can,
+            |path| -> Result<(), String> {
+                let ents = this_run();
+                let (ri, rn, rd) = prep_rep(&issues, &notes, scan_diff.as_ref(), out, id)
+                    .map_err(|e| e.to_string())?;
+                let aud: Cow<'_, [AuditEntry]> = if out.redact {
+                    Cow::Owned(redact_slice_via_json(&ents, id).map_err(|e| e.to_string())?)
+                } else {
+                    Cow::Borrowed(&ents)
+                };
+                let inp = ReportInput {
+                    issues: &ri,
+                    health_score: fscore,
+                    audit_entries: &aud,
+                    archived: archived.len(),
+                    not_checked: &rn,
+                    scan_diff: rd.as_deref(),
+                    hostname: out.redact.then_some(REDACTED_HOSTNAME),
+                };
+                DiagnosticReporter::save_report(path, &inp).map_err(|e| e.to_string())
+            },
+        );
+    }
+    if let Some(ref p) = scan.output_ai {
+        miss |= write_art(p, "AI summary", out, id, scan_can, |path| {
+            let ai_in = AiPromptInput {
+                issues: &issues,
+                health_score: fscore,
+                scan_diff: scan_diff.as_ref(),
+                not_checked: &notes,
+                archived_count: archived.len(),
+            };
+            utils::fs_stats::write_atomic_no_follow(
+                path,
+                build_ai_prompt(&ai_in, &env.ai_prompt_context).as_bytes(),
+            )
+        });
+    }
     let code = compute_headless_exit_code(
         &issues,
         failed_fixes,
-        failed_modules.len(),
-        scan_cancelled || repairs_cancelled,
-        report_missing,
+        failed_mods.len(),
+        scan_can || rep_can,
+        miss,
     );
-
-    if !ctx.quiet() {
-        println!("Exit code {}: {}", code, exit_code::describe(code));
+    if !out.json {
+        println!("Exit code {code}: {}", exit_code::describe(code));
     }
-
     Ok(code)
-}
-
-fn print_cli_scan_diff(diff: &ScanDiff) {
-    println!("\n{}", diff.summary_line());
-    for item in &diff.resolved {
-        println!("  [-] Resolved: {} ({})", item.title, item.id);
-    }
-    for item in &diff.new {
-        println!("  [+] New:      {} ({})", item.title, item.id);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::issue::{RiskScore, Severity};
-    use crate::engine::runner::ModuleFilter;
-    use crate::utils::cmd::MockCommandRunner;
+    use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::test_tmp::TempDir;
     use clap::Parser;
-
-    fn parse(args: &[&str]) -> Result<CliArgs, clap::Error> {
-        CliArgs::try_parse_from(std::iter::once("winmedic").chain(args.iter().copied()))
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize as Au, Ordering::SeqCst},
+    };
+    use tokio::sync::mpsc::Sender;
+    type Sc = Arc<Mutex<Vec<&'static str>>>;
+    type Md = Arc<dyn DiagnosticModule>;
+    fn iss(id: &str, m: &str, s: Severity, t: &str) -> Issue {
+        let p = r"C:\Users\TestUser\f";
+        Issue::new(id, m, t, "T", s, RiskScore::Low, "d", p, "f", vec![])
     }
-
-    #[test]
-    fn cli_flags_and_modes_parse_accurately() {
-        let default = CliCommand::resolve(parse(&[]).unwrap()).unwrap();
-        assert!(!default.is_headless());
-        assert!(!default.runs_repairs());
-        assert_eq!(default.crash_mode(), "window");
-
-        let scan_args = parse(&["--scan", "--output", "out.html"]).unwrap();
-        assert_eq!(scan_args.output, Some(PathBuf::from("out.html")));
-        let scan = CliCommand::resolve(scan_args).unwrap();
-        assert!(scan.is_headless());
-        assert!(!scan.runs_repairs());
-        assert_eq!(scan.crash_mode(), "--scan");
-
-        let autofix_args = parse(&["--auto-fix", "--no-vss", "--json"]).unwrap();
-        assert!(autofix_args.no_vss);
-        assert!(autofix_args.json);
-        let autofix = CliCommand::resolve(autofix_args).unwrap();
-        assert!(autofix.is_headless());
-        assert!(autofix.runs_repairs());
-        assert_eq!(autofix.crash_mode(), "--auto-fix");
-
-        let dry = CliCommand::resolve(parse(&["--dry-run"]).unwrap()).unwrap();
-        assert!(dry.is_headless());
-        assert!(dry.runs_repairs());
-        assert_eq!(dry.crash_mode(), "--dry-run");
-
-        let helper = CliCommand::resolve(parse(&["--helper"]).unwrap()).unwrap();
-        assert!(helper.is_headless());
-        assert_eq!(helper.crash_mode(), "helper");
-
-        let uninstall_args = parse(&["--uninstall", "--purge"]).unwrap();
-        assert!(uninstall_args.uninstall && uninstall_args.purge);
-        let uninstall = CliCommand::resolve(uninstall_args).unwrap();
-        assert!(!uninstall.is_headless());
-        assert_eq!(uninstall.crash_mode(), "--uninstall");
-
-        // `--purge` without `--uninstall` is rejected with exit code USAGE (8).
-        let err = parse(&["--purge"]).unwrap_err();
-        assert_eq!(
-            exit_code::from_command_line(err.use_stderr()),
-            exit_code::USAGE
-        );
-
-        // `--help` exits cleanly with exit code OK (0).
-        let help = parse(&["--help"]).unwrap_err();
-        assert_eq!(
-            exit_code::from_command_line(help.use_stderr()),
-            exit_code::OK
-        );
-
-        let offline_args = parse(&["--offline", r"D:\Windows", "--auto-fix"]).unwrap();
-        assert_eq!(offline_args.offline, Some(PathBuf::from(r"D:\Windows")));
-        let offline = CliCommand::resolve(offline_args).unwrap();
-        assert!(offline.is_headless());
-        assert!(offline.runs_repairs());
-        assert_eq!(offline.crash_mode(), "--offline");
-
-        let offline_scan =
-            CliCommand::resolve(parse(&["--offline", r"D:\Windows"]).unwrap()).unwrap();
-        assert!(offline_scan.is_headless());
-        assert!(!offline_scan.runs_repairs());
-
-        // `--offline` conflicts with `--uninstall`.
-        assert!(parse(&["--offline", r"D:\Windows", "--uninstall"]).is_err());
-
-        // `--output-ai` runs headless and conflicts with `--uninstall`.
-        let ai_args = parse(&["--output-ai", "ai_prompt.md"]).unwrap();
-        assert_eq!(ai_args.output_ai, Some(PathBuf::from("ai_prompt.md")));
-        let ai_out = CliCommand::resolve(ai_args).unwrap();
-        assert!(ai_out.is_headless());
-        assert!(!ai_out.runs_repairs());
-        assert_eq!(ai_out.crash_mode(), "--scan");
-        assert!(parse(&["--output-ai", "ai.md", "--uninstall"]).is_err());
+    fn jv(s: &str) -> serde_json::Value {
+        serde_json::from_str(s).unwrap()
     }
-
-    #[test]
-    fn cli_flag_conflicts_and_requirements_are_consistent() {
-        use clap::CommandFactory;
-        CliArgs::command().debug_assert();
-
-        // The task of a version up to 1.1 still starts this one with `--helper`,
-        // which stands alone.
-        assert!(parse(&["--helper"]).is_ok());
-        for other in ["--scan", "--auto-fix", "--status", "--uninstall"] {
-            assert!(parse(&["--helper", other]).is_err(), "{other}");
+    struct Stub(&'static str, Result<Vec<Issue>, &'static str>, Sc);
+    #[async_trait::async_trait]
+    impl DiagnosticModule for Stub {
+        fn id(&self) -> &'static str {
+            self.0
         }
-
-        // `--uninstall` (with or without `--purge`) must conflict with every non-uninstall flag.
-        let uninstall_conflicts: &[&[&str]] = &[
-            &["--uninstall", "--scan"],
-            &["--uninstall", "--auto-fix"],
-            &["--uninstall", "--dry-run"],
-            &["--uninstall", "--json"],
-            &["--uninstall", "--output", "out.json"],
-            &["--uninstall", "--output-ai", "ai.md"],
-            &["--uninstall", "--no-vss"],
-            &["--uninstall", "--only", "network"],
-            &["--uninstall", "--skip", "tweaks"],
-            &["--uninstall", "--offline", r"D:\Windows"],
-            &["--uninstall", "--purge", "--scan"],
-            &["--uninstall", "--purge", "--auto-fix"],
-            &["--uninstall", "--purge", "--json"],
-            &["--uninstall", "--purge", "--only", "network"],
-            &["--uninstall", "--purge", "--skip", "tweaks"],
-            &["--purge", "--scan"],
-            &["--purge", "--auto-fix"],
-            &["--purge", "--dry-run"],
-            &["--purge", "--json"],
-            &["--purge", "--output", "out.json"],
-            &["--purge", "--output-ai", "ai.md"],
-            &["--purge", "--no-vss"],
-            &["--purge", "--only", "network"],
-            &["--purge", "--skip", "tweaks"],
-            &["--purge", "--offline", r"D:\Windows"],
-        ];
-        for argv in uninstall_conflicts {
-            let err = parse(argv).expect_err(&format!("expected conflict for {argv:?}"));
-            assert_eq!(
-                exit_code::from_command_line(err.use_stderr()),
-                exit_code::USAGE,
-                "unexpected exit code for {argv:?}"
-            );
+        fn name(&self) -> &'static str {
+            self.0
         }
-
-        // `--no-vss` requires `--auto-fix` or `--fix` and conflicts with `--dry-run`.
-        let no_vss_invalid: &[&[&str]] = &[
-            &["--no-vss"],
-            &["--scan", "--no-vss"],
-            &["--dry-run", "--no-vss"],
-            &["--auto-fix", "--dry-run", "--no-vss"],
-            &["--json", "--no-vss"],
-            &["--offline", r"D:\Windows", "--no-vss"],
-        ];
-        for argv in no_vss_invalid {
-            let err = parse(argv).expect_err(&format!("expected error for {argv:?}"));
-            assert_eq!(
-                exit_code::from_command_line(err.use_stderr()),
-                exit_code::USAGE,
-                "unexpected exit code for {argv:?}"
-            );
+        fn description(&self) -> &'static str {
+            "S"
         }
-
-        // Valid combinations continue to parse cleanly.
-        assert!(parse(&["--uninstall"]).is_ok());
-        assert!(parse(&["--uninstall", "--purge"]).is_ok());
-        assert!(parse(&["--auto-fix", "--no-vss"]).is_ok());
-        assert!(parse(&["--auto-fix", "--dry-run"]).is_ok());
-        assert!(
-            parse(&[
-                "--scan",
-                "--json",
-                "--output",
-                "r.json",
-                "--output-ai",
-                "a.md"
-            ])
-            .is_ok()
-        );
-        assert!(parse(&["--offline", r"D:\Windows", "--auto-fix", "--no-vss"]).is_ok());
-        assert!(parse(&["--offline", r"D:\Windows", "--dry-run"]).is_ok());
-
-        // Defensive: hand-built `no_vss` without a repair target is rejected
-        // at resolve time (so it never falls through to `CliCommand::Gui`).
-        let mut synthetic = parse(&[]).unwrap();
-        synthetic.no_vss = true;
-        assert!(CliCommand::resolve(synthetic).is_err());
+        fn icon(&self) -> &'static str {
+            "*"
+        }
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            self.2.lock().unwrap().push(self.0);
+            self.1.clone().map_err(Into::into)
+        }
+        async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            Ok("TEST-PC".into())
+        }
     }
-
-    #[test]
-    fn uninstall_without_purge_keeps_settings_and_folders() {
-        let dir = TempDir::new("cli_uninstall_keep");
-        let appdata = dir.create_dir(r"Roaming\WinMedic");
-        let config_path = appdata.join("config.json");
-        let backup_dir = dir.create_dir(r"ProgramData\WinMedic\backups");
-        let legacy = dir.create_dir(r"Legacy\WinMedic");
-
-        let cfg = AppConfig {
-            verbose_logging: true,
-            ..AppConfig::default()
-        };
-        cfg.save_to(&config_path).unwrap();
-
-        let env = UninstallEnv {
-            config_path: config_path.clone(),
-            backup_dir,
-            legacy_data_dir: Some(legacy.clone()),
-            end_running_helper: Box::new(|| ()),
-            remove_helper_task: Box::new(|| Ok(false)),
-            remove_legacy_autostart: Box::new(|| Ok(true)),
-            delete_machine_anchors: Box::new(|| {
-                panic!("anchors must not be deleted without --purge")
-            }),
-        };
-
-        let code = run_uninstall_with(false, &env);
-        assert_eq!(code, exit_code::OK);
-        assert_eq!(AppConfig::load_from(&config_path).0, cfg);
-        assert!(appdata.exists() && legacy.exists());
+    fn m(id: &'static str, r: Result<Vec<Issue>, &'static str>, sc: &Sc) -> Md {
+        Arc::new(Stub(id, r, sc.clone()))
     }
-
-    #[test]
-    fn uninstall_purge_deletes_own_folders_and_refuses_non_winmedic_paths() {
-        let dir = TempDir::new("cli_uninstall_purge");
-        let appdata = dir.create_dir(r"Roaming\WinMedic");
-        let config_path = appdata.join("config.json");
-        std::fs::write(&config_path, "{}").unwrap();
-        let snapshot_path = appdata.join(crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME);
-        std::fs::write(
-            &snapshot_path,
-            r#"{"format":1,"timestamp":"2026-12-12 00:00:00","health_score":100,"issues":[]}"#,
-        )
-        .unwrap();
-        let shared = dir.create_dir(r"ProgramData\WinMedic");
-        let backup_dir = shared.join("backups");
-        std::fs::create_dir_all(&backup_dir).unwrap();
-        // What a version before 1.1 left in %APPDATA%.
-        let legacy = dir.create_dir(r"Legacy\WinMedic");
-        std::fs::write(legacy.join("config.json"), "{}").unwrap();
-
-        let env = UninstallEnv {
-            config_path,
-            backup_dir,
-            legacy_data_dir: Some(legacy.clone()),
-            end_running_helper: Box::new(|| ()),
-            remove_helper_task: Box::new(|| Ok(false)),
-            remove_legacy_autostart: Box::new(|| Ok(false)),
-            delete_machine_anchors: Box::new(|| Ok(true)),
-        };
-
-        assert_eq!(run_uninstall_with(true, &env), exit_code::OK);
-        assert!(!snapshot_path.exists());
-        assert!(!appdata.exists());
-        assert!(!shared.exists());
-        assert!(!legacy.exists());
-
-        // Relative `.\WinMedic` or non-WinMedic paths must be refused instead
-        // of recursively deleted.
-        let unsafe_env = UninstallEnv {
-            config_path: PathBuf::from(r".\WinMedic\config.json"),
-            backup_dir: PathBuf::from(r"C:\NotWinMedic\backups"),
-            legacy_data_dir: None,
-            end_running_helper: Box::new(|| ()),
-            remove_helper_task: Box::new(|| Ok(false)),
-            remove_legacy_autostart: Box::new(|| Ok(false)),
-            delete_machine_anchors: Box::new(|| Ok(false)),
-        };
-        assert_eq!(
-            run_uninstall_with(true, &unsafe_env),
-            exit_code::INTERNAL_ERROR
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn uninstall_purge_removes_dangling_junction_without_skipping() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let dir = TempDir::new("cli_uninstall_dangling");
-        let target = dir.create_dir("target_gone");
-        let roaming = dir.create_dir("Roaming");
-        let dangling = roaming.join("WinMedic");
-
-        let made = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&dangling)
-            .arg(&target)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
-        // Remove target so the junction is dangling (`dangling.exists() == false`).
-        std::fs::remove_dir(&target).unwrap();
-        assert!(!dangling.exists());
-        assert!(dangling.symlink_metadata().is_ok());
-
-        let env = UninstallEnv {
-            config_path: dangling.join("config.json"),
-            backup_dir: dir.join(r"ProgramData\WinMedic\backups"),
-            legacy_data_dir: None,
-            end_running_helper: Box::new(|| ()),
-            remove_helper_task: Box::new(|| Ok(false)),
-            remove_legacy_autostart: Box::new(|| Ok(false)),
-            delete_machine_anchors: Box::new(|| Ok(false)),
-        };
-        assert_eq!(run_uninstall_with(true, &env), exit_code::OK);
-        assert!(
-            dangling.symlink_metadata().is_err(),
-            "dangling junction must be removed by --purge"
-        );
-    }
-
-    #[test]
-    fn uninstall_ends_running_helper_before_removing_task_and_deleting_folders() {
-        use std::sync::Mutex;
-
-        // --uninstall --purge order: end_running_helper -> remove_helper_task ->
-        // remove_legacy_autostart -> folder deletion -> delete_machine_anchors.
-        let dir = TempDir::new("cli_uninstall_order_purge");
-        let appdata = dir.create_dir(r"Roaming\WinMedic");
-        let config_path = appdata.join("config.json");
-        std::fs::write(&config_path, "{}").unwrap();
-        let shared = dir.create_dir(r"ProgramData\WinMedic");
-        let backup_dir = shared.join("backups");
-        std::fs::create_dir_all(&backup_dir).unwrap();
-
-        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let env = UninstallEnv {
-            config_path,
-            backup_dir,
-            legacy_data_dir: None,
-            end_running_helper: {
-                let order = order.clone();
-                let appdata = appdata.clone();
-                let shared = shared.clone();
-                Box::new(move || {
-                    assert!(
-                        appdata.exists() && shared.exists(),
-                        "end_running_helper must run before folders are deleted"
-                    );
-                    order.lock().unwrap().push("end_running_helper");
-                })
-            },
-            remove_helper_task: {
-                let order = order.clone();
-                let appdata = appdata.clone();
-                Box::new(move || {
-                    assert!(
-                        appdata.exists(),
-                        "remove_helper_task must run before folders are deleted"
-                    );
-                    order.lock().unwrap().push("remove_helper_task");
-                    Ok(true)
-                })
-            },
-            remove_legacy_autostart: {
-                let order = order.clone();
-                Box::new(move || {
-                    order.lock().unwrap().push("remove_legacy_autostart");
-                    Ok(false)
-                })
-            },
-            delete_machine_anchors: {
-                let order = order.clone();
-                let appdata = appdata.clone();
-                let shared = shared.clone();
-                Box::new(move || {
-                    assert!(
-                        !appdata.exists() && !shared.exists(),
-                        "folders must already be deleted before delete_machine_anchors"
-                    );
-                    order.lock().unwrap().push("delete_machine_anchors");
-                    Ok(true)
-                })
-            },
-        };
-
-        assert_eq!(run_uninstall_with(true, &env), exit_code::OK);
-        assert_eq!(
-            *order.lock().unwrap(),
-            vec![
-                "end_running_helper",
-                "remove_helper_task",
-                "remove_legacy_autostart",
-                "delete_machine_anchors",
-            ]
-        );
-
-        // --uninstall without --purge also stops a running helper before removing the task.
-        let dir_keep = TempDir::new("cli_uninstall_order_keep");
-        let appdata_keep = dir_keep.create_dir(r"Roaming\WinMedic");
-        let config_keep = appdata_keep.join("config.json");
-        AppConfig::default().save_to(&config_keep).unwrap();
-
-        let keep_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let env_keep = UninstallEnv {
-            config_path: config_keep,
-            backup_dir: dir_keep.create_dir(r"ProgramData\WinMedic\backups"),
-            legacy_data_dir: None,
-            end_running_helper: {
-                let keep_order = keep_order.clone();
-                Box::new(move || keep_order.lock().unwrap().push("end_running_helper"))
-            },
-            remove_helper_task: {
-                let keep_order = keep_order.clone();
-                Box::new(move || {
-                    keep_order.lock().unwrap().push("remove_helper_task");
-                    Ok(true)
-                })
-            },
-            remove_legacy_autostart: {
-                let keep_order = keep_order.clone();
-                Box::new(move || {
-                    keep_order.lock().unwrap().push("remove_legacy_autostart");
-                    Ok(false)
-                })
-            },
-            delete_machine_anchors: Box::new(|| panic!("must not run without --purge")),
-        };
-
-        assert_eq!(run_uninstall_with(false, &env_keep), exit_code::OK);
-        assert_eq!(
-            *keep_order.lock().unwrap(),
-            vec![
-                "end_running_helper",
-                "remove_helper_task",
-                "remove_legacy_autostart",
-            ]
-        );
-    }
-
-    #[test]
-    fn compute_headless_exit_code_handles_all_cases() {
-        let crit = vec![Issue::new(
-            "c1",
-            "storage",
-            "Critical",
-            "Storage",
-            Severity::Critical,
-            RiskScore::Low,
-            "d",
-            "t",
-            "f",
-            vec![],
-        )];
-        assert_eq!(
-            compute_headless_exit_code(&crit, 0, 0, true, false),
-            exit_code::CANCELLED
-        );
-        assert_eq!(
-            compute_headless_exit_code(&crit, 0, 0, false, false),
-            exit_code::CRITICAL
-        );
-        assert_eq!(
-            compute_headless_exit_code(&crit, 0, 0, false, true),
-            exit_code::INTERNAL_ERROR
-        );
-        assert_eq!(
-            compute_headless_exit_code(&crit, 1, 0, false, true),
-            exit_code::FIX_FAILED
-        );
-    }
-
-    fn test_headless_env(
-        dir: &TempDir,
-        config: AppConfig,
-        cancel: CancellationToken,
+    fn env_of(
+        d: &TempDir,
+        mods: Vec<Md>,
+        sn: ScanSnapshotStore,
+        c: CancellationToken,
     ) -> HeadlessEnv {
-        test_headless_env_with_mock(
-            dir,
-            config,
-            cancel,
-            Arc::new(MockCommandRunner::with_default_success()),
-            ScanSnapshotStore::inert(),
-        )
-    }
-
-    fn test_headless_env_with_mock(
-        dir: &TempDir,
-        config: AppConfig,
-        cancel: CancellationToken,
-        mock: Arc<MockCommandRunner>,
-        snapshot_store: ScanSnapshotStore,
-    ) -> HeadlessEnv {
-        let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-        let engine = Arc::new(
-            DiagnosticEngine::with_runner(&config, mock.clone())
-                .with_audit_log(audit_logger.clone()),
-        );
+        let audit_logger = AuditLogger::with_dir_and_size(d.join("l"), 1 << 20);
+        let mut config = AppConfig::default();
+        (config.create_vss_before_repair, config.auto_backup_registry) = (false, false);
+        let eng = DiagnosticEngine::with_modules(mods).with_audit_log(audit_logger.clone());
+        let id = Identity {
+            profile: r"C:\Users\TestUser".into(),
+            user: "TestUser".into(),
+            computer: "TEST-PC".into(),
+            domain: String::new(),
+        };
+        let ai_prompt_context = AiPromptContext {
+            winmedic_version: "1".into(),
+            windows_build: "W".into(),
+            architecture: "x64".into(),
+            identity: id,
+        };
+        let offline_runner = Arc::new(MockCommandRunner::with_default_success());
         HeadlessEnv {
             config,
             config_status: ConfigStatus::Missing,
             audit_logger,
-            engine,
-            cancel,
-            snapshot_store,
-            offline_runner: mock,
+            engine: Arc::new(eng),
+            cancel: c,
+            snapshot_store: sn,
+            offline_runner,
             offline_live: false,
-            ai_prompt_context: AiPromptContext {
-                winmedic_version: "0.19.0".to_string(),
-                windows_build: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
-                architecture: "x64 (x86_64)".to_string(),
-                identity: crate::utils::crash_report::Identity {
-                    profile: r"C:\Users\TestUser".to_string(),
-                    user: "TestUser".to_string(),
-                    computer: "TEST-PC".to_string(),
-                    domain: String::new(),
-                },
-            },
+            ai_prompt_context,
         }
     }
-
-    #[tokio::test]
-    async fn headless_cancelled_scan_exits_cancelled_and_preserves_existing_report() {
-        let dir = TempDir::new("cli_cancelled");
-        let report_path = dir.write_file("report.html", "previous report");
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-
-        let env = test_headless_env(&dir, AppConfig::default(), cancel);
-        let args = parse(&["--scan", "--output", report_path.to_str().unwrap()]).unwrap();
-        let code = run_headless_with(args, env).await.unwrap();
-
-        assert_eq!(code, exit_code::CANCELLED);
-        assert_eq!(
-            std::fs::read_to_string(&report_path).unwrap(),
-            "previous report",
-            "cancelled scan must not overwrite existing report"
-        );
-    }
-
-    #[tokio::test]
-    async fn headless_scan_writes_json_report_to_output_path() {
-        let dir = TempDir::new("cli_scan_json");
-        let out_path = dir.join("report.json");
-        let env = test_headless_env(&dir, AppConfig::default(), CancellationToken::new());
-        let args = parse(&["--scan", "--json", "--output", out_path.to_str().unwrap()]).unwrap();
-        let _code = run_headless_with(args, env).await.unwrap();
-
-        let raw = std::fs::read_to_string(&out_path).expect("JSON report should be written");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON report");
-        assert!(parsed.get("health_score").is_some());
-    }
-
-    #[tokio::test]
-    async fn headless_scan_persists_snapshot_and_cancelled_scan_preserves_baseline() {
-        let dir = TempDir::new("cli_scan_diff");
-        let snap_path = dir.join("last_scan_snapshot.json");
-        let store = ScanSnapshotStore::at_path(&snap_path);
-
-        // Run 1: completes and persists snapshot.
-        let mock1 = Arc::new(MockCommandRunner::with_default_success());
-        let env1 = test_headless_env_with_mock(
-            &dir,
-            AppConfig::default(),
-            CancellationToken::new(),
-            mock1,
-            store.clone(),
-        );
-        let args = parse(&["--scan", "--json"]).unwrap();
-        let _ = run_headless_with(args.clone(), env1).await.unwrap();
-        let first = store
-            .load()
-            .expect("completed scan should save snapshot to configured store");
-
-        // Run 2 (cancelled): must NOT overwrite the saved baseline.
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let mock2 = Arc::new(MockCommandRunner::with_default_success());
-        let env2 = test_headless_env_with_mock(
-            &dir,
-            AppConfig::default(),
-            cancelled,
-            mock2,
-            store.clone(),
-        );
-        let code = run_headless_with(args, env2).await.unwrap();
-        assert_eq!(code, exit_code::CANCELLED);
-        assert_eq!(store.load(), Some(first));
-    }
-
-    fn make_fake_offline_dir(dir: &TempDir) -> PathBuf {
-        let win = dir.create_dir("Windows");
-        let cfg = dir.create_dir(r"Windows\System32\config");
-        std::fs::write(cfg.join("SYSTEM"), b"hive").unwrap();
-        std::fs::write(cfg.join("SOFTWARE"), b"hive").unwrap();
-        let logs = dir.create_dir(r"Windows\Logs\CBS");
-        std::fs::write(logs.join("CBS.log"), b"healthy\n").unwrap();
-        win
-    }
-
-    #[tokio::test]
-    async fn headless_offline_rejects_invalid_target_with_usage_exit_code() {
-        let dir = TempDir::new("cli_offline_invalid");
-        let mock = Arc::new(MockCommandRunner::new());
-        let env = test_headless_env_with_mock(
-            &dir,
-            AppConfig::default(),
-            CancellationToken::new(),
-            mock.clone(),
-            ScanSnapshotStore::inert(),
-        );
-        let args = parse(&["--offline", dir.join("MissingWin").to_str().unwrap()]).unwrap();
-        let code = run_headless_with(args, env).await.unwrap();
-        assert_eq!(code, exit_code::USAGE);
-        assert!(
-            mock.executed().is_empty(),
-            "no commands may run for invalid offline directory"
-        );
-    }
-
-    #[tokio::test]
-    async fn headless_offline_autofix_runs_dism_before_sfc_and_unloads_hives() {
-        use crate::utils::cmd::{CmdOutput, CommandRunner};
-        use std::time::Duration;
-        use tokio::sync::mpsc::Sender;
-
-        struct SfcLogMockRunner(Arc<MockCommandRunner>);
-
-        impl SfcLogMockRunner {
-            fn maybe_write_sfc_log(program: &str, args: &[&str]) {
-                if program == "sfc.exe"
-                    && let Some(log_arg) = args.iter().find_map(|a| a.strip_prefix("/OFFLOGFILE="))
-                {
-                    std::fs::write(
-                        log_arg,
-                        include_bytes!("../../tests/fixtures/files/cbs_sfc_scannow_repaired.bin"),
-                    )
-                    .unwrap();
-                }
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl CommandRunner for SfcLogMockRunner {
-            async fn run(
-                &self,
-                program: &str,
-                args: &[&str],
-                timeout_duration: Duration,
-            ) -> Result<CmdOutput, String> {
-                Self::maybe_write_sfc_log(program, args);
-                self.0.run(program, args, timeout_duration).await
-            }
-
-            async fn run_streaming(
-                &self,
-                program: &str,
-                args: &[&str],
-                log_tx: Option<Sender<String>>,
-                timeout_duration: Duration,
-            ) -> Result<CmdOutput, String> {
-                Self::maybe_write_sfc_log(program, args);
-                self.0
-                    .run_streaming(program, args, log_tx, timeout_duration)
-                    .await
-            }
-        }
-
-        let dir = TempDir::new("cli_offline_autofix");
-        let win = make_fake_offline_dir(&dir);
-        let out_path = dir.join("offline_report.json");
-        let snap_path = dir.join("should_not_exist.json");
-
-        let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("The component store is repairable."),
-        );
-        mock.add_response(
-            "/RestoreHealth",
-            CmdOutput::ok("The restore operation completed successfully."),
-        );
-        mock.add_response(
-            "/SCANNOW",
-            CmdOutput::ok("Windows Resource Protection repaired corrupt files."),
-        );
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        mock.on_command(|program, args| {
-            if program == "reg.exe" && args.first() == Some(&"query") && args.get(2) == Some(&"/v")
-            {
-                let key = args.get(1)?.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
-                match args.get(3).copied() {
-                    Some("Shell") => Some(Ok(CmdOutput::ok(format!(
-                        "{key}\r\n    Shell    REG_SZ    explorer.exe\r\n"
-                    )))),
-                    Some("Userinit") => Some(Ok(CmdOutput::ok(format!(
-                        "{key}\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n"
-                    )))),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        });
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
-
-        let mut env = test_headless_env_with_mock(
-            &dir,
-            AppConfig::default(),
-            CancellationToken::new(),
-            mock.clone(),
-            ScanSnapshotStore::at_path(&snap_path),
-        );
-        env.offline_runner = Arc::new(SfcLogMockRunner(mock.clone()));
-        let args = parse(&[
-            "--offline",
-            win.to_str().unwrap(),
-            "--auto-fix",
-            "--json",
-            "--output",
-            out_path.to_str().unwrap(),
-        ])
-        .unwrap();
-        let code = run_headless_with(args, env).await.unwrap();
-        assert_eq!(
-            code,
-            exit_code::OK,
-            "DISM and SFC repairs both succeeded so exit code must be OK"
-        );
-
-        // Offline scans must never overwrite the live machine's scan snapshot.
-        assert!(!snap_path.exists());
-        assert!(out_path.exists());
-
-        // Verify DISM /RestoreHealth executed before SFC /SCANNOW (Phase 4 -> Phase 5).
-        let executed = mock.executed();
-        let dism_pos = executed
-            .iter()
-            .position(|c| c.contains("/RestoreHealth"))
-            .expect("DISM /RestoreHealth must run");
-        let sfc_pos = executed
-            .iter()
-            .position(|c| c.contains("/SCANNOW"))
-            .expect("SFC /SCANNOW must run");
-        assert!(
-            dism_pos < sfc_pos,
-            "DISM must precede SFC in offline auto-fix: {executed:?}"
-        );
-
-        // Verify every reg load was matched by reg unload.
-        let load_count = executed
-            .iter()
-            .filter(|c| c.starts_with("reg.exe load "))
-            .count();
-        let unload_count = executed
-            .iter()
-            .filter(|c| c.starts_with("reg.exe unload "))
-            .count();
-        assert_eq!(load_count, 2);
-        assert_eq!(unload_count, 2);
-    }
-
-    #[tokio::test]
-    async fn headless_output_ai_writes_redacted_prompt_with_diff_and_respects_cancel() {
-        let dir = TempDir::new("cli_output_ai");
-        let snap_path = dir.join(crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME);
-        let store = ScanSnapshotStore::at_path(&snap_path);
-        let prev = ScanSnapshot::from_issues_at(
-            &[Issue::new(
-                "net_dns_failure",
-                "network",
-                "DNS broken on TEST-PC",
-                "Network",
-                Severity::Warning,
-                RiskScore::Low,
-                "desc",
-                "details",
-                "fix",
-                vec![],
-            )],
-            75,
-            "2026-12-12 08:00:00",
-        );
-        store.save(&prev).unwrap();
-
-        let ai_path = dir.join("ai_summary.md");
-        let env = test_headless_env_with_mock(
-            &dir,
-            AppConfig::default(),
-            CancellationToken::new(),
-            Arc::new(MockCommandRunner::with_default_success()),
-            store.clone(),
-        );
-        let args = parse(&["--scan", "--output-ai", ai_path.to_str().unwrap()]).unwrap();
-        let _code = run_headless_with(args, env).await.unwrap();
-
-        let prompt = std::fs::read_to_string(&ai_path).expect("AI prompt should be written");
-        assert!(prompt.starts_with("Help me diagnose and fix this Windows PC"));
-        assert!(prompt.contains("Windows 11 Pro 25H2, build 26200.9550"));
-        assert!(prompt.contains("## Changes Since Last Scan"));
-        assert!(
-            !prompt.contains("TEST-PC"),
-            "computer name must be redacted"
-        );
-        assert!(prompt.contains("<computer>"), "{prompt}");
-
-        // Cancelled scan must not overwrite the existing AI summary file.
-        let preserved = dir.write_file("preserved_ai.md", "previous ai prompt");
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let env_cancel = test_headless_env(&dir, AppConfig::default(), cancelled);
-        let args_cancel = parse(&["--scan", "--output-ai", preserved.to_str().unwrap()]).unwrap();
-        let code = run_headless_with(args_cancel, env_cancel).await.unwrap();
-        assert_eq!(code, exit_code::CANCELLED);
-        assert_eq!(
-            std::fs::read_to_string(&preserved).unwrap(),
-            "previous ai prompt"
-        );
-    }
-
-    #[tokio::test]
-    async fn headless_autofix_clears_stale_scan_diff_after_repairs_but_keeps_on_dry_run_and_scan() {
-        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
-        use tokio::sync::mpsc::Sender;
-
-        struct FakeFixModule {
-            fix_succeeds: bool,
-        }
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for FakeFixModule {
-            fn id(&self) -> &'static str {
-                "fake_mod"
-            }
-            fn name(&self) -> &'static str {
-                "Fake Module"
-            }
-            fn description(&self) -> &'static str {
-                "Test module"
-            }
-            fn icon(&self) -> &'static str {
-                "*"
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                Ok(vec![Issue::new(
-                    "fake_issue_1",
-                    "fake_mod",
-                    "Broken fake setting",
-                    "Tweaks",
-                    Severity::Critical,
-                    RiskScore::Low,
-                    "desc",
-                    "details",
-                    "fix it",
-                    vec!["Apply fake fix".to_string()],
-                )])
-            }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                if self.fix_succeeds {
-                    Ok("Fixed fake setting".to_string())
-                } else {
-                    Err("Simulated repair failure".to_string())
-                }
-            }
-        }
-
-        let make_env = |dir: &TempDir, store: ScanSnapshotStore, fix_succeeds: bool| {
-            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-            let engine = Arc::new(
-                DiagnosticEngine::with_modules(vec![Arc::new(FakeFixModule { fix_succeeds })])
-                    .with_audit_log(audit_logger.clone()),
-            );
-            let mut env = test_headless_env_with_mock(
-                dir,
-                AppConfig {
-                    create_vss_before_repair: false,
-                    ..AppConfig::default()
-                },
-                CancellationToken::new(),
-                Arc::new(MockCommandRunner::with_default_success()),
-                store,
-            );
-            env.audit_logger = audit_logger;
-            env.engine = engine;
-            env
-        };
-
-        let seed_baseline = |store: &ScanSnapshotStore| {
-            let prev = ScanSnapshot::from_issues_at(
-                &[Issue::new(
-                    "fake_issue_1",
-                    "fake_mod",
-                    "Broken fake setting",
-                    "Tweaks",
-                    Severity::Critical,
-                    RiskScore::Low,
-                    "desc",
-                    "details",
-                    "fix it",
-                    vec![],
-                )],
-                75,
-                "2026-12-12 08:00:00",
-            );
-            store.save(&prev).unwrap();
-        };
-
-        // 1. Real --auto-fix repairs the issue (fixed == 1) -> stale pre-repair
-        //    scan_diff MUST be omitted from --json stdout, --output, and --output-ai.
-        let dir_fix = TempDir::new("cli_autofix_clear_diff");
-        let store_fix = ScanSnapshotStore::at_path(dir_fix.join("snap.json"));
-        seed_baseline(&store_fix);
-        let out_fix = dir_fix.join("report.json");
-        let ai_fix = dir_fix.join("ai.md");
-        let args_fix = parse(&[
-            "--auto-fix",
-            "--no-vss",
-            "--json",
-            "--output",
-            out_fix.to_str().unwrap(),
-            "--output-ai",
-            ai_fix.to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut stdout_json_fix = Vec::new();
-        let code_fix = run_headless_impl(args_fix, make_env(&dir_fix, store_fix, true), |j| {
-            stdout_json_fix.push(j.to_string())
-        })
-        .await
-        .unwrap();
-        assert_eq!(code_fix, exit_code::OK);
-        assert_eq!(stdout_json_fix.len(), 1);
-
-        for (label, raw) in [
-            ("stdout --json", stdout_json_fix[0].as_str()),
-            (
-                "--output report.json",
-                &std::fs::read_to_string(&out_fix).unwrap(),
-            ),
-        ] {
-            let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
-            assert_eq!(doc["health_score"], 100, "{label}: {doc}");
-            assert_eq!(doc["issues"][0]["is_fixed"], true, "{label}: {doc}");
-            assert!(
-                doc.get("scan_diff").is_none(),
-                "{label} must omit stale pre-repair scan_diff after repairs: {doc}"
-            );
-        }
-        let ai_fix_text = std::fs::read_to_string(&ai_fix).unwrap();
-        assert!(
-            !ai_fix_text.contains("## Changes Since Last Scan"),
-            "--output-ai must omit stale pre-repair diff after repairs: {ai_fix_text}"
-        );
-
-        // 2. --auto-fix --dry-run does not mutate anything -> scan_diff MUST be kept.
-        let dir_dry = TempDir::new("cli_dryrun_keep_diff");
-        let store_dry = ScanSnapshotStore::at_path(dir_dry.join("snap.json"));
-        seed_baseline(&store_dry);
-        let out_dry = dir_dry.join("report.json");
-        let ai_dry = dir_dry.join("ai.md");
-        let args_dry = parse(&[
-            "--auto-fix",
-            "--dry-run",
-            "--json",
-            "--output",
-            out_dry.to_str().unwrap(),
-            "--output-ai",
-            ai_dry.to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut stdout_json_dry = Vec::new();
-        let _code_dry = run_headless_impl(args_dry, make_env(&dir_dry, store_dry, true), |j| {
-            stdout_json_dry.push(j.to_string())
-        })
-        .await
-        .unwrap();
-        assert_eq!(stdout_json_dry.len(), 1);
-
-        for (label, raw) in [
-            ("dry-run stdout --json", stdout_json_dry[0].as_str()),
-            (
-                "dry-run --output report.json",
-                &std::fs::read_to_string(&out_dry).unwrap(),
-            ),
-        ] {
-            let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
-            assert_eq!(doc["health_score"], 75, "{label}: {doc}");
-            assert_eq!(doc["issues"][0]["is_fixed"], false, "{label}: {doc}");
-            assert!(
-                doc.get("scan_diff").is_some(),
-                "{label} must retain scan_diff during dry-run: {doc}"
-            );
-        }
-        let ai_dry_text = std::fs::read_to_string(&ai_dry).unwrap();
-        assert!(
-            ai_dry_text.contains("## Changes Since Last Scan"),
-            "dry-run --output-ai must retain scan_diff: {ai_dry_text}"
-        );
-
-        // 3. Scan-only (--scan) -> scan_diff MUST be kept.
-        let dir_scan = TempDir::new("cli_scan_keep_diff");
-        let store_scan = ScanSnapshotStore::at_path(dir_scan.join("snap.json"));
-        seed_baseline(&store_scan);
-        let out_scan = dir_scan.join("report.json");
-        let ai_scan = dir_scan.join("ai.md");
-        let args_scan = parse(&[
-            "--scan",
-            "--json",
-            "--output",
-            out_scan.to_str().unwrap(),
-            "--output-ai",
-            ai_scan.to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut stdout_json_scan = Vec::new();
-        let _code_scan = run_headless_impl(args_scan, make_env(&dir_scan, store_scan, true), |j| {
-            stdout_json_scan.push(j.to_string())
-        })
-        .await
-        .unwrap();
-        assert_eq!(stdout_json_scan.len(), 1);
-        let scan_doc: serde_json::Value = serde_json::from_str(&stdout_json_scan[0]).unwrap();
-        assert!(scan_doc.get("scan_diff").is_some(), "{scan_doc}");
-        let out_scan_doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&out_scan).unwrap()).unwrap();
-        assert!(out_scan_doc.get("scan_diff").is_some(), "{out_scan_doc}");
-        assert!(
-            std::fs::read_to_string(&ai_scan)
-                .unwrap()
-                .contains("## Changes Since Last Scan")
-        );
-
-        // 4. --auto-fix when every repair fails (fixed == 0) -> issues/score unchanged,
-        //    so scan_diff remains accurate and is kept.
-        let dir_fail = TempDir::new("cli_autofix_fail_keep_diff");
-        let store_fail = ScanSnapshotStore::at_path(dir_fail.join("snap.json"));
-        seed_baseline(&store_fail);
-        let out_fail = dir_fail.join("report.json");
-        let args_fail = parse(&[
-            "--auto-fix",
-            "--no-vss",
-            "--json",
-            "--output",
-            out_fail.to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut stdout_json_fail = Vec::new();
-        let code_fail = run_headless_impl(args_fail, make_env(&dir_fail, store_fail, false), |j| {
-            stdout_json_fail.push(j.to_string())
-        })
-        .await
-        .unwrap();
-        assert_eq!(code_fail, exit_code::FIX_FAILED);
-        assert_eq!(stdout_json_fail.len(), 1);
-        let fail_doc: serde_json::Value = serde_json::from_str(&stdout_json_fail[0]).unwrap();
-        assert_eq!(fail_doc["health_score"], 75);
-        assert!(
-            fail_doc.get("scan_diff").is_some(),
-            "scan_diff must remain when fixed == 0: {fail_doc}"
-        );
-    }
-
-    #[tokio::test]
-    async fn headless_offline_autofix_flushes_pending_hive_unloads_after_repairs() {
-        use crate::utils::cmd::CmdOutput;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::mpsc::Sender;
-
-        struct DelayedUnloadCancelRunner {
-            cancel: CancellationToken,
-            loads: AtomicUsize,
-            unloads: AtomicUsize,
-        }
-
-        #[async_trait::async_trait]
-        impl CommandRunner for DelayedUnloadCancelRunner {
-            async fn run(
-                &self,
-                program: &str,
-                args: &[&str],
-                _timeout: Duration,
-            ) -> Result<CmdOutput, String> {
-                let cmd = format!("{program} {}", args.join(" "));
-                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"load") {
-                    self.loads.fetch_add(1, Ordering::SeqCst);
-                    return Ok(CmdOutput::ok(""));
-                }
-                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"unload") {
-                    // Simulate a slow `reg.exe unload` so returning before
-                    // `flush_pending_unloads` finishes would miss this unload (#5).
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    self.unloads.fetch_add(1, Ordering::SeqCst);
-                    return Ok(CmdOutput::ok(""));
-                }
-                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"add") {
-                    // Cancel mid-repair while the offline SOFTWARE hive is loaded.
-                    self.cancel.cancel();
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    return Ok(CmdOutput::ok(""));
-                }
-                if cmd.contains("Winlogon") && cmd.contains("/v Shell") {
-                    return Ok(CmdOutput::ok(
-                        "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    hijack.exe\r\n",
-                    ));
-                }
-                if cmd.contains("Winlogon") && cmd.contains("/v Userinit") {
-                    return Ok(CmdOutput::ok(
-                        "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
-                    ));
-                }
-                if cmd.contains("/CheckHealth") {
-                    return Ok(CmdOutput::ok("No component store corruption detected."));
-                }
-                Ok(CmdOutput::with_output(
-                    1,
-                    "",
-                    "ERROR: The system was unable to find the specified registry key or value.",
-                ))
-            }
-
-            async fn run_streaming(
-                &self,
-                program: &str,
-                args: &[&str],
-                _log_tx: Option<Sender<String>>,
-                timeout: Duration,
-            ) -> Result<CmdOutput, String> {
-                self.run(program, args, timeout).await
-            }
-        }
-
-        let dir = TempDir::new("cli_offline_repair_flush");
-        let win = make_fake_offline_dir(&dir);
-        let cancel = CancellationToken::new();
-        let runner = Arc::new(DelayedUnloadCancelRunner {
-            cancel: cancel.clone(),
-            loads: AtomicUsize::new(0),
-            unloads: AtomicUsize::new(0),
-        });
-
-        let mut env = test_headless_env_with_mock(
-            &dir,
-            AppConfig {
-                auto_backup_registry: false,
-                ..AppConfig::default()
-            },
-            cancel,
-            Arc::new(MockCommandRunner::new()),
-            ScanSnapshotStore::inert(),
-        );
-        env.offline_runner = runner.clone();
-
-        let args = parse(&["--offline", win.to_str().unwrap(), "--auto-fix", "--json"]).unwrap();
-        let _code = run_headless_impl(args, env, |_| ()).await.unwrap();
-
-        let loads = runner.loads.load(Ordering::SeqCst);
-        let unloads = runner.unloads.load(Ordering::SeqCst);
-        assert!(
-            loads >= 2,
-            "expected hive load during scan and repair, got {loads}"
-        );
-        assert_eq!(
-            unloads, loads,
-            "CLI must flush pending offline hive unloads after run_repairs (loads={loads}, unloads={unloads})"
-        );
-    }
-
-    #[test]
-    fn cli_only_and_skip_parse_headless_and_enforce_conflicts() {
-        let only =
-            CliCommand::resolve(parse(&["--only", " network, , STORAGE, "]).unwrap()).unwrap();
-        assert!(only.is_headless(), "--only must run headless, not open GUI");
-        assert!(!only.runs_repairs());
-        assert_eq!(only.crash_mode(), "--scan");
-        assert!(matches!(
-            only,
-            CliCommand::Scan(ScanCommand {
-                target: ScanTarget::Online {
-                    filter: Some(ModuleFilter::Only(ref ids))
-                },
-                ..
-            }) if ids == &vec!["network".to_string(), "STORAGE".to_string()]
-        ));
-
-        let skip =
-            CliCommand::resolve(parse(&["--skip", "tweaks,event_log", "--dry-run"]).unwrap())
+    async fn go(cmd: &str, env: HeadlessEnv) -> (u8, Vec<String>) {
+        let mut o = Vec::new();
+        let a =
+            CliArgs::try_parse_from(std::iter::once("w").chain(cmd.split_whitespace())).unwrap();
+        let code =
+            run_headless_cmd_with(CliCommand::resolve(a).unwrap(), env, |j| o.push(j.into()))
+                .await
                 .unwrap();
-        assert!(skip.is_headless(), "--skip must run headless, not open GUI");
-        assert!(skip.runs_repairs());
-        assert_eq!(skip.crash_mode(), "--dry-run");
-        assert!(matches!(
-            skip,
-            CliCommand::Scan(ScanCommand {
-                target: ScanTarget::Online {
-                    filter: Some(ModuleFilter::Skip(ref ids))
-                },
-                action: ScanAction::DryRun,
-                ..
-            }) if ids == &vec!["tweaks".to_string(), "event_log".to_string()]
-        ));
-
-        let autofix =
-            CliCommand::resolve(parse(&["--auto-fix", "--no-vss", "--only", "network"]).unwrap())
-                .unwrap();
-        assert!(autofix.is_headless());
-        assert!(autofix.runs_repairs());
-        assert_eq!(autofix.crash_mode(), "--auto-fix");
-
-        assert!(parse(&["--scan", "--only", "network", "--json"]).is_ok());
-        assert!(parse(&["--scan", "--skip", "tweaks", "--output", "r.json"]).is_ok());
-        assert!(parse(&["--scan", "--only", "network", "--output-ai", "a.md"]).is_ok());
-
-        let conflicts: &[&[&str]] = &[
-            &["--only", "network", "--skip", "storage"],
-            &["--only", "network", "--offline", r"D:\Windows"],
-            &["--skip", "tweaks", "--offline", r"D:\Windows"],
-            &["--only", "network", "--uninstall"],
-            &["--skip", "tweaks", "--uninstall"],
-            &["--only", "network", "--uninstall", "--purge"],
-            &["--skip", "tweaks", "--uninstall", "--purge"],
-            &["--only", "network", "--purge"],
-            &["--skip", "tweaks", "--purge"],
-            &["--only", "network", "--no-vss"],
-            &["--skip", "tweaks", "--no-vss"],
-            &["--only"],
-            &["--skip"],
-        ];
-        for argv in conflicts {
-            let err = parse(argv).expect_err(&format!("expected error for {argv:?}"));
-            assert_eq!(
-                exit_code::from_command_line(err.use_stderr()),
-                exit_code::USAGE,
-                "unexpected exit code for {argv:?}"
-            );
-        }
-
-        // Defensive checks for hand-built conflicting CliArgs structs.
-        let mut both = parse(&[]).unwrap();
-        both.only = Some("network".to_string());
-        both.skip = Some("storage".to_string());
-        assert!(CliCommand::resolve(both).is_err());
-
-        let mut with_offline = parse(&[]).unwrap();
-        with_offline.only = Some("network".to_string());
-        with_offline.offline = Some(PathBuf::from(r"D:\Windows"));
-        assert!(CliCommand::resolve(with_offline).is_err());
+        (code, o)
     }
-
-    #[tokio::test]
-    async fn headless_only_and_skip_validate_ids_and_preserve_snapshot_and_reports() {
-        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
-        use std::sync::Mutex;
-        use tokio::sync::mpsc::Sender;
-
-        struct SpyModule {
-            id: &'static str,
-            issue_id: &'static str,
-            severity: Severity,
-            scanned: Arc<Mutex<Vec<&'static str>>>,
-            fixed: Arc<Mutex<Vec<String>>>,
-        }
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for SpyModule {
-            fn id(&self) -> &'static str {
-                self.id
-            }
-            fn name(&self) -> &'static str {
-                self.id
-            }
-            fn description(&self) -> &'static str {
-                "Spy module"
-            }
-            fn icon(&self) -> &'static str {
-                "*"
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                self.scanned.lock().unwrap().push(self.id);
-                Ok(vec![Issue::new(
-                    self.issue_id,
-                    self.id,
-                    self.id,
-                    "Test",
-                    self.severity,
-                    RiskScore::Low,
-                    "desc",
-                    "details",
-                    "fix",
-                    vec!["Apply spy fix".to_string()],
-                )])
-            }
-            async fn fix(
-                &self,
-                issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                self.fixed.lock().unwrap().push(issue_id.to_string());
-                Ok(format!("fixed {issue_id}"))
-            }
-        }
-
-        let make_spy_env = |dir: &TempDir, store: ScanSnapshotStore| {
-            let scanned = Arc::new(Mutex::new(Vec::new()));
-            let fixed = Arc::new(Mutex::new(Vec::new()));
-            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-            let engine = Arc::new(
-                DiagnosticEngine::with_modules(vec![
-                    Arc::new(SpyModule {
-                        id: "network",
-                        issue_id: "net_1",
-                        severity: Severity::Warning,
-                        scanned: scanned.clone(),
-                        fixed: fixed.clone(),
-                    }),
-                    Arc::new(SpyModule {
-                        id: "storage",
-                        issue_id: "stor_1",
-                        severity: Severity::Critical,
-                        scanned: scanned.clone(),
-                        fixed: fixed.clone(),
-                    }),
-                ])
-                .with_audit_log(audit_logger.clone()),
-            );
-            let mut env = test_headless_env_with_mock(
-                dir,
-                AppConfig {
-                    create_vss_before_repair: false,
-                    ..AppConfig::default()
-                },
-                CancellationToken::new(),
-                Arc::new(MockCommandRunner::with_default_success()),
-                store,
-            );
-            env.audit_logger = audit_logger;
-            env.engine = engine;
-            (env, scanned, fixed)
-        };
-
-        let seed_baseline = |store: &ScanSnapshotStore| {
-            let prev = ScanSnapshot::from_issues_at(
-                &[
-                    Issue::new(
-                        "net_1",
-                        "network",
-                        "Old network warning",
-                        "Network",
-                        Severity::Warning,
-                        RiskScore::Low,
-                        "desc",
-                        "details",
-                        "fix",
-                        vec![],
-                    ),
-                    Issue::new(
-                        "stor_1",
-                        "storage",
-                        "Old storage critical",
-                        "Storage",
-                        Severity::Critical,
-                        RiskScore::Low,
-                        "desc",
-                        "details",
-                        "fix",
-                        vec![],
-                    ),
-                ],
-                65,
-                "2026-12-12 08:00:00",
-            );
-            store.save(&prev).unwrap();
-            prev
-        };
-
-        // 1. Unknown module ID, empty list, all-excluded --skip, and hand-built
-        //    conflicting flags all return USAGE (8) without scanning or touching files.
-        let dir_err = TempDir::new("cli_filter_invalid");
-        let snap_err = ScanSnapshotStore::at_path(dir_err.join("last_scan_snapshot.json"));
-        let baseline_err = seed_baseline(&snap_err);
-        let kept_report = dir_err.write_file("report.json", "keep");
-        let kept_ai = dir_err.write_file("ai.md", "keep");
-
-        let mut hand_built_conflict = parse(&[]).unwrap();
-        hand_built_conflict.only = Some("network".to_string());
-        hand_built_conflict.uninstall = true;
-
-        let invalid_cases = [
-            parse(&[
-                "--scan",
-                "--only",
-                "bogus",
-                "--output",
-                kept_report.to_str().unwrap(),
-                "--output-ai",
-                kept_ai.to_str().unwrap(),
-            ])
-            .unwrap(),
-            parse(&["--scan", "--only", " , , "]).unwrap(),
-            parse(&["--scan", "--skip", "   "]).unwrap(),
-            parse(&["--scan", "--skip", "network,storage"]).unwrap(),
-            hand_built_conflict,
-        ];
-        for args in invalid_cases {
-            let (env, scanned, fixed) = make_spy_env(&dir_err, snap_err.clone());
-            let code = run_headless_with(args, env).await.unwrap();
-            assert_eq!(code, exit_code::USAGE);
-            assert!(scanned.lock().unwrap().is_empty());
-            assert!(fixed.lock().unwrap().is_empty());
-            assert_eq!(snap_err.load(), Some(baseline_err.clone()));
-            assert_eq!(std::fs::read_to_string(&kept_report).unwrap(), "keep");
-            assert_eq!(std::fs::read_to_string(&kept_ai).unwrap(), "keep");
-        }
-
-        // 2. --only runs only matching modules, preserves snapshot, and omits scan_diff.
-        let dir_only = TempDir::new("cli_filter_only");
-        let snap_only = ScanSnapshotStore::at_path(dir_only.join("last_scan_snapshot.json"));
-        let baseline_only = seed_baseline(&snap_only);
-        let ai_only = dir_only.join("ai.md");
-        let (env_only, scanned_only, fixed_only) = make_spy_env(&dir_only, snap_only.clone());
-        let args_only = parse(&[
-            "--scan",
-            "--only",
-            " Network, ,",
-            "--json",
-            "--output-ai",
-            ai_only.to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut json_only = Vec::new();
-        let code_only = run_headless_impl(args_only, env_only, |j| json_only.push(j.to_string()))
-            .await
-            .unwrap();
-        assert_eq!(code_only, exit_code::WARNINGS);
-        assert_eq!(*scanned_only.lock().unwrap(), vec!["network"]);
-        assert!(fixed_only.lock().unwrap().is_empty());
-        assert_eq!(snap_only.load(), Some(baseline_only));
-        let doc_only: serde_json::Value = serde_json::from_str(&json_only[0]).unwrap();
-        assert_eq!(doc_only["issues"].as_array().unwrap().len(), 1);
-        assert_eq!(doc_only["issues"][0]["id"], "net_1");
-        assert!(doc_only.get("scan_diff").is_none());
-        assert!(
-            !std::fs::read_to_string(&ai_only)
-                .unwrap()
-                .contains("## Changes Since Last Scan")
-        );
-
-        // 3. --skip with --dry-run simulates only unskipped modules and preserves snapshot.
-        let dir_dry = TempDir::new("cli_filter_skip_dry");
-        let snap_dry = ScanSnapshotStore::at_path(dir_dry.join("last_scan_snapshot.json"));
-        let baseline_dry = seed_baseline(&snap_dry);
-        let (env_dry, scanned_dry, fixed_dry) = make_spy_env(&dir_dry, snap_dry.clone());
-        let args_dry = parse(&["--dry-run", "--skip", "storage", "--json"]).unwrap();
-        let mut json_dry = Vec::new();
-        let code_dry = run_headless_impl(args_dry, env_dry, |j| json_dry.push(j.to_string()))
-            .await
-            .unwrap();
-        assert_eq!(code_dry, exit_code::WARNINGS);
-        assert_eq!(*scanned_dry.lock().unwrap(), vec!["network"]);
-        assert!(fixed_dry.lock().unwrap().is_empty());
-        assert_eq!(snap_dry.load(), Some(baseline_dry));
-        let doc_dry: serde_json::Value = serde_json::from_str(&json_dry[0]).unwrap();
-        assert_eq!(doc_dry["issues"][0]["id"], "net_1");
-        assert_eq!(doc_dry["issues"][0]["is_fixed"], false);
-        assert!(doc_dry.get("scan_diff").is_none());
-
-        // 4. --only with --auto-fix repairs only selected module and preserves snapshot.
-        let dir_fix = TempDir::new("cli_filter_only_fix");
-        let snap_fix = ScanSnapshotStore::at_path(dir_fix.join("last_scan_snapshot.json"));
-        let baseline_fix = seed_baseline(&snap_fix);
-        let (env_fix, scanned_fix, fixed_fix) = make_spy_env(&dir_fix, snap_fix.clone());
-        let audit_fix = env_fix.audit_logger.clone();
-        let args_fix = parse(&["--auto-fix", "--no-vss", "--only", "network", "--json"]).unwrap();
-        let code_fix = run_headless_impl(args_fix, env_fix, |_| ()).await.unwrap();
-        assert_eq!(code_fix, exit_code::OK);
-        assert_eq!(*scanned_fix.lock().unwrap(), vec!["network"]);
-        assert_eq!(*fixed_fix.lock().unwrap(), vec!["net_1"]);
-        assert_eq!(snap_fix.load(), Some(baseline_fix));
-        assert!(
-            audit_fix
-                .get_history()
-                .iter()
-                .any(|e| e.action_type == "FIX" && e.module_id == "network"),
-            "filtered --auto-fix must preserve the engine audit logger"
-        );
+    async fn gm(cmd: &str, d: &TempDir, mods: Vec<Md>, sn: ScanSnapshotStore) -> (u8, Vec<String>) {
+        go(cmd, env_of(d, mods, sn, CancellationToken::new())).await
     }
-
     #[test]
-    fn cli_agent_flags_parse_modes_and_enforce_conflicts() {
-        type ModeCase<'a> = (&'a [&'a str], bool, bool, bool, &'a str);
-        let valid_cases: &[ModeCase<'_>] = &[
-            (&["--status"], true, true, false, "--status"),
-            (
-                &["--status", "--json", "--redact"],
-                true,
-                true,
-                false,
-                "--status",
-            ),
-            (&["--show", "net_dns"], true, true, false, "--show"),
-            (
-                &["--show", "net_dns", "--json", "--redact"],
-                true,
-                true,
-                false,
-                "--show",
-            ),
-            (&["--list-modules"], true, true, false, "--list-modules"),
-            (
-                &["--list-modules", "--json", "--redact"],
-                true,
-                true,
-                false,
-                "--list-modules",
-            ),
-            (&["--history"], true, true, false, "--history"),
-            (
-                &["--history", "--last", "5", "--json", "--redact"],
-                true,
-                true,
-                false,
-                "--history",
-            ),
-            (&["--fix", "a,b"], true, false, true, "--fix"),
-            (
-                &[
-                    "--fix",
-                    "a",
-                    "--fix",
-                    "b,c",
-                    "--verify",
-                    "--allow-high-risk",
-                    "--no-vss",
-                    "--json",
-                    "--redact",
-                ],
-                true,
-                false,
-                true,
-                "--fix",
-            ),
-            (
-                &["--dry-run", "--fix", "a,b", "--json", "--redact"],
-                true,
-                false,
-                true,
-                "--dry-run --fix",
-            ),
-            (&["--backups"], true, false, false, "--backups"),
-            (
-                &["--backups", "--json", "--redact"],
-                true,
-                false,
-                false,
-                "--backups",
-            ),
-            (
-                &["--rollback", "reg_1.reg"],
-                true,
-                false,
-                false,
-                "--rollback",
-            ),
-            (
-                &["--dry-run", "--rollback", "reg_1.reg", "--json", "--redact"],
-                true,
-                false,
-                false,
-                "--dry-run --rollback",
-            ),
-            (&["--archive", "net_dns"], true, false, false, "--archive"),
-            (
-                &["--unarchive", "net_dns", "--json", "--redact"],
-                true,
-                false,
-                false,
-                "--unarchive",
-            ),
-            (
-                &["--scan", "--json", "--redact"],
-                true,
-                false,
-                false,
-                "--scan",
-            ),
-            (&["--redact"], true, false, false, "--scan"),
-            (
-                &["--offline", r"D:\Windows", "--scan", "--redact"],
-                true,
-                false,
-                false,
-                "--offline",
-            ),
-        ];
-
-        for &(argv, headless, read_only, repairs, mode) in valid_cases {
-            let parsed = parse(argv).unwrap_or_else(|e| panic!("expected ok for {argv:?}: {e}"));
-            let cmd = CliCommand::resolve(parsed)
-                .unwrap_or_else(|e| panic!("CliCommand::resolve for {argv:?}: {e}"));
-            assert_eq!(cmd.is_headless(), headless, "is_headless for {argv:?}");
-            assert_eq!(
-                cmd.is_read_only_inspection(),
-                read_only,
-                "is_read_only_inspection for {argv:?}"
-            );
-            assert_eq!(cmd.runs_repairs(), repairs, "runs_repairs for {argv:?}");
-            assert_eq!(cmd.crash_mode(), mode, "crash_mode for {argv:?}");
-        }
-
-        let repeated = parse(&["--fix", "a", "--fix", "b,c"]).unwrap();
-        assert_eq!(repeated.fix, vec!["a", "b,c"]);
-        let with_last = parse(&["--history", "--last", "7"]).unwrap();
-        assert_eq!(with_last.last, Some(7));
-
-        let invalid_cases: &[&[&str]] = &[
-            // Requirements
-            &["--last", "5"],
-            &["--status", "--last", "5"],
-            &["--allow-high-risk"],
-            &["--verify"],
-            &["--auto-fix", "--allow-high-risk"],
-            &["--auto-fix", "--verify"],
-            &["--scan", "--allow-high-risk"],
-            &["--scan", "--verify"],
-            &["--status", "--allow-high-risk"],
-            &["--status", "--verify"],
-            &["--no-vss"],
-            // Incompatible with --dry-run
-            &["--fix", "a", "--dry-run", "--allow-high-risk"],
-            &["--fix", "a", "--dry-run", "--verify"],
-            &["--fix", "a", "--dry-run", "--no-vss"],
-            &["--status", "--dry-run"],
-            &["--show", "a", "--dry-run"],
-            &["--list-modules", "--dry-run"],
-            &["--history", "--dry-run"],
-            &["--backups", "--dry-run"],
-            &["--archive", "a", "--dry-run"],
-            &["--unarchive", "a", "--dry-run"],
-            // Mutual exclusion among new agent commands
-            &["--status", "--show", "a"],
-            &["--status", "--list-modules"],
-            &["--status", "--history"],
-            &["--status", "--fix", "a"],
-            &["--status", "--backups"],
-            &["--show", "a", "--rollback", "r.reg"],
-            &["--list-modules", "--archive", "a"],
-            &["--history", "--unarchive", "a"],
-            &["--fix", "a", "--backups"],
-            &["--fix", "a", "--rollback", "r.reg"],
-            &["--fix", "a", "--archive", "a"],
-            &["--fix", "a", "--unarchive", "a"],
-            &["--backups", "--rollback", "r.reg"],
-            &["--backups", "--archive", "a"],
-            &["--rollback", "r.reg", "--unarchive", "a"],
-            &["--archive", "a", "--unarchive", "a"],
-            // Mutual exclusion with scan/auto-fix/filter/output/offline
-            &["--status", "--scan"],
-            &["--show", "a", "--auto-fix"],
-            &["--list-modules", "--only", "network"],
-            &["--history", "--skip", "tweaks"],
-            &["--fix", "a", "--scan"],
-            &["--fix", "a", "--auto-fix"],
-            &["--fix", "a", "--only", "network"],
-            &["--fix", "a", "--skip", "tweaks"],
-            &["--fix", "a", "--offline", r"D:\Windows"],
-            &["--fix", "a", "--output", "out.json"],
-            &["--fix", "a", "--output-ai", "ai.md"],
-            &["--backups", "--scan"],
-            &["--rollback", "r.reg", "--offline", r"D:\Windows"],
-            &["--archive", "a", "--output", "out.html"],
-            &["--unarchive", "a", "--output-ai", "ai.md"],
-            // Mutual exclusion with --uninstall / --purge
-            &["--uninstall", "--status"],
-            &["--uninstall", "--redact"],
-            &["--uninstall", "--fix", "a"],
-            &["--uninstall", "--backups"],
-            &["--uninstall", "--archive", "a"],
-            &["--uninstall", "--purge", "--redact"],
-            &["--uninstall", "--purge", "--fix", "a"],
-            &["--uninstall", "--purge", "--rollback", "r.reg"],
-            &["--purge", "--status"],
-            &["--purge", "--unarchive", "a"],
-        ];
-
-        for argv in invalid_cases {
-            let err = parse(argv).expect_err(&format!("expected conflict/error for {argv:?}"));
-            assert_eq!(
-                exit_code::from_command_line(err.use_stderr()),
-                exit_code::USAGE,
-                "unexpected exit code for {argv:?}"
-            );
-        }
-
-        // Defensive checks for hand-built conflicting structs.
-        let mut bad_fix = parse(&[]).unwrap();
-        bad_fix.fix = vec!["a".to_string()];
-        bad_fix.auto_fix = true;
-        assert!(CliCommand::resolve(bad_fix).is_err());
-
-        let mut bad_last = parse(&[]).unwrap();
-        bad_last.last = Some(3);
-        assert!(CliCommand::resolve(bad_last).is_err());
-
-        let mut bad_verify = parse(&[]).unwrap();
-        bad_verify.fix = vec!["a".to_string()];
-        bad_verify.dry_run = true;
-        bad_verify.verify = true;
-        assert!(CliCommand::resolve(bad_verify).is_err());
-    }
-
-    #[tokio::test]
-    async fn headless_fix_and_scan_redact_dispatch_cleanly() {
-        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::sync::mpsc::Sender;
-
-        struct RedactFixModule {
-            fixed: Arc<AtomicBool>,
-        }
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for RedactFixModule {
-            fn id(&self) -> &'static str {
-                "redact_mod"
-            }
-            fn name(&self) -> &'static str {
-                "Redact Module"
-            }
-            fn description(&self) -> &'static str {
-                "Test module"
-            }
-            fn icon(&self) -> &'static str {
-                "*"
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                if self.fixed.load(Ordering::SeqCst) {
-                    return Ok(Vec::new());
+    fn uninstall_and_exit_code_contracts() {
+        let d = TempDir::new("cli_u");
+        let (ad, sh) = (
+            d.create_dir(r"Roaming\WinMedic"),
+            d.create_dir(r"ProgramData\WinMedic"),
+        );
+        let leg = d.create_dir(r"Legacy\WinMedic");
+        let (cfg, bak) = (ad.join("config.json"), sh.join("backups"));
+        AppConfig::default().save_to(&cfg).unwrap();
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(leg.join("c"), "{}").unwrap();
+        let ord = Arc::new(Mutex::new(Vec::new()));
+        let mk = |c, b, l, o: Arc<Mutex<Vec<&'static str>>>| {
+            let p = |t| {
+                let x = o.clone();
+                move || {
+                    x.lock().unwrap().push(t);
+                    Ok(t == "t" || t == "k")
                 }
-                Ok(vec![Issue::new(
-                    "redact_issue_1",
-                    "redact_mod",
-                    r"Issue on TEST-PC for C:\Users\TestUser",
-                    "Network",
-                    Severity::Warning,
-                    RiskScore::Low,
-                    "desc for TestUser",
-                    r"path C:\Users\TestUser\file.log",
-                    "fix on TEST-PC",
-                    vec![r"Clean C:\Users\TestUser\file.log".to_string()],
-                )])
+            };
+            let oe = o.clone();
+            UninstallEnv {
+                config_path: c,
+                backup_dir: b,
+                legacy_data_dir: l,
+                end_running_helper: Box::new(move || oe.lock().unwrap().push("e")),
+                remove_helper_task: Box::new(p("t")),
+                remove_legacy_autostart: Box::new(p("a")),
+                delete_machine_anchors: Box::new(p("k")),
             }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                self.fixed.store(true, Ordering::SeqCst);
-                Ok("Repaired on TEST-PC".to_string())
-            }
+        };
+        let keep = mk(cfg.clone(), bak.clone(), Some(leg.clone()), ord.clone());
+        assert!(run_uninstall_with(false, &keep) == 0 && ad.exists() && leg.exists());
+        ord.lock().unwrap().clear();
+        let purge = mk(cfg, bak, Some(leg), ord.clone());
+        assert!(run_uninstall_with(true, &purge) == 0 && !ad.exists() && !sh.exists());
+        assert_eq!(*ord.lock().unwrap(), ["e", "t", "a", "k"]);
+        let bad = mk(
+            r".\WinMedic\config.json".into(),
+            r"C:\NotWinMedic\b".into(),
+            None,
+            ord,
+        );
+        assert_eq!(run_uninstall_with(true, &bad), 5);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let (tgt, lnk) = (d.create_dir("gone"), d.create_dir("R").join("WinMedic"));
+            let mut cm = std::process::Command::new("cmd.exe");
+            cm.args(["/d", "/c", "mklink", "/J"])
+                .arg(&lnk)
+                .arg(&tgt)
+                .creation_flags(0x0800_0000);
+            assert!(cm.output().unwrap().status.success());
+            std::fs::remove_dir(&tgt).unwrap();
+            let je = mk(
+                lnk.join("config.json"),
+                lnk.join("backups"),
+                None,
+                Arc::default(),
+            );
+            assert!(run_uninstall_with(true, &je) == 0 && lnk.symlink_metadata().is_err());
         }
-
-        let make_env = |dir: &TempDir, fixed: Arc<AtomicBool>| {
-            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-            let engine = Arc::new(
-                DiagnosticEngine::with_modules(vec![Arc::new(RedactFixModule { fixed })])
-                    .with_audit_log(audit_logger.clone()),
-            );
-            let mut env = test_headless_env_with_mock(
-                dir,
-                AppConfig {
-                    create_vss_before_repair: false,
-                    ..AppConfig::default()
-                },
-                CancellationToken::new(),
-                Arc::new(MockCommandRunner::with_default_success()),
-                ScanSnapshotStore::inert(),
-            );
-            env.audit_logger = audit_logger;
-            env.engine = engine;
-            env
-        };
-
-        // 1. `--scan --json --redact` scrubs identity values while preserving structure.
-        let dir_scan = TempDir::new("cli_scan_redact");
-        let fixed_scan = Arc::new(AtomicBool::new(false));
-        let mut scan_out = Vec::new();
-        let code_scan = run_headless_impl(
-            parse(&["--scan", "--json", "--redact"]).unwrap(),
-            make_env(&dir_scan, fixed_scan.clone()),
-            |j| scan_out.push(j.to_string()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(code_scan, exit_code::WARNINGS);
-        assert_eq!(scan_out.len(), 1);
-        assert!(!scan_out[0].contains("TEST-PC"));
-        assert!(!scan_out[0].contains("TestUser"));
-        let scan_doc: serde_json::Value = serde_json::from_str(&scan_out[0]).unwrap();
-        assert_eq!(scan_doc["issues"][0]["id"], "redact_issue_1");
-        assert!(!fixed_scan.load(Ordering::SeqCst));
-
-        // 2. `--fix ... --verify --no-vss --json --redact` dispatches to `cli_fix`.
-        let dir_fix = TempDir::new("cli_fix_dispatch");
-        let fixed_flag = Arc::new(AtomicBool::new(false));
-        let mut fix_out = Vec::new();
-        let code_fix = run_headless_impl(
-            parse(&[
-                "--fix",
-                "redact_issue_1",
-                "--no-vss",
-                "--verify",
-                "--json",
-                "--redact",
-            ])
-            .unwrap(),
-            make_env(&dir_fix, fixed_flag.clone()),
-            |j| fix_out.push(j.to_string()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(code_fix, exit_code::OK);
-        assert!(fixed_flag.load(Ordering::SeqCst));
-        assert_eq!(fix_out.len(), 1);
-        assert!(!fix_out[0].contains("TEST-PC"));
-        assert!(!fix_out[0].contains("TestUser"));
-        let fix_doc: serde_json::Value = serde_json::from_str(&fix_out[0]).unwrap();
-        assert_eq!(fix_doc["mode"], "repair");
-        assert_eq!(fix_doc["results"][0]["issue_id"], "redact_issue_1");
-        assert_eq!(fix_doc["results"][0]["verified_resolved"], true);
-
-        // 3. Resolved `--list-modules` dispatched via `run_inspection_command_with`.
-        let dir_insp = TempDir::new("cli_inspect_dispatch");
-        let insp_env = cli_inspect::InspectEnv {
-            scan_state_path: dir_insp.join("last_scan.json"),
-            snapshot_store: ScanSnapshotStore::inert(),
-            history_path: dir_insp.join("history.jsonl"),
-            identity: Identity {
-                profile: r"C:\Users\TestUser".to_string(),
-                user: "TestUser".to_string(),
-                computer: "TEST-PC".to_string(),
-                domain: String::new(),
-            },
-            check_reboot_pending: Box::new(cli_inspect::RebootPendingStatus::default),
-            list_modules: Box::new(Vec::new),
-        };
-        let CliCommand::Inspect { command, output } =
-            CliCommand::resolve(parse(&["--list-modules", "--json"]).unwrap()).unwrap()
-        else {
-            panic!("expected Inspect command");
-        };
-        let list_outcome = run_inspection_command_with(&command, output, &insp_env);
-        assert_eq!(list_outcome.exit_code, exit_code::OK);
-        assert!(!list_outcome.is_error());
-        let list_doc: serde_json::Value =
-            serde_json::from_str(list_outcome.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(list_doc["count"], 0);
-
-        // 4. `redact_via_json` preserves enum fields even if identity tokens match enum names.
-        let enum_collision = Identity {
-            profile: String::new(),
-            user: "Info".to_string(),
-            computer: "Low".to_string(),
-            domain: String::new(),
-        };
-        let issue = Issue::new(
-            "enum_safe_1",
+        let (c, w) = (
+            [iss("c", "s", Severity::Critical, "C")],
+            [iss("w", "s", Severity::Warning, "W")],
+        );
+        for (i, ff, fm, can, ms, exp) in [
+            (&[][..], 0, 0, false, false, 0),
+            (&w[..], 0, 0, false, false, 1),
+            (&c[..], 0, 0, false, false, 2),
+            (&c[..], 1, 0, false, true, 3),
+            (&c[..], 0, 0, false, true, 5),
+            (&c[..], 0, 0, true, false, 6),
+            (&[][..], 0, 1, false, false, 7),
+        ] {
+            assert_eq!(compute_headless_exit_code(i, ff, fm, can, ms), exp);
+        }
+    }
+    #[tokio::test]
+    async fn headless_scan_fix_diff_redact_and_offline() {
+        let (d, sc): (TempDir, Sc) = (TempDir::new("cli_e"), Arc::default());
+        let st = ScanSnapshotStore::at_path(d.join("snap.json"));
+        let w1 = iss(
+            "n1",
             "network",
-            "Info host Low failed",
-            "Network",
-            Severity::Info,
-            RiskScore::Low,
-            "desc",
-            "details",
-            "fix",
-            vec![],
-        );
-        let safe_issue = redact_via_json(&issue, &enum_collision).unwrap();
-        assert_eq!(safe_issue.severity, Severity::Info);
-        assert_eq!(safe_issue.risk_score, RiskScore::Low);
-        assert!(!safe_issue.title.contains("Info"));
-        assert!(!safe_issue.title.contains("Low"));
-    }
-
-    #[tokio::test]
-    async fn headless_output_reports_redact_hostname_across_json_md_and_html() {
-        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
-        use tokio::sync::mpsc::Sender;
-
-        struct LeakyModule;
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for LeakyModule {
-            fn id(&self) -> &'static str {
-                "leaky_mod"
-            }
-            fn name(&self) -> &'static str {
-                "Leaky Module"
-            }
-            fn description(&self) -> &'static str {
-                "Test module"
-            }
-            fn icon(&self) -> &'static str {
-                "*"
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                Ok(vec![Issue::new(
-                    "leaky_issue_1",
-                    "leaky_mod",
-                    r"Fault on TEST-PC for C:\Users\TestUser\net.log",
-                    "Network",
-                    Severity::Warning,
-                    RiskScore::Low,
-                    "desc for TestUser on TEST-PC",
-                    r"C:\Users\TestUser\trace.log on TEST-PC",
-                    "fix on TEST-PC",
-                    vec![r"Clean C:\Users\TestUser\trace.log".to_string()],
-                )])
-            }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                Ok(String::new())
-            }
-        }
-
-        let dir = TempDir::new("cli_output_redact_hostname");
-        let real_host = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .ok()
-            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("Windows PC"));
-
-        for filename in ["report.json", "report.md", "report.html"] {
-            let out_path = dir.join(filename);
-            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-            let engine = Arc::new(
-                DiagnosticEngine::with_modules(vec![Arc::new(LeakyModule)])
-                    .with_audit_log(audit_logger.clone()),
-            );
-            let mut env = test_headless_env_with_mock(
-                &dir,
-                AppConfig::default(),
-                CancellationToken::new(),
-                Arc::new(MockCommandRunner::with_default_success()),
-                ScanSnapshotStore::inert(),
-            );
-            env.audit_logger = audit_logger;
-            env.engine = engine;
-
-            let mut stdout_json = Vec::new();
-            let args = parse(&[
-                "--scan",
-                "--json",
-                "--redact",
-                "--output",
-                out_path.to_str().unwrap(),
-            ])
-            .unwrap();
-            let code = run_headless_impl(args, env, |j| stdout_json.push(j.to_string()))
-                .await
-                .unwrap();
-            assert_eq!(code, exit_code::WARNINGS, "{filename}");
-            assert_eq!(stdout_json.len(), 1, "{filename}");
-            let stdout_doc: serde_json::Value = serde_json::from_str(&stdout_json[0]).unwrap();
-            assert_eq!(stdout_doc["hostname"], REDACTED_HOSTNAME, "{filename}");
-
-            let raw = std::fs::read_to_string(&out_path).unwrap();
-            let lower = raw.to_lowercase();
-            assert!(
-                !lower.contains("test-pc"),
-                "{filename} leaked synthetic computer name"
-            );
-            assert!(
-                !lower.contains("testuser"),
-                "{filename} leaked synthetic user name"
-            );
-            if let Some(ref host) = real_host {
-                assert!(
-                    !lower.contains(&host.to_lowercase()),
-                    "{filename} leaked host machine name"
-                );
-            }
-
-            if filename.ends_with(".json") {
-                let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                assert_eq!(doc["hostname"], REDACTED_HOSTNAME);
-                assert_eq!(doc["issues"][0]["id"], "leaky_issue_1");
-            } else if filename.ends_with(".md") {
-                assert!(raw.contains(r"\<computer\>"));
-            } else {
-                assert!(raw.contains("&lt;computer&gt;"));
-                assert!(!raw.contains("<computer>"));
-            }
-        }
-    }
-
-    #[test]
-    fn scan_start_line_redacts_offline_dir_under_redact() {
-        let identity = Identity {
-            profile: r"C:\Users\TestUser".to_string(),
-            user: "TestUser".to_string(),
-            computer: "TEST-PC".to_string(),
-            domain: "CORP".to_string(),
-        };
-        let engine = Arc::new(DiagnosticEngine::with_modules(Vec::new()));
-        let offline_path = Path::new(r"C:\Users\TestUser\Mounts\TEST-PC\Windows");
-        let prepared = PreparedScan {
-            engine,
-            selected_modules: None,
-            offline_dir: Some(offline_path),
-        };
-
-        for (redact, expect_leaked) in [(true, false), (false, true)] {
-            let ctx = ScanRenderCtx {
-                output: OutputOptions {
-                    json: false,
-                    redact,
-                },
-                identity: &identity,
-            };
-            let line = ctx.format_scan_start_line(&prepared);
-            let lower = line.to_lowercase();
-            assert_eq!(
-                lower.contains("testuser"),
-                expect_leaked,
-                "redact={redact}: {line}"
-            );
-            assert_eq!(
-                lower.contains("test-pc"),
-                expect_leaked,
-                "redact={redact}: {line}"
-            );
-            if redact {
-                assert!(line.contains("%USERPROFILE%"), "{line}");
-                assert!(line.contains("<computer>"), "{line}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn headless_failed_module_suppresses_scan_diff_and_preserves_baseline() {
-        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
-        use tokio::sync::mpsc::Sender;
-
-        struct StubModule {
-            id: &'static str,
-            outcome: Result<Vec<Issue>, &'static str>,
-        }
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for StubModule {
-            fn id(&self) -> &'static str {
-                self.id
-            }
-            fn name(&self) -> &'static str {
-                self.id
-            }
-            fn description(&self) -> &'static str {
-                "Stub diagnostic module"
-            }
-            fn icon(&self) -> &'static str {
-                "*"
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                match &self.outcome {
-                    Ok(issues) => Ok(issues.clone()),
-                    Err(err) => Err((*err).to_string()),
-                }
-            }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                Ok(String::new())
-            }
-        }
-
-        const BASELINE_TS: &str = "2026-12-12 08:00:00";
-
-        let ok_issue = Issue::new(
-            "ok_issue_1",
-            "ok_mod",
-            "Open warning in ok_mod",
-            "Network",
             Severity::Warning,
-            RiskScore::Low,
-            "desc",
-            "details",
-            "fix",
-            vec![],
+            r"TEST-PC C:\Users\TestUser",
         );
-        let flaky_baseline_issue = Issue::new(
-            "flaky_issue_1",
-            "flaky_mod",
-            "Prior issue in flaky_mod",
-            "Storage",
-            Severity::Warning,
-            RiskScore::Low,
-            "desc",
-            "details",
-            "fix",
-            vec![],
+        let c1 = iss("s1", "storage", Severity::Critical, "D");
+        let (oj, ai, kept) = (
+            d.join("r.json"),
+            d.join("ai.md"),
+            d.write_file("k.html", "prev"),
         );
-
-        let cases = [
-            (
-                "failed_module_json",
-                true,
-                true,
-                false,
-                exit_code::INCOMPLETE,
-            ),
-            (
-                "failed_module_console",
-                true,
-                false,
-                false,
-                exit_code::INCOMPLETE,
-            ),
-            ("all_succeeded_json", false, true, true, exit_code::WARNINGS),
-        ];
-
-        for (case, fail_second_module, emit_json_flag, expect_diff, expected_code) in cases {
-            let dir = TempDir::new(&format!("cli_scan_diff_{case}"));
-            let snap_path = dir.join("last_scan_snapshot.json");
-            let store = ScanSnapshotStore::at_path(&snap_path);
-            let baseline = ScanSnapshot::from_issues_at(
-                &[ok_issue.clone(), flaky_baseline_issue.clone()],
-                70,
-                BASELINE_TS,
-            );
-            store.save(&baseline).unwrap();
-
-            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-            let flaky_outcome = if fail_second_module {
-                Err("simulated module failure")
-            } else {
-                Ok(Vec::new())
-            };
-            let engine = Arc::new(
-                DiagnosticEngine::with_modules(vec![
-                    Arc::new(StubModule {
-                        id: "ok_mod",
-                        outcome: Ok(vec![ok_issue.clone()]),
-                    }),
-                    Arc::new(StubModule {
-                        id: "flaky_mod",
-                        outcome: flaky_outcome,
-                    }),
-                ])
-                .with_audit_log(audit_logger.clone()),
-            );
-            let mut env = test_headless_env_with_mock(
-                &dir,
-                AppConfig::default(),
-                CancellationToken::new(),
-                Arc::new(MockCommandRunner::with_default_success()),
-                store.clone(),
-            );
-            env.audit_logger = audit_logger;
-            env.engine = engine;
-
-            let out_path = dir.join("report.json");
-            let ai_path = dir.join("ai.md");
-            let mut argv = vec![
-                "--scan",
-                "--output",
-                out_path.to_str().unwrap(),
-                "--output-ai",
-                ai_path.to_str().unwrap(),
-            ];
-            if emit_json_flag {
-                argv.push("--json");
-            }
-            let args = parse(&argv).unwrap();
-
-            let mut stdout_json = Vec::new();
-            let code = run_headless_impl(args, env, |j| stdout_json.push(j.to_string()))
-                .await
-                .unwrap();
-            assert_eq!(code, expected_code, "{case}");
-
-            if emit_json_flag {
-                assert_eq!(stdout_json.len(), 1, "{case}");
-                let stdout_doc: serde_json::Value = serde_json::from_str(&stdout_json[0]).unwrap();
-                let diff_val = stdout_doc.get("scan_diff");
-                assert_eq!(diff_val.is_some(), expect_diff, "{case}: {stdout_doc}");
-                if expect_diff {
-                    let parsed_diff: ScanDiff =
-                        serde_json::from_value(diff_val.unwrap().clone()).unwrap();
-                    assert_eq!(parsed_diff.previous_timestamp, BASELINE_TS, "{case}");
-                    assert_eq!(parsed_diff.resolved.len(), 1, "{case}");
-                    assert_eq!(parsed_diff.resolved[0].id, "flaky_issue_1", "{case}");
+        let (nw, sw) = (
+            m("network", Ok(vec![w1]), &sc),
+            m("storage", Ok(vec![c1.clone()]), &sc),
+        );
+        let cmd = format!(
+            "--scan --json --output {} --output-ai {}",
+            oj.display(),
+            ai.display()
+        );
+        let (c, _) = gm(&cmd, &d, vec![nw.clone(), sw], st.clone()).await;
+        assert!(c == 2 && !std::fs::read_to_string(&ai).unwrap().contains("TEST-PC"));
+        let base = st.load().unwrap();
+        let can = CancellationToken::new();
+        can.cancel();
+        let kc = format!("--scan --output {}", kept.display());
+        let (cc, _) = go(&kc, env_of(&d, vec![], st.clone(), can)).await;
+        let ktxt = std::fs::read_to_string(&kept).unwrap();
+        assert!(cc == 6 && ktxt == "prev" && st.load() == Some(base.clone()));
+        let es = vec![nw.clone(), m("storage", Err("x"), &sc)];
+        let (ic, io) = gm("--scan --json", &d, es, st.clone()).await;
+        assert!(
+            ic == 7 && jv(&io[0]).get("scan_diff").is_none() && st.load() == Some(base.clone())
+        );
+        sc.lock().unwrap().clear();
+        let bc = gm("--scan --only bogus", &d, vec![nw.clone()], st.clone())
+            .await
+            .0;
+        assert!(bc == 8 && sc.lock().unwrap().is_empty());
+        let fs = vec![nw.clone(), m("storage", Ok(vec![c1]), &sc)];
+        let (fc, fo) = gm("--scan --only network --json", &d, fs, st.clone()).await;
+        assert!(fc == 1 && jv(&fo[0]).get("scan_diff").is_none() && st.load() == Some(base));
+        let (_, dout) = gm(
+            "--auto-fix --dry-run --json",
+            &d,
+            vec![nw.clone()],
+            st.clone(),
+        )
+        .await;
+        let (ac, aout) = gm("--auto-fix --no-vss --json", &d, vec![nw.clone()], st).await;
+        assert!(
+            jv(&dout[0]).get("scan_diff").is_some()
+                && ac == 0
+                && jv(&aout[0]).get("scan_diff").is_none()
+        );
+        let inert = ScanSnapshotStore::inert;
+        for n in ["x.json", "x.md", "x.html"] {
+            let p = d.join(n);
+            let cmd = format!("--scan --json --redact --output {}", p.display());
+            let (rc, ro) = gm(&cmd, &d, vec![nw.clone()], inert()).await;
+            let low = std::fs::read_to_string(&p).unwrap().to_lowercase();
+            let red = jv(&ro[0])["hostname"] == REDACTED_HOSTNAME;
+            assert!(rc == 1 && red && !low.contains("test-pc") && !low.contains("testuser"));
+        }
+        let (xc, xo) = gm("--fix n1 --no-vss --json --redact", &d, vec![nw], inert()).await;
+        assert!(xc == 0 && !xo[0].contains("TEST-PC") && !xo[0].contains("TestUser"));
+        struct HR(Arc<Au>, Arc<Au>);
+        #[async_trait::async_trait]
+        impl CommandRunner for HR {
+            async fn run(&self, p: &str, a: &[&str], _: Duration) -> Result<CmdOutput, String> {
+                if p.eq_ignore_ascii_case("reg.exe") {
+                    if a.first() == Some(&"load") {
+                        self.0.fetch_add(1, SeqCst);
+                    }
+                    if a.first() == Some(&"unload") {
+                        self.1.fetch_add(1, SeqCst);
+                    }
                 }
-            } else {
-                assert!(stdout_json.is_empty(), "{case}");
+                Ok(CmdOutput::ok("No component store corruption detected."))
             }
-
-            let out_doc: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
-            assert_eq!(
-                out_doc.get("scan_diff").is_some(),
-                expect_diff,
-                "{case}: {out_doc}"
-            );
-
-            let ai_text = std::fs::read_to_string(&ai_path).unwrap();
-            assert_eq!(
-                ai_text.contains(BASELINE_TS),
-                expect_diff,
-                "{case}: AI summary baseline timestamp presence mismatch"
-            );
-
-            let stored = store.load().expect("baseline snapshot must remain present");
-            if fail_second_module {
-                assert_eq!(
-                    stored, baseline,
-                    "{case}: failed module must not overwrite baseline"
-                );
-            } else {
-                let ids: Vec<&str> = stored.issues.iter().map(|i| i.id.as_str()).collect();
-                assert_eq!(ids, vec!["ok_issue_1"], "{case}");
-                assert!(stored.previous_diff.is_some(), "{case}");
+            async fn run_streaming(
+                &self,
+                p: &str,
+                a: &[&str],
+                _: Option<Sender<String>>,
+                t: Duration,
+            ) -> Result<CmdOutput, String> {
+                self.run(p, a, t).await
             }
         }
+        let (ld, ul) = (Arc::new(Au::new(0)), Arc::new(Au::new(0)));
+        let mut oenv = env_of(&d, vec![], inert(), CancellationToken::new());
+        oenv.offline_runner = Arc::new(HR(ld.clone(), ul.clone()));
+        assert_eq!(
+            go(&format!("--offline {}", d.join("NoWin").display()), oenv)
+                .await
+                .0,
+            8
+        );
+        let (win, cfg) = (
+            d.create_dir("Windows"),
+            d.create_dir(r"Windows\System32\config"),
+        );
+        for f in ["SYSTEM", "SOFTWARE"] {
+            std::fs::write(cfg.join(f), b"h").unwrap();
+        }
+        let mut renv = env_of(&d, vec![], inert(), CancellationToken::new());
+        renv.offline_runner = Arc::new(HR(ld.clone(), ul.clone()));
+        let _ = go(
+            &format!("--offline {} --auto-fix --json", win.display()),
+            renv,
+        )
+        .await;
+        assert!(ld.load(SeqCst) > 0 && ul.load(SeqCst) == ld.load(SeqCst));
     }
 }

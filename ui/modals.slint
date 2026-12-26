@@ -1,25 +1,77 @@
 import { Theme } from "theme.slint";
 import { ModalState } from "types.slint";
 import {
+    CalloutBox,
     FluentButton,
-    FluentCard,
     FluentCheckbox,
     FluentDivider,
     FluentTextInput,
     KeyCap,
+    MonoBox,
     ScrollArea,
     StatusPill,
 } from "components/mod.slint";
 
-// Helper component so the numeric text input deterministically receives
-// keyboard focus and selects all existing text whenever SettingInput opens.
-component SettingInputDialog inherits FluentCard {
-    in property <bool> active: false;
+// Shared modal dialog frame with optional danger top bar, logo, and status pill.
+component ModalDialog inherits Rectangle {
+    in property <length> dialog-max-width: 560px;
+    in property <length> host-width;
     in property <string> title;
+    in property <string> badge-text: "";
+    in property <int> badge-tone: 0;
+    in property <bool> danger: false;
+    in property <bool> show-logo: false;
+    in property <string> accessible-title: "";
+    in property <length> dialog-padding: 20px;
+    in property <length> content-spacing: 8px;
+
+    width: Math.min(root.host-width - 48px, root.dialog-max-width);
+    border-radius: Theme.radius-lg;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: root.danger ? Theme.danger-border : Theme.border;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: root.accessible-title != "" ? root.accessible-title : root.title;
+
+    VerticalLayout {
+        spacing: 0px;
+        if root.danger : Rectangle { height: 4px; background: Theme.danger; }
+        VerticalLayout {
+            padding: root.dialog-padding;
+            spacing: root.content-spacing;
+
+            HorizontalLayout {
+                spacing: 8px; alignment: space-between;
+                HorizontalLayout {
+                    spacing: root.show-logo ? 10px : 8px; alignment: start; horizontal-stretch: 1;
+                    if root.show-logo : Image {
+                        source: @image-url("../assets/logo.png");
+                        width: 24px; height: 24px; y: (parent.height - self.height) / 2;
+                        image-fit: contain; accessible-role: image; accessible-label: "WinMedic";
+                    }
+                    Text {
+                        text: root.title; font-size: Theme.font-subtitle; font-weight: 600;
+                        color: root.danger ? Theme.red : Theme.text;
+                        wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                }
+                if root.badge-text != "" : StatusPill {
+                    text: root.badge-text; tone: root.badge-tone;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            @children
+        }
+    }
+}
+
+// Permanently mounted so focus-modal() can synchronously focus and select all.
+component SettingInputDialog inherits ModalDialog {
+    in property <bool> active: false;
     in property <string> range-hint;
     in property <string> buffer;
     in property <string> error;
-
     callback changed-text(string);
     callback submit();
     callback cancel();
@@ -30,86 +82,35 @@ component SettingInputDialog inherits FluentCard {
         field.focus-and-select-all();
     }
 
-    card-padding: 20px;
-    accessible-role: groupbox;
-    accessible-label: root.title;
-
-    Text {
-        text: root.title;
-        font-family: Theme.font-family;
-        font-size: Theme.font-subtitle;
-        font-weight: 600;
-        color: Theme.text;
-        wrap: word-wrap;
-    }
-
-    Text {
-        text: root.range-hint;
-        font-family: Theme.font-family;
-        font-size: Theme.font-caption;
-        color: Theme.muted;
-        wrap: word-wrap;
-    }
-
+    Text { text: root.range-hint; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
     field := FluentTextInput {
-        in-modal: true;
-        enabled: root.active;
-        text: root.buffer;
-        placeholder: "Enter a whole number";
+        in-modal: true; enabled: root.active;
+        text: root.buffer; placeholder: "Enter a whole number";
         accessible-name: root.title;
         edited(v) => { root.changed-text(v); }
         accepted(_) => { root.submit(); }
         focus-changed(f) => { root.focus-changed(f); }
     }
-
     if root.error != "" : Text {
-        text: root.error;
-        font-family: Theme.font-family;
-        font-size: Theme.font-caption;
-        color: Theme.red;
-        wrap: word-wrap;
-        accessible-role: text;
-        accessible-label: "Validation error: " + root.error;
+        text: root.error; font-size: Theme.font-caption; color: Theme.red; wrap: word-wrap;
+        accessible-role: text; accessible-label: "Validation error: " + root.error;
     }
-
     FluentDivider {}
-
     HorizontalLayout {
-        spacing: 8px;
-        alignment: end;
-
-        FluentButton {
-            in-modal: true;
-            enabled: root.active;
-            text: "Cancel";
-            shortcut: "Esc";
-            variant: "secondary";
-            clicked => { root.cancel(); }
-        }
-
-        FluentButton {
-            in-modal: true;
-            enabled: root.active;
-            text: "Save";
-            shortcut: "Enter";
-            variant: "primary";
-            clicked => { root.submit(); }
-        }
+        spacing: 8px; alignment: end;
+        FluentButton { in-modal: true; enabled: root.active; text: "Cancel"; shortcut: "Esc"; variant: "secondary"; clicked => { root.cancel(); } }
+        FluentButton { in-modal: true; enabled: root.active; text: "Save"; shortcut: "Enter"; variant: "primary"; clicked => { root.submit(); } }
     }
 }
 
-// Stacked modal overlays in strict precedence order:
-// 1 = Confirm > 2 = CrashReport > 3 = UsagePreview > 4 = UsageConsent
-// > 5 = SettingInput > 6 = Help.
+// Modal stack precedence: 1=Confirm > 2=CrashReport > 3=UsagePreview > 4=UsageConsent > 5=SettingInput > 6=Help.
 export component ModalOverlay inherits Rectangle {
     in property <ModalState> state;
-
     callback confirm-accept();
     callback confirm-dismiss();
     callback crash-send();
     callback crash-save();
     callback crash-close();
-    // Optional copy callbacks for integration wiring in app.slint/bridge.rs.
     callback crash-copy();
     callback usage-preview-open();
     callback usage-preview-close();
@@ -134,633 +135,210 @@ export component ModalOverlay inherits Rectangle {
     visible: root.state.active-modal != 0;
     background: Theme.scrim;
 
-    // Swallow background pointer and wheel events while any modal is active.
-    TouchArea {
-        scroll-event(_) => { accept }
-    }
+    // Swallow background pointer and wheel events while a modal is open.
+    TouchArea { scroll-event(_) => { accept } }
 
     modal-focus := FocusScope {
-        width: 100%;
-        height: 100%;
+        width: 100%; height: 100%;
         enabled: root.state.active-modal != 0;
 
         HorizontalLayout {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        alignment: center;
-        padding: 24px;
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            alignment: center; padding: 24px;
 
-        VerticalLayout {
-            alignment: center;
+            VerticalLayout {
+                alignment: center;
 
-            // 1: Confirmation modal (supports destructive/danger styling)
-            if root.state.active-modal == 1 : Rectangle {
-                width: Math.min(root.width - 48px, 540px);
-                border-radius: Theme.radius-lg;
-                background: Theme.card;
-                border-width: 1px;
-                border-color: root.state.confirm-is-danger ? Theme.danger-border : Theme.border;
-                clip: true;
-
-                accessible-role: groupbox;
-                accessible-label: root.state.confirm-title;
-
-                VerticalLayout {
-                    spacing: 0px;
-
-                    // Subtle danger accent top bar for destructive confirmations
-                    if root.state.confirm-is-danger : Rectangle {
-                        height: 4px;
-                        background: Theme.danger;
-                    }
-
-                    VerticalLayout {
-                        padding: 20px;
-                        spacing: 12px;
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: space-between;
-
-                            Text {
-                                text: root.state.confirm-title;
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-subtitle;
-                                font-weight: 600;
-                                color: root.state.confirm-is-danger ? Theme.red : Theme.text;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
-
-                            if root.state.confirm-is-danger : StatusPill {
-                                text: "Destructive";
-                                tone: 3;
-                                y: (parent.height - self.height) / 2;
-                            }
-                        }
-
-                        ScrollArea {
-                            height: Math.min(confirm-body-text.preferred-height + 8px, 280px);
-
-                            VerticalLayout {
-                                width: 100%;
-                                padding-right: 14px;
-
-                                confirm-body-text := Text {
-                                    text: root.state.confirm-body;
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-body;
-                                    color: Theme.muted;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-
-                        FluentDivider {}
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: end;
-
-                            FluentButton {
-                                in-modal: true;
-                                text: root.state.dismiss-label;
-                                shortcut: "Esc";
-                                variant: "secondary";
-                                clicked => { root.confirm-dismiss(); }
-                            }
-
-                            FluentButton {
-                                in-modal: true;
-                                text: root.state.confirm-label;
-                                shortcut: "Y";
-                                variant: root.state.confirm-is-danger ? "danger" : "primary";
-                                clicked => { root.confirm-accept(); }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2: Crash report modal (sanitized preview + copy + save + GitHub)
-            if root.state.active-modal == 2 : FluentCard {
-                width: Math.min(root.width - 48px, 620px);
-                card-padding: 20px;
-                accessible-role: groupbox;
-                accessible-label: "Send a crash report";
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    Text {
-                        text: "Send a crash report";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-subtitle;
-                        font-weight: 600;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                    }
-
-                    StatusPill {
-                        text: "Sanitized";
-                        tone: 4;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-
-                Text {
-                    text: "It becomes a public issue on GitHub. Your user name, your computer's name, and your user folder are replaced.";
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-body;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
-                if root.state.crash-earlier-note != "" : Text {
-                    text: root.state.crash-earlier-note;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
-                Rectangle {
-                    height: 210px;
-                    border-radius: Theme.radius-md;
-                    background: Theme.log-bg;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    clip: true;
+                if root.state.active-modal == 1 : ModalDialog {
+                    host-width: root.width; dialog-max-width: 540px; content-spacing: 12px;
+                    title: root.state.confirm-title;
+                    danger: root.state.confirm-is-danger;
+                    badge-text: root.state.confirm-is-danger ? "Destructive" : "";
+                    badge-tone: 3;
 
                     ScrollArea {
-                        width: 100%;
-                        height: 100%;
-
+                        height: Math.min(confirm-body-text.preferred-height + 8px, 280px);
                         VerticalLayout {
-                            width: 100%;
-                            padding: 10px;
-                            padding-right: 14px;
-
-                            Text {
-                                text: root.state.crash-preview;
-                                font-family: Theme.mono-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.text;
-                                wrap: char-wrap;
-                                accessible-role: text;
-                                accessible-label: "Crash report preview";
+                            width: 100%; padding-right: 14px;
+                            confirm-body-text := Text {
+                                text: root.state.confirm-body; font-size: Theme.font-body;
+                                color: Theme.muted; wrap: word-wrap;
                             }
                         }
                     }
-                }
-
-                FluentDivider {}
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    FluentButton {
-                        in-modal: true;
-                        text: "Close";
-                        shortcut: "Esc";
-                        variant: "subtle";
-                        clicked => { root.crash-close(); }
-                    }
-
+                    FluentDivider {}
                     HorizontalLayout {
-                        spacing: 8px;
-
-                        FluentButton {
-                            in-modal: true;
-                            text: "Copy";
-                            variant: "secondary";
-                            accessible-label-override: "Copy crash report to clipboard";
-                            clicked => { root.crash-copy(); }
-                        }
-
-                        FluentButton {
-                            in-modal: true;
-                            text: "Save to file";
-                            variant: "secondary";
-                            clicked => { root.crash-save(); }
-                        }
-
-                        FluentButton {
-                            in-modal: true;
-                            text: "Open on GitHub";
-                            variant: "primary";
-                            clicked => { root.crash-send(); }
-                        }
-                    }
-                }
-            }
-
-            // 3: Usage preview modal (exact JSON payload in monospace log box)
-            if root.state.active-modal == 3 : FluentCard {
-                width: Math.min(root.width - 48px, 580px);
-                card-padding: 20px;
-                accessible-role: groupbox;
-                accessible-label: "What is sent";
-
-                Text {
-                    text: "What is sent";
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-subtitle;
-                    font-weight: 600;
-                    color: Theme.text;
-                }
-
-                Text {
-                    text: "This is the exact anonymous JSON payload WinMedic would send for the current scan. Nothing leaves this PC unless you opt in.";
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
-                Rectangle {
-                    height: 240px;
-                    border-radius: Theme.radius-md;
-                    background: Theme.log-bg;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    clip: true;
-
-                    ScrollArea {
-                        width: 100%;
-                        height: 100%;
-
-                        VerticalLayout {
-                            width: 100%;
-                            padding: 10px;
-                            padding-right: 14px;
-
-                            Text {
-                                text: root.state.usage-preview-text;
-                                font-family: Theme.mono-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.text;
-                                wrap: char-wrap;
-                                accessible-role: text;
-                                accessible-label: "Usage report JSON payload";
-                            }
-                        }
+                        spacing: 8px; alignment: end;
+                        FluentButton { in-modal: true; text: root.state.dismiss-label; shortcut: "Esc"; variant: "secondary"; clicked => { root.confirm-dismiss(); } }
+                        FluentButton { in-modal: true; text: root.state.confirm-label; shortcut: "Y"; variant: root.state.confirm-is-danger ? "danger" : "primary"; clicked => { root.confirm-accept(); } }
                     }
                 }
 
-                FluentDivider {}
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-
-                    FluentButton {
-                        in-modal: true;
-                        text: "Copy JSON";
-                        variant: "secondary";
-                        accessible-label-override: "Copy usage payload JSON";
-                        clicked => { root.usage-preview-copy(); }
-                    }
-
-                    FluentButton {
-                        in-modal: true;
-                        text: "Close";
-                        shortcut: "Esc";
-                        variant: "primary";
-                        clicked => { root.usage-preview-close(); }
-                    }
-                }
-            }
-
-            // 4: Combined first-start setup modal (updates + usage data) or
-            // Settings-triggered UsageConsent modal (usage data only).
-            // Privacy/timing invariant: checkboxes start checked while
-            // `config.share_usage_data` stays false and the startup update
-            // check stays deferred until Continue is clicked.
-            if root.state.active-modal == 4 : FluentCard {
-                width: Math.min(root.width - 48px, 560px);
-                card-padding: 18px;
-                accessible-role: groupbox;
-                accessible-label: root.state.first-start ? "WinMedic first-start preferences" : "Anonymous usage data consent";
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-
-                    Image {
-                        source: @image-url("../assets/logo.png");
-                        width: 24px;
-                        height: 24px;
-                        y: (parent.height - self.height) / 2;
-                        image-fit: contain;
-                        accessible-role: image;
-                        accessible-label: "WinMedic";
-                    }
+                if root.state.active-modal == 2 : ModalDialog {
+                    host-width: root.width; dialog-max-width: 620px;
+                    title: "Send a crash report"; badge-text: "Sanitized"; badge-tone: 4;
 
                     Text {
-                        text: root.state.first-start ? "Before you start" : "Help improve WinMedic";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-subtitle;
-                        font-weight: 600;
-                        color: Theme.text;
-                        vertical-alignment: center;
+                        text: "It becomes a public issue on GitHub. Your user name, your computer's name, and your user folder are replaced.";
+                        font-size: Theme.font-body; color: Theme.muted; wrap: word-wrap;
+                    }
+                    if root.state.crash-earlier-note != "" : Text {
+                        text: root.state.crash-earlier-note; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
+                    }
+                    MonoBox {
+                        text: root.state.crash-preview; box-height: 210px; scrollable: true;
+                        accessible-name: "Crash report preview";
+                    }
+                    FluentDivider {}
+                    HorizontalLayout {
+                        spacing: 8px; alignment: space-between;
+                        FluentButton { in-modal: true; text: "Close"; shortcut: "Esc"; variant: "subtle"; clicked => { root.crash-close(); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FluentButton { in-modal: true; text: "Copy"; variant: "secondary"; accessible-label-override: "Copy crash report to clipboard"; clicked => { root.crash-copy(); } }
+                            FluentButton { in-modal: true; text: "Save to file"; variant: "secondary"; clicked => { root.crash-save(); } }
+                            FluentButton { in-modal: true; text: "Open on GitHub"; variant: "primary"; clicked => { root.crash-send(); } }
+                        }
                     }
                 }
 
-                // Automatic update checks section (first start only)
-                if root.state.first-start : Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: Theme.subtle;
-                    border-width: 1px;
-                    border-color: Theme.border;
+                if root.state.active-modal == 3 : ModalDialog {
+                    host-width: root.width; dialog-max-width: 580px; title: "What is sent";
 
-                    VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 8px;
-                        padding-bottom: 10px;
-                        spacing: 3px;
+                    Text {
+                        text: "This is the exact anonymous JSON payload WinMedic would send for the current scan. Nothing leaves this PC unless you opt in.";
+                        font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
+                    }
+                    MonoBox {
+                        text: root.state.usage-preview-text; box-height: 240px; scrollable: true;
+                        accessible-name: "Usage report JSON payload";
+                    }
+                    FluentDivider {}
+                    HorizontalLayout {
+                        spacing: 8px; alignment: end;
+                        FluentButton { in-modal: true; text: "Copy JSON"; variant: "secondary"; accessible-label-override: "Copy usage payload JSON"; clicked => { root.usage-preview-copy(); } }
+                        FluentButton { in-modal: true; text: "Close"; shortcut: "Esc"; variant: "primary"; clicked => { root.usage-preview-close(); } }
+                    }
+                }
 
+                if root.state.active-modal == 4 : ModalDialog {
+                    host-width: root.width; dialog-max-width: 520px; dialog-padding: 18px; content-spacing: 10px; show-logo: true;
+                    title: root.state.first-start ? "Before you start" : "Help improve WinMedic";
+                    accessible-title: root.state.first-start ? "WinMedic first-start preferences" : "Anonymous usage data consent";
+
+                    if root.state.first-start-show-usage : Text {
+                        text: "Share anonymous counts after scans and repairs to help improve WinMedic.";
+                        font-size: Theme.font-body; color: Theme.text; wrap: word-wrap;
+                    }
+
+                    if root.state.first-start : CalloutBox {
+                        tone: 0; pad-x: 12px; pad-y: 8px; content-spacing: 3px;
                         FluentCheckbox {
-                            in-modal: true;
-                            checked: root.state.first-start-updates-checked;
+                            in-modal: true; checked: root.state.first-start-updates-checked;
                             label: "Automatically check for updates (Recommended)";
                             toggled(checked) => { root.first-start-updates-toggled(checked); }
                         }
-
                         HorizontalLayout {
                             padding-left: 28px;
-
                             Text {
-                                text: "Checks GitHub on startup and only installs an update when you click Update now.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-                }
-
-                // Usage-data consent section (shown whenever a receiver is configured)
-                if root.state.first-start-show-usage : VerticalLayout {
-                    spacing: 8px;
-
-                    // Personal thank-you note from the developer
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.info-bg;
-                        border-width: 1px;
-                        border-color: Theme.info-border;
-
-                        HorizontalLayout {
-                            padding: 10px;
-                            spacing: 10px;
-
-                            Rectangle {
-                                width: 3px;
-                                border-radius: 1.5px;
-                                background: Theme.accent;
-                            }
-
-                            Text {
-                                text: "I build and maintain WinMedic in my spare time. I am truly grateful if you share anonymous usage data — seeing which Windows checks and repairs help most directly guides how I improve WinMedic.";
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-body;
-                                color: Theme.text;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
+                                text: "Checks GitHub on startup and lets you open the release page when an update is available.";
+                                font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; horizontal-stretch: 1;
                             }
                         }
                     }
 
-                    // Short & transparent breakdown
-                    VerticalLayout {
-                        spacing: 4px;
-
-                        Text {
-                            text: "What is sent: Anonymous scan and repair counts, check durations, health score, and Windows build number.";
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-
-                        Text {
-                            text: "Never sent: No file names, user names, computer names, IP addresses, finding text, or personal data.";
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-
-                        if root.state.usage-where-it-goes != "" : Text {
-                            text: "Where it goes: " + root.state.usage-where-it-goes;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        alignment: start;
-
-                        FluentButton {
-                            in-modal: true;
-                            text: "Show exactly what is sent";
-                            variant: "link";
-                            clicked => { root.usage-preview-open(); }
-                        }
-                    }
-
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.subtle;
-                        border-width: 1px;
-                        border-color: Theme.border;
-
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
-
+                    if root.state.first-start-show-usage : VerticalLayout {
+                        spacing: 8px;
+                        CalloutBox {
+                            tone: 0; pad-x: 12px; pad-y: 8px;
                             FluentCheckbox {
-                                in-modal: true;
-                                checked: root.state.usage-consent-checked;
-                                label: "Share anonymous usage data after scans and repairs";
+                                in-modal: true; checked: root.state.usage-consent-checked;
+                                label: "Share anonymous usage data";
                                 toggled(checked) => { root.usage-consent-toggled(checked); }
                             }
                         }
+                        HorizontalLayout {
+                            spacing: 8px; alignment: space-between;
+                            Text {
+                                text: "Sent: anonymous counts, durations, build · Never sent: names, paths, persistent IDs";
+                                font-size: Theme.font-caption; color: Theme.muted;
+                                wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center;
+                            }
+                            FluentButton { in-modal: true; text: "Preview data"; variant: "link"; clicked => { root.usage-preview-open(); } }
+                        }
+                        if root.state.usage-where-it-goes != "" : Text {
+                            text: root.state.usage-where-it-goes;
+                            font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
+                        }
+                    }
+
+                    FluentDivider {}
+                    HorizontalLayout {
+                        spacing: 12px; alignment: space-between;
+                        Text {
+                            text: "Change anytime in Settings → General.";
+                            font-size: Theme.font-caption; color: Theme.muted;
+                            vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1;
+                        }
+                        FluentButton { in-modal: true; text: "Continue"; variant: "primary"; clicked => { root.usage-consent-continue(); } }
                     }
                 }
 
-                FluentDivider {}
+                if root.state.active-modal == 6 : ModalDialog {
+                    host-width: root.width; dialog-max-width: 560px; title: "Keyboard shortcuts";
+                    badge-text: root.state.help-advanced ? "Advanced mode" : "Easy mode";
+                    badge-tone: root.state.help-advanced ? 4 : 0;
+                    accessible-title: "Keyboard shortcuts and help";
 
-                HorizontalLayout {
-                    spacing: 12px;
-                    alignment: space-between;
+                    Rectangle {
+                        height: Math.min(help-list.preferred-height + 12px, 280px);
+                        border-radius: Theme.radius-md; background: Theme.log-bg;
+                        border-width: 1px; border-color: Theme.border; clip: true;
 
-                    Text {
-                        text: root.state.first-start
-                            ? "Settings > General changes these anytime. Esc closes with both off."
-                            : "Settings > General changes this anytime. Esc closes without sharing.";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
-                    }
-
-                    FluentButton {
-                        in-modal: true;
-                        text: "Continue";
-                        variant: "primary";
-                        clicked => { root.usage-consent-continue(); }
-                    }
-                }
-            }
-
-            // 5: Setting numeric input modal is hosted in its own visibility-gated
-            // layer below so `focus-modal()` can synchronously focus and select-all.
-
-            // 6: Help / Keyboard shortcuts modal (NO Welcome / Introduction link)
-            if root.state.active-modal == 6 : FluentCard {
-                width: Math.min(root.width - 48px, 560px);
-                card-padding: 20px;
-                accessible-role: groupbox;
-                accessible-label: "Keyboard shortcuts and help";
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    Text {
-                        text: "Keyboard shortcuts";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-subtitle;
-                        font-weight: 600;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                    }
-
-                    StatusPill {
-                        text: root.state.help-advanced ? "Advanced mode" : "Easy mode";
-                        tone: root.state.help-advanced ? 4 : 0;
-                        y: (parent.height - self.height) / 2;
-                    }
-                }
-
-                Text {
-                    text: "Everything here also works with the mouse.";
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
-                Rectangle {
-                    height: Math.min(help-list.preferred-height + 12px, 280px);
-                    border-radius: Theme.radius-md;
-                    background: Theme.log-bg;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    clip: true;
-
-                    ScrollArea {
-                        width: 100%;
-                        height: 100%;
-
-                        help-list := VerticalLayout {
-                            width: 100%;
-                            padding: 6px;
-                            padding-right: 14px;
-                            spacing: 2px;
-
-                            for row[idx] in root.state.help-shortcuts : Rectangle {
-                                height: 28px;
-                                border-radius: Theme.radius-sm;
-                                background: Math.mod(idx, 2) == 1 ? Theme.subtle : Colors.transparent;
-
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 12px;
-
-                                    KeyCap {
-                                        key-text: row.keys;
-                                        width: 112px;
-                                        y: (parent.height - self.height) / 2;
-                                    }
-
-                                    Text {
-                                        text: row.description;
-                                        font-family: Theme.font-family;
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        horizontal-stretch: 1;
+                        ScrollArea {
+                            width: 100%; height: 100%;
+                            help-list := VerticalLayout {
+                                width: 100%; padding: 6px; padding-right: 14px; spacing: 2px;
+                                for row[idx] in root.state.help-shortcuts : Rectangle {
+                                    height: 28px; border-radius: Theme.radius-sm;
+                                    background: Math.mod(idx, 2) == 1 ? Theme.subtle : Colors.transparent;
+                                    HorizontalLayout {
+                                        padding-left: 8px; padding-right: 8px; spacing: 12px;
+                                        KeyCap { key-text: row.keys; width: 112px; y: (parent.height - self.height) / 2; }
+                                        Text {
+                                            text: row.description; font-size: Theme.font-caption; color: Theme.text;
+                                            vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-
-                if !root.state.help-advanced : Text {
-                    text: "Press F7 to switch to Advanced mode to choose single findings, filter them, and simulate repairs.";
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    wrap: word-wrap;
-                }
-
-                FluentDivider {}
-
-                HorizontalLayout {
-                    alignment: end;
-
-                    FluentButton {
-                        in-modal: true;
-                        text: "Close";
-                        shortcut: "Esc";
-                        variant: "secondary";
-                        clicked => { root.help-close(); }
+                    if !root.state.help-advanced : Text {
+                        text: "Press F7 for Advanced mode (individual findings, filters, simulation).";
+                        font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
+                    }
+                    FluentDivider {}
+                    HorizontalLayout {
+                        alignment: end;
+                        FluentButton { in-modal: true; text: "Close"; shortcut: "Esc"; variant: "secondary"; clicked => { root.help-close(); } }
                     }
                 }
             }
         }
-    }
 
-        // 5: Setting numeric input modal (permanently mounted in its own
-        // visibility-gated layer so focus-modal() can synchronously focus and
-        // select-all existing text right after Rust syncs ModalState).
         Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 100%;
-            height: 100%;
+            x: 0px; y: 0px; width: 100%; height: 100%;
             visible: root.state.active-modal == 5;
             background: Colors.transparent;
 
             HorizontalLayout {
-                alignment: center;
-                padding: 24px;
-
+                alignment: center; padding: 24px;
                 VerticalLayout {
                     alignment: center;
-
                     setting-dialog := SettingInputDialog {
                         active: root.state.active-modal == 5;
-                        width: Math.min(root.width - 48px, 440px);
+                        host-width: root.width; dialog-max-width: 440px;
                         title: root.state.input-title;
                         range-hint: root.state.input-range-hint;
                         buffer: root.state.input-buffer;

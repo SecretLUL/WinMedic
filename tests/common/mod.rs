@@ -289,25 +289,6 @@ impl CommandRunner for ProgrammableMockRunner {
     }
 }
 
-/// Real Windows `dism.exe /Online /NoRestart /Cleanup-Image /AnalyzeComponentStore /English`
-/// capture from `tests/fixtures/console/dism_analyze_reboot_pending.bin`.
-pub const DISM_ANALYZE_ENGLISH_RECLAIMABLE: &str =
-    include_str!("../fixtures/console/dism_analyze_reboot_pending.bin");
-
-/// Clean variant derived directly from the real DISM capture above (0 reclaimable
-/// packages, cleanup not recommended).
-pub fn dism_analyze_clean() -> String {
-    DISM_ANALYZE_ENGLISH_RECLAIMABLE
-        .replace(
-            "Number of Reclaimable Packages : 4",
-            "Number of Reclaimable Packages : 0",
-        )
-        .replace(
-            "Component Store Cleanup Recommended : Yes",
-            "Component Store Cleanup Recommended : No",
-        )
-}
-
 /// German fallback labels for `parse_winsxs_analysis`. Production always passes
 /// `/English`, so no German `AnalyzeComponentStore` capture is in `tests/fixtures/`;
 /// this covers the fallback German label strings in the parser.

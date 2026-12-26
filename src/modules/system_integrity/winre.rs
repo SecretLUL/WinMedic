@@ -10,11 +10,7 @@ pub(super) fn default_reagent_xml() -> PathBuf {
     crate::utils::cmd::windows_root().join(r"System32\Recovery\ReAgent.xml")
 }
 
-/// Whether ReAgent.xml says the recovery environment is enabled.
-///
-/// `reagentc /info` says so too, but only elevated and only in the display
-/// language. The file it reads is neither: `<InstallState state="1"/>` means
-/// enabled on every Windows, unelevated or not.
+/// Locale-neutral check of `<InstallState state="0|1"/>` (works unelevated).
 pub fn winre_enabled(reagent_xml: &str) -> Option<bool> {
     let tag = &reagent_xml[reagent_xml.find("<InstallState")?..];
     let tag = &tag[..tag.find('>')?];

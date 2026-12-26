@@ -18,7 +18,7 @@
     <copyright>Copyright (c) 2026 SecretLUL</copyright>
     <licenseUrl>https://github.com/SecretLUL/WinMedic/blob/main/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
-    <docsUrl>https://github.com/SecretLUL/WinMedic/blob/main/docs/how-it-works.md</docsUrl>
+    <docsUrl>https://github.com/SecretLUL/WinMedic#readme</docsUrl>
     <bugTrackerUrl>https://github.com/SecretLUL/WinMedic/issues</bugTrackerUrl>
     <tags>cleanup diagnostics dism network repair restore-point sfc troubleshooting windows-update</tags>
     <summary>Finds out why Windows acts up and repairs it, so you do not have to reinstall</summary>
