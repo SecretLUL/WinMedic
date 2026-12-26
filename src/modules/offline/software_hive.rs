@@ -80,7 +80,9 @@ impl OfflineModule {
                                 "Under ProfileList, remove the TEMP SID key and rename the .bak SID key back (State/RefCount = 0)".into(),
                             ],
                         )
-                        .with_advice_only(),
+                        .with_advice_only()
+                        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+                        .with_fix_kind("other"),
                     );
                 }
             }

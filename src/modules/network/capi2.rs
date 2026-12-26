@@ -165,6 +165,7 @@ fn build_issue(s: &Capi2Summary, auto_restart: bool) -> Issue {
         steps,
     )
     .with_repair_phase(RepairPhase::PoliciesAndServices)
+    .with_fix_kind("net_capi2_ctl_corrupt")
     .with_benefit(RepairBenefit::Internet);
     if auto_restart {
         i.is_selected = false;

@@ -191,7 +191,7 @@ impl ScanState {
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
+        crate::utils::fs_stats::write_atomic_no_follow_users_read(path, json.as_bytes())
     }
 }
 

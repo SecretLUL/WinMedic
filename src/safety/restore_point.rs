@@ -261,15 +261,12 @@ impl LimitLock {
         .ok()?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true);
-        #[cfg(windows)]
         let extra_flags = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
             opts.share_mode(0);
             FILE_FLAG_DELETE_ON_CLOSE
         };
-        #[cfg(not(windows))]
-        let extra_flags = 0u32;
         let file = pinned_dir
             .open_file(
                 std::ffi::OsStr::new(LIMIT_LOCK_FILE_NAME),

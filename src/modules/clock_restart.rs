@@ -327,7 +327,9 @@ impl ClockRestartModule {
                 steps,
             )
             .with_requires_reboot(true)
-            .with_benefit(RepairBenefit::FreshStart);
+            .with_benefit(RepairBenefit::FreshStart)
+            .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+            .with_fix_kind("restart_overdue");
         }
         let desc = if fast && policy_forced {
             format!(
@@ -351,6 +353,8 @@ impl ClockRestartModule {
             Vec::new(),
         )
         .with_advice_only()
+        .with_repair_phase(crate::engine::issue::RepairPhase::NetworkAndTime)
+        .with_fix_kind("restart_overdue")
     }
 }
 
@@ -420,7 +424,9 @@ impl DiagnosticModule for ClockRestartModule {
                         "Synchronise the clock now and measure again",
                         steps,
                     )
-                    .with_benefit(RepairBenefit::Clock),
+                    .with_benefit(RepairBenefit::Clock)
+                    .with_repair_phase(crate::engine::issue::RepairPhase::NetworkAndTime)
+                    .with_fix_kind("clock_offset"),
                 );
             }
             Ok(Some(offset)) => {

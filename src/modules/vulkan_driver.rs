@@ -541,6 +541,8 @@ fn active_gpu_finding(mod_id: &str, gpu: &ActiveGpuContext, list: &[&BrokenVulka
         steps,
     )
     .with_advice_only()
+    .with_repair_phase(RepairPhase::PoliciesAndServices)
+    .with_fix_kind("dev_vulkan_driver")
 }
 
 fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue {
@@ -594,6 +596,7 @@ fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue 
         steps,
     )
     .with_repair_phase(RepairPhase::PoliciesAndServices)
+    .with_fix_kind("dev_vulkan_orphan")
     .with_benefit(RepairBenefit::Leftovers)
     .with_pace(RepairPace::Quick);
     issue.is_selected = false;

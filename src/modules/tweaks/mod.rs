@@ -105,7 +105,7 @@ pub(super) fn tweak_issue(
     recommendation: impl Into<String>,
     steps: Vec<String>,
 ) -> Issue {
-    Issue::new(
+    let issue = Issue::new(
         id,
         MODULE_ID,
         title,
@@ -116,7 +116,10 @@ pub(super) fn tweak_issue(
         details,
         recommendation,
         steps,
-    )
+    );
+    let phase = crate::engine::issue::RepairPhase::classify(&issue);
+    let kind = crate::utils::usage_data::fix_kind(&issue.id);
+    issue.with_repair_phase(phase).with_fix_kind(kind)
 }
 
 pub(super) fn backup_note(enabled: bool, msg: &str) -> &str {

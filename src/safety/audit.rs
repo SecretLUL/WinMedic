@@ -343,17 +343,7 @@ impl AuditLogger {
                 }
             }
         }
-        #[cfg(windows)]
-        {
-            let _ = fs_stats::mark_handle_delete_on_close(&legacy_file);
-        }
-        #[cfg(not(windows))]
-        {
-            drop(legacy_file);
-            if fs_stats::is_plain_file(&legacy_path) {
-                let _ = std::fs::remove_file(&legacy_path);
-            }
-        }
+        let _ = fs_stats::mark_handle_delete_on_close(&legacy_file);
     }
 
     pub fn get_raw_log(&self) -> String {
@@ -400,15 +390,12 @@ fn acquire_rotation_lock(canonical_dir: &Path, filename: &str, ext: &str) -> Opt
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true);
-    #[cfg(windows)]
     let extra_flags = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
         opts.share_mode(0);
         FILE_FLAG_DELETE_ON_CLOSE
     };
-    #[cfg(not(windows))]
-    let extra_flags = 0;
     open_verified_file(canonical_dir, &lock_name, &mut opts, extra_flags).ok()
 }
 

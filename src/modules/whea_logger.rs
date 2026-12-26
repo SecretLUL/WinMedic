@@ -262,7 +262,7 @@ fn whea_issue(
     rec: &str,
     steps: &[&str],
 ) -> Issue {
-    Issue::new(
+    let issue = Issue::new(
         id,
         mod_id,
         title,
@@ -273,7 +273,11 @@ fn whea_issue(
         details,
         rec,
         steps.iter().map(|s| (*s).to_string()).collect(),
-    )
+    );
+    let kind = crate::utils::usage_data::fix_kind(&issue.id);
+    issue
+        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+        .with_fix_kind(kind)
 }
 fn snippets(ev: &[&WheaEventRecord]) -> String {
     ev.iter()

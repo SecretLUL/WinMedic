@@ -153,14 +153,11 @@ pub fn remove_own_folder_checked(folder: &Path, require_admin_acl: bool) -> Resu
         Err(e) => return Err(format!("could not inspect {}: {e}", folder.display())),
     };
     if crate::utils::fs_stats::is_reparse_meta(&meta) {
-        #[cfg(windows)]
         let is_dir_link = {
             use std::os::windows::fs::MetadataExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
             meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
         };
-        #[cfg(not(windows))]
-        let is_dir_link = meta.is_dir();
 
         let removed = if is_dir_link {
             std::fs::remove_dir(folder)

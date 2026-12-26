@@ -339,6 +339,7 @@ pub(super) async fn scan(
                 steps,
             )
             .with_requires_reboot(true)
+            .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
             .with_benefit(RepairBenefit::Memory);
             i.is_selected = false;
             issues.push(i);

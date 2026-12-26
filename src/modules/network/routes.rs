@@ -507,6 +507,7 @@ fn finding_to_issue(f: StaleRouteFinding) -> Issue {
         steps,
     )
     .with_repair_phase(RepairPhase::NetworkAndTime)
+    .with_fix_kind("net_stale_route")
     .with_benefit(RepairBenefit::Internet);
     if f.ambiguous {
         i = i.with_advice_only();

@@ -174,7 +174,8 @@ pub fn pending_updates_issue(
     )
     .with_benefit(RepairBenefit::Updates)
     .with_pace(RepairPace::Minutes)
-    .with_repair_phase(RepairPhase::ComponentStore);
+    .with_repair_phase(RepairPhase::ComponentStore)
+    .with_fix_kind("other");
     issue.is_selected = false;
     issue
 }
@@ -391,9 +392,9 @@ impl OfflineModule {
         match ComponentStoreHealth::from_dism(&out) {
             ComponentStoreHealth::Repairable => {
                 let cmd = format!("dism.exe {}", self.dism_restore_args().join(" "));
-                Some(Issue::new("offline_dism_corrupt", self.id(), "Offline Windows component store is corrupted", "Offline Integrity", Severity::Critical, RiskScore::Low, "DISM reports the offline WinSxS component store is repairable.", out.stdout, format!("Repair via {cmd}"), vec![cmd]).with_benefit(RepairBenefit::SystemFiles).with_pace(RepairPace::Long).with_repair_phase(RepairPhase::ComponentStore))
+                Some(Issue::new("offline_dism_corrupt", self.id(), "Offline Windows component store is corrupted", "Offline Integrity", Severity::Critical, RiskScore::Low, "DISM reports the offline WinSxS component store is repairable.", out.stdout, format!("Repair via {cmd}"), vec![cmd]).with_benefit(RepairBenefit::SystemFiles).with_pace(RepairPace::Long).with_repair_phase(RepairPhase::ComponentStore).with_fix_kind("other"))
             }
-            ComponentStoreHealth::NotRepairable => Some(Issue::new("offline_dism_unrepairable", self.id(), "Offline Windows component store cannot be repaired", "Offline Integrity", Severity::Critical, RiskScore::High, "DISM reports damage beyond automatic repair; back up data and reinstall Windows.", out.stdout, "Back up user data and reinstall Windows", vec!["Back up personal files first".into(), "Reinstall Windows from installation media".into()]).with_advice_only()),
+            ComponentStoreHealth::NotRepairable => Some(Issue::new("offline_dism_unrepairable", self.id(), "Offline Windows component store cannot be repaired", "Offline Integrity", Severity::Critical, RiskScore::High, "DISM reports damage beyond automatic repair; back up data and reinstall Windows.", out.stdout, "Back up user data and reinstall Windows", vec!["Back up personal files first".into(), "Reinstall Windows from installation media".into()]).with_advice_only().with_repair_phase(RepairPhase::ComponentStore).with_fix_kind("other")),
             ComponentStoreHealth::Healthy => None,
             ComponentStoreHealth::Unknown(r) => { self.not_checked.push(format!("Offline component store not checked: DISM gave no verdict ({r}).")); None }
         }
@@ -419,6 +420,7 @@ impl OfflineModule {
             .with_benefit(RepairBenefit::SystemFiles)
             .with_pace(RepairPace::Long)
             .with_repair_phase(RepairPhase::SystemFiles)
+            .with_fix_kind("other")
         };
         let tail = std::fs::File::open(&cbs).and_then(|mut f| {
             let len = f.metadata()?.len();

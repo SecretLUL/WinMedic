@@ -244,6 +244,8 @@ pub fn finding(
         steps,
     )
     .with_advice_only()
+    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+    .with_fix_kind("crash_what_changed")
 }
 
 /// Changes in the week before `first_crash`, oldest first (capped to `MAX_CHANGES`).

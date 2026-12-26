@@ -68,18 +68,12 @@ pub fn release_console_if_owned() -> bool {
     true
 }
 
-#[cfg(not(windows))]
-pub fn release_console_if_owned() -> bool {
-    false
-}
-
 /// Tell the user something went wrong when there is no console to print it to.
 ///
 /// Once [`release_console_if_owned`] has run, `eprintln!` writes into nothing:
 /// a window that fails to open would leave the user who double-clicked the exe
 /// looking at a desktop where nothing happened. A message box needs no console
 /// and no working graphics driver.
-#[cfg(windows)]
 pub fn show_error_dialog(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
@@ -97,13 +91,7 @@ pub fn show_error_dialog(title: &str, text: &str) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn show_error_dialog(title: &str, text: &str) {
-    eprintln!("{title}: {text}");
-}
-
 /// Display an informational message box when no console is attached.
-#[cfg(windows)]
 pub fn show_info_dialog(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
 
@@ -118,11 +106,6 @@ pub fn show_info_dialog(title: &str, text: &str) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
-}
-
-#[cfg(not(windows))]
-pub fn show_info_dialog(title: &str, text: &str) {
-    println!("{title}: {text}");
 }
 
 #[cfg(all(test, windows))]

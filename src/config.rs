@@ -78,17 +78,10 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     let (_pinned_dir, canonical_dir) = crate::utils::fs_stats::open_pinned_dir(dir, false)?;
 
     let mut opts = std::fs::OpenOptions::new();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
-        opts.access_mode(DELETE | FILE_READ_ATTRIBUTES)
-            .share_mode(0);
-    }
-    #[cfg(not(windows))]
-    {
-        opts.read(true);
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+    opts.access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0);
     let source =
         crate::utils::fs_stats::open_verified_file(&canonical_dir, file_name, &mut opts, 0)?;
     let name_str = file_name.to_string_lossy();
@@ -111,22 +104,11 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
             })?;
             continue;
         }
-        #[cfg(windows)]
         let rename_res = crate::utils::fs_stats::rename_open_handle_no_replace(&source, &dest);
-        #[cfg(not(windows))]
-        let rename_res = {
-            drop(source);
-            std::fs::rename(canonical_dir.join(file_name), &dest)
-        };
         match rename_res {
             Ok(()) => return Ok(dir.join(candidate_name)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 counter = counter.checked_add(1).ok_or(e)?;
-                #[cfg(not(windows))]
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "quarantine destination already exists",
-                ));
             }
             Err(e) => return Err(e),
         }

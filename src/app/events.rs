@@ -437,7 +437,14 @@ impl App {
             return;
         }
         for item in &outcome.issues {
-            let fix = crate::utils::usage_data::fix_kind(&item.issue_id);
+            let fix = self
+                .issues
+                .iter()
+                .find(|i| i.id == item.issue_id)
+                .map_or_else(
+                    || crate::utils::usage_data::fix_kind(&item.issue_id).to_string(),
+                    |i| i.effective_fix_kind().to_string(),
+                );
             if let Some(secs) = item.elapsed.map(|d| d.as_secs())
                 && self
                     .repair
@@ -445,7 +452,7 @@ impl App {
                     .as_ref()
                     .is_none_or(|(_, _, p)| secs >= *p)
             {
-                self.repair.slowest = Some((item.module_id.clone(), fix, secs));
+                self.repair.slowest = Some((item.module_id.clone(), fix.clone(), secs));
             }
             match &item.disposition {
                 IssueRepairDisposition::Fixed { .. }
@@ -463,8 +470,10 @@ impl App {
                         .entry(item.module_id.clone())
                         .or_default()
                         .failed += 1;
-                    self.repair.last_failed =
-                        Some((fix, crate::utils::usage_data::failure_reason_kind(error)));
+                    self.repair.last_failed = Some((
+                        fix.clone(),
+                        crate::utils::usage_data::failure_reason_kind(error),
+                    ));
                 }
                 IssueRepairDisposition::Cancelled {
                     was_started: true, ..
