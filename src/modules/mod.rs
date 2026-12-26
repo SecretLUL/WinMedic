@@ -506,12 +506,17 @@ fn all_modules(
             clock_restart::ClockRestartModule::with_runner(cfg.clone(), runner.clone())
                 .with_registry(registry.clone()),
         ),
-        Arc::new(
-            devices::DevicesModule::with_runner(runner.clone())
+        Arc::new({
+            let m = devices::DevicesModule::with_runner(runner.clone())
                 .with_registry(registry.clone())
                 .restarting_services(cfg.auto_restart_services)
-                .backing_up_registry(cfg.auto_backup_registry),
-        ),
+                .backing_up_registry(cfg.auto_backup_registry);
+            if live {
+                m.with_static_facts(crate::utils::static_facts::global_cache())
+            } else {
+                m
+            }
+        }),
         Arc::new(
             search_index::SearchIndexModule::with_runner(cfg.clone(), runner.clone())
                 .with_registry(registry.clone()),

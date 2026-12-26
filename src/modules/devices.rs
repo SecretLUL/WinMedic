@@ -22,6 +22,7 @@ use crate::utils::{
         self, RestartOutcome, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED,
         ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
     },
+    static_facts::StaticFactsCache,
 };
 use std::{
     collections::HashSet,
@@ -157,6 +158,7 @@ pub struct DevicesModule {
     backup_dir: PathBuf,
     driver_store: DriverStore,
     vulkan_env: VulkanEnv,
+    static_facts: Option<StaticFactsCache>,
     not_checked: crate::modules::Unchecked,
 }
 impl Default for DevicesModule {
@@ -168,7 +170,9 @@ impl DevicesModule {
     pub fn new() -> Self {
         let r: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
         let reg: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(r.clone()));
-        Self::with_runner(r).with_registry(reg)
+        Self::with_runner(r)
+            .with_registry(reg)
+            .with_static_facts(crate::utils::static_facts::global_cache())
     }
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
         Self {
@@ -180,6 +184,7 @@ impl DevicesModule {
             backup_dir: default_backup_dir(),
             driver_store: DriverStore::of_this_windows(),
             vulkan_env: VulkanEnv::for_this_pc(),
+            static_facts: None,
             not_checked: Default::default(),
         }
     }
@@ -209,6 +214,10 @@ impl DevicesModule {
     }
     pub fn with_vulkan_env(mut self, e: VulkanEnv) -> Self {
         self.vulkan_env = e;
+        self
+    }
+    pub fn with_static_facts(mut self, facts: StaticFactsCache) -> Self {
+        self.static_facts = Some(facts);
         self
     }
     fn safe_reg(&self) -> SafeRegistry {
@@ -338,6 +347,11 @@ impl DevicesModule {
     }
 
     async fn pnputil_can_repair(&self) -> bool {
+        if let Some(ref cache) = self.static_facts
+            && let Some(build) = cache.get_or_init().current_build
+        {
+            return build >= PNPUTIL_REPAIR_BUILD;
+        }
         let v = self
             .safe_reg()
             .read_value(CURRENT_VERSION_KEY, "CurrentBuild", RegView::Default)
