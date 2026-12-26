@@ -9,12 +9,7 @@ pub mod taskbar;
 pub mod views;
 pub mod window;
 
-// Slint's generated Rust code contains complex layout dispatchers outside our control.
-#[allow(clippy::cognitive_complexity)]
-mod generated {
-    slint::include_modules!();
-}
-pub use generated::*;
+pub use winmedic_ui_slint::*;
 
 use crate::app::{App, RealDesktopHost};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};

@@ -1,0 +1,24 @@
+[package]
+name = "winmedic-ui-slint"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+build = "build.rs"
+license = "GPL-3.0-only"
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "raw-window-handle-06",
+] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[lints.clippy]
+cognitive_complexity = "warn"

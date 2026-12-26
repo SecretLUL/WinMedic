@@ -441,4 +441,46 @@ fn inline_test_helper() {
             "tests must inject MockCommandRunner instead of SystemCommandRunner::new(): {offenders:?}"
         );
     }
+
+    #[test]
+    fn no_non_gui_module_references_gui_or_slint() {
+        let contains_token = |code: &str, needle: &str| {
+            let bytes = code.as_bytes();
+            let mut offset = 0;
+            while let Some(pos) = code[offset..].find(needle) {
+                let start = offset + pos;
+                let end = start + needle.len();
+                let before_ok = start == 0 || !is_ident_char(bytes[start - 1] as char);
+                let after_ok = end == bytes.len() || !is_ident_char(bytes[end] as char);
+                if before_ok && after_ok {
+                    return true;
+                }
+                offset = start + 1;
+            }
+            false
+        };
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let needles = ["crate::gui", "slint", "winmedic_ui_slint"];
+        let mut offenders = Vec::new();
+        for path in rust_files_under(&manifest_dir.join("src")) {
+            let rel = relative_posix_path(manifest_dir, &path);
+            if rel.starts_with("src/gui/") || rel == "src/main.rs" {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (idx, code) in strip_comments_and_strings(&source).iter().enumerate() {
+                for needle in needles {
+                    if contains_token(code, needle) {
+                        offenders.push(format!("{rel}:{}: {needle}", idx + 1));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "non-GUI modules under src/ must not reference crate::gui, slint, or winmedic_ui_slint: {offenders:?}"
+        );
+    }
 }
