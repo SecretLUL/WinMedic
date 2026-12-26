@@ -8,7 +8,12 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 #[cfg(windows)]
-use std::os::windows::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle};
+use std::os::windows::{
+    ffi::OsStrExt,
+    fs::MetadataExt,
+    fs::OpenOptionsExt,
+    io::{AsRawHandle, FromRawHandle},
+};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::*,
@@ -186,6 +191,8 @@ pub const SDDL_ADMIN_ONLY: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 #[cfg(windows)]
 pub const SDDL_ADMIN_WRITE_USERS_READ: &str =
     "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+#[cfg(windows)]
+pub const SDDL_FILE_ADMIN_WRITE_USERS_READ: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirAccess {
@@ -552,6 +559,49 @@ pub(crate) fn open_verified_file_in_dir(
     }
     let file = opts.open(&path)?;
     verify_plain_file_handle(&file, &path, require_admin_acl)?;
+    Ok(file)
+}
+
+/// Create a new file `canonical_dir\name` with an explicit SDDL, refusing links.
+#[cfg(windows)]
+pub(crate) fn create_new_file_with_sddl(
+    canonical_dir: &Path,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    sddl: &str,
+) -> io::Result<File> {
+    if !is_single_normal_name(name) {
+        return Err(invalid(format!(
+            "{} is not a single file name",
+            Path::new(name).display()
+        )));
+    }
+    let path = canonical_dir.join(name);
+    let wpath = wide(path.as_os_str());
+    let file = with_attributes(sddl, |attrs| {
+        // SAFETY: `wpath` is null-terminated and `attrs` stays valid for `CreateFileW`.
+        let handle = unsafe {
+            CreateFileW(
+                wpath.as_ptr(),
+                access,
+                share,
+                attrs,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a newly created, owned Win32 file handle.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })?;
+    if let Err(err) = verify_plain_file_handle(&file, &path, false) {
+        let _ = mark_handle_delete_on_close(&file);
+        return Err(err);
+    }
     Ok(file)
 }
 
@@ -1093,9 +1143,10 @@ mod tests {
     #[test]
     fn zone_a_sddl_gatekeeper_and_traversal() {
         assert!(is_admin_only_dir(crate::utils::cmd::system_dir().unwrap()));
-        for (sddl, want_rx) in [
-            (SDDL_ADMIN_ONLY, false),
-            (SDDL_ADMIN_WRITE_USERS_READ, true),
+        for (sddl, want_rx, want_mask) in [
+            (SDDL_ADMIN_ONLY, false, RX),
+            (SDDL_ADMIN_WRITE_USERS_READ, true, RX),
+            (SDDL_FILE_ADMIN_WRITE_USERS_READ, true, FILE_GENERIC_READ),
         ] {
             with_attributes(sddl, |sa| {
                 let sd = sa.lpSecurityDescriptor;
@@ -1116,7 +1167,7 @@ mod tests {
                 assert_eq!(
                     gs.unwrap()
                         .iter()
-                        .any(|g| g.account.sid == USERS && g.mask == RX),
+                        .any(|g| g.account.sid == USERS && g.mask == want_mask),
                     want_rx
                 );
                 Ok(())
