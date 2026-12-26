@@ -9,6 +9,19 @@
 //! - [`profiles`] — `ProfileList` `.bak` / `TEMP` / `State` temporary-profile detection
 //! - [`policies`] — Windows Update, Store, Defender, AuthRoot, tool-lock (including
 //!   `DisableRegistryTools = 2`), and AppPrivacy policy rules.
+//!
+//! ## New Scan & Repair Checklist
+//!
+//! - **Declarative first:** Model static registry/service checks as [`RegRule`] or
+//!   [`ServiceRule`] here before writing bespoke logic; reuse `ps_json` and
+//!   `CmdOutput::error_detail()` for command-based probes.
+//! - **Freshness boundary:** Put only reboot/reinstall-immutable constants in
+//!   `StaticSystemFacts`. Query all mutable Windows state live on every scan
+//!   (services, registry, drivers, event logs, disk, network, Windows Update,
+//!   BitLocker, Firewall, Defender, power plans). Never cache failures.
+//! - **GUI boundary:** Non-GUI code under `src/` must never reference
+//!   `crate::gui`, `slint`, or `winmedic_ui_slint` (enforced by `test_guard`);
+//!   generated Slint code lives in `crates/winmedic-ui-slint`.
 
 pub mod bcd;
 pub mod engine;

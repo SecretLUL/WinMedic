@@ -96,6 +96,22 @@ Tests follow a risk-based 3-zone architecture:
   `requires` to block conflicting commands (`clap` waives `requires` when a
   conflicting flag is present); keep defensive checks in `CliCommand::resolve`.
 
+## Adding New Scans & Repairs
+
+- **Declarative first:** Add static registry/service checks as
+  `windows_rules::RegRule` or `ServiceRule` (shared by online and offline modes)
+  instead of bespoke per-module code. Reuse shared parser/output helpers such as
+  `ps_json` and `CmdOutput::error_detail()`.
+- **Strict freshness boundary:** Only truly immutable OS constants that cannot
+  change without a reboot or reinstall belong in `StaticSystemFacts`. Always
+  query mutable Windows state fresh live on every scan (services, registry,
+  drivers, event logs, disk, network, Windows Update, BitLocker, Firewall,
+  Defender, power plans). Never cache failed probes or commands.
+- **GUI boundary:** Non-GUI files under `src/` (outside `src/gui/` and
+  `src/main.rs`) must never reference `crate::gui`, `slint`, or
+  `winmedic_ui_slint` (enforced by `test_guard`). Generated Slint UI code lives
+  exclusively in `crates/winmedic-ui-slint`.
+
 ## Commits, PRs, and Labels
 
 - Keep code, comments, docs, commits, and UI strings in English.
