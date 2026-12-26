@@ -395,17 +395,98 @@ async fn verify(
     (ver, !vf.is_empty(), can_f)
 }
 
+fn str_list(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 fn render_text(v: &Value) -> String {
-    let mut o = format!("Mode: {}\n", s(v, "mode").to_ascii_uppercase());
-    for (k, p) in [
-        ("refusals", "REFUSED"),
-        ("plan", "PLAN"),
-        ("results", "RES"),
-        ("failed_modules", "FAIL"),
-    ] {
-        for x in v[k].as_array().into_iter().flatten() {
-            let _ = writeln!(o, "[{p}] {x}");
+    let mode_label = match s(v, "mode") {
+        "dry_run" => "DRY RUN",
+        "repair" => "REPAIR",
+        "refused" => "REFUSED",
+        other => other,
+    };
+    let mut o = format!("Mode: {}\n", mode_label.to_ascii_uppercase());
+    let req_ids = str_list(&v["requested_ids"]);
+    if !req_ids.is_empty() {
+        let _ = writeln!(o, "Requested IDs: {}", req_ids.join(", "));
+    }
+    for r in v["refusals"].as_array().into_iter().flatten() {
+        let raw_id = s(r, "issue_id");
+        let id = if raw_id.is_empty() { "<batch>" } else { raw_id };
+        let _ = writeln!(o, "[REFUSED] {id} ({}): {}", s(r, "code"), s(r, "reason"));
+    }
+    let vss = &v["vss"];
+    if vss["requested"] == true || vss["missing_aborted"] == true {
+        let ok = vss["success"]
+            .as_bool()
+            .map_or("none", |b| if b { "true" } else { "false" });
+        let _ = writeln!(
+            o,
+            "[VSS] requested={} success={ok} aborted={} {}",
+            vss["requested"] == true,
+            vss["missing_aborted"] == true,
+            s(vss, "message")
+        );
+    }
+    for item in v["plan"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "[PLAN] {} | module={} | risk={} | phase={} | reboot={} | allow_high_risk_required={}",
+            s(item, "issue_id"),
+            s(item, "module_id"),
+            s(item, "risk_score"),
+            s(item, "repair_phase_label"),
+            item["requires_reboot"] == true,
+            item["requires_allow_high_risk"] == true
+        );
+        let _ = writeln!(o, "  Title: {}", s(item, "title"));
+        let rec = s(item, "recommended_fix");
+        if !rec.is_empty() {
+            let _ = writeln!(o, "  Recommended: {rec}");
         }
+        for (idx, step) in str_list(&item["fix_steps"]).iter().enumerate() {
+            let _ = writeln!(o, "  Step {}: {step}", idx + 1);
+        }
+        let keys = str_list(&item["registry_keys"]);
+        if !keys.is_empty() {
+            let _ = writeln!(o, "  Registry keys: {}", keys.join(", "));
+        }
+        let baks = str_list(&item["backup_targets"]);
+        if !baks.is_empty() {
+            let _ = writeln!(o, "  Backup targets: {}", baks.join(", "));
+        }
+    }
+    for res in v["results"].as_array().into_iter().flatten() {
+        let verified = res["verified_resolved"]
+            .as_bool()
+            .map_or("none", |b| if b { "true" } else { "false" });
+        let _ = writeln!(
+            o,
+            "[{}] {} | reboot_required={} | verified_resolved={verified} | {}",
+            s(res, "repair_status"),
+            s(res, "issue_id"),
+            res["reboot_required"] == true,
+            s(res, "message")
+        );
+    }
+    if v["verify_requested"] == true {
+        let ver = str_list(&v["verified_modules"]);
+        if !ver.is_empty() {
+            let _ = writeln!(o, "Verified modules: {}", ver.join(", "));
+        }
+    }
+    for f in v["failed_modules"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "[FAILED MODULE] {}: {}",
+            s(f, "module_id"),
+            s(f, "error")
+        );
     }
     let code = v["exit_code"].as_u64().unwrap_or(0) as u8;
     let _ = writeln!(o, "Exit code {code}: {}", ec::describe(code));
