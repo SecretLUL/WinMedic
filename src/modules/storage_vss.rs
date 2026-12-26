@@ -487,12 +487,7 @@ pub fn evaluate_vss_shadow_storage(
 }
 
 fn err_line(o: &CmdOutput) -> String {
-    let raw = (if o.stderr.trim().is_empty() {
-        &o.stdout
-    } else {
-        &o.stderr
-    })
-    .trim();
+    let raw = o.error_detail();
     let useful: Vec<&str> = raw
         .lines()
         .map(str::trim)

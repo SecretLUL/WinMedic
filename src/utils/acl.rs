@@ -204,6 +204,7 @@ impl DirAccess {
 }
 
 /// Directory handle(s) held open without `FILE_SHARE_DELETE` to block rename/junction swaps.
+#[must_use = "keep PinnedDir alive while using its path"]
 #[derive(Debug)]
 pub struct PinnedDir {
     _root: File,

@@ -233,7 +233,7 @@ async fn fix_capi2_cache_with_temp_dir(
                     return Err(format!(
                         "certutil -urlcache * delete failed ({:?}): {}",
                         o.exit_code,
-                        first_ne(&o.stderr, &o.stdout)
+                        o.error_detail().lines().next().unwrap_or("(no output)")
                     ));
                 }
                 Err(e) => return Err(format!("certutil -urlcache * delete failed: {e}")),
@@ -319,18 +319,10 @@ async fn fix_capi2_cache_with_temp_dir(
         Ok(o) => Err(format!(
             "certutil -generateSSTFromWU failed ({:?}): {}",
             o.exit_code,
-            first_ne(&o.stderr, &o.stdout)
+            o.error_detail().lines().next().unwrap_or("(no output)")
         )),
         Err(e) => Err(format!("certutil -generateSSTFromWU could not run: {e}")),
     }
-}
-
-fn first_ne<'a>(a: &'a str, b: &'a str) -> &'a str {
-    a.lines()
-        .chain(b.lines())
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("(no output)")
 }
 
 #[cfg(test)]

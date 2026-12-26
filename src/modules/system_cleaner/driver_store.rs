@@ -661,15 +661,7 @@ pub fn extract_all_oem_infs_raw(stdout: &str) -> HashSet<String> {
 }
 
 fn first_error_line(out: &CmdOutput) -> &str {
-    let stream = if out.stderr.trim().is_empty() {
-        &out.stdout
-    } else {
-        &out.stderr
-    };
-    stream
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .map_or("", str::trim)
+    out.error_detail().lines().next().unwrap_or("").trim()
 }
 
 async fn run_pnputil_enum_drivers(

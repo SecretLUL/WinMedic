@@ -218,7 +218,7 @@ async fn read_launch_type(runner: &dyn CommandRunner) -> Result<HypervisorLaunch
         Ok(o) => format!(
             "BcdStore WMI failed ({:?}): {}",
             o.exit_code,
-            o.stderr.trim()
+            o.error_detail()
         ),
         Err(e) => e,
     };

@@ -157,7 +157,7 @@ pub(crate) async fn fix_tcp_autotuning(runner: &dyn CommandRunner) -> Result<Str
         return Err(format!(
             "netsh failed ({:?}): {}",
             out.exit_code,
-            super::cmd_err_detail(&out)
+            out.error_detail()
         ));
     }
     match query_tcp_autotuning(runner).await? {
