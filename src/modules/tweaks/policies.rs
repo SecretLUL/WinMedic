@@ -5,9 +5,9 @@ use super::defender::{
     parse_entra_joined,
 };
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
+use crate::modules::windows_rules::policies::POLICY_REG_RULES;
 #[cfg(test)]
 pub(super) use crate::modules::windows_rules::policies::WU_AU_POLICY_KEY;
-use crate::modules::windows_rules::policies::POLICY_REG_RULES;
 pub use crate::modules::windows_rules::policies::{
     PolicyHit, WU_CHECK_HIDDEN, policy_rule_by_id, store_policies_apply,
     wu_and_store_policy_hits as policy_hits,

@@ -560,15 +560,59 @@ mod tests {
             offline: None,
         };
         let invalid_resolved = [
-            ("purge_only", CliArgs { purge: true, ..base.clone() }),
-            ("auto_fix_purge", CliArgs { auto_fix: true, purge: true, ..base.clone() }),
-            ("rollback_verify", CliArgs { rollback: Some("r".into()), verify: true, ..base.clone() }),
-            ("rollback_high_risk", CliArgs { rollback: Some("r".into()), allow_high_risk: true, ..base.clone() }),
-            ("rollback_no_vss", CliArgs { rollback: Some("r".into()), no_vss: true, ..base.clone() }),
-            ("status_last", CliArgs { status: true, last: Some(3), ..base.clone() }),
+            (
+                "purge_only",
+                CliArgs {
+                    purge: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "auto_fix_purge",
+                CliArgs {
+                    auto_fix: true,
+                    purge: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "rollback_verify",
+                CliArgs {
+                    rollback: Some("r".into()),
+                    verify: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "rollback_high_risk",
+                CliArgs {
+                    rollback: Some("r".into()),
+                    allow_high_risk: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "rollback_no_vss",
+                CliArgs {
+                    rollback: Some("r".into()),
+                    no_vss: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "status_last",
+                CliArgs {
+                    status: true,
+                    last: Some(3),
+                    ..base.clone()
+                },
+            ),
         ];
         for (name, args) in invalid_resolved {
-            assert!(CliCommand::resolve(args).is_err(), "resolve must reject {name}");
+            assert!(
+                CliCommand::resolve(args).is_err(),
+                "resolve must reject {name}"
+            );
         }
     }
 
