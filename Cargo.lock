@@ -5696,13 +5696,21 @@ dependencies = [
  "serde_json",
  "sha2",
  "slint",
- "slint-build",
  "sysinfo",
  "tokio",
  "tokio-util",
  "windows-sys 0.101.0",
+ "winmedic-ui-slint",
  "winreg",
  "winresource",
+]
+
+[[package]]
+name = "winmedic-ui-slint"
+version = "0.0.0"
+dependencies = [
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

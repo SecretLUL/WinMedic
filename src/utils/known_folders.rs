@@ -63,6 +63,16 @@ pub fn app_tmp_dir() -> PathBuf {
     app_data_dir().join("tmp")
 }
 
+pub const GEOMETRY_FILE_NAME: &str = "window_geometry.json";
+
+/// Path to the persisted window geometry JSON next to the app config.
+pub fn geometry_path() -> PathBuf {
+    crate::config::AppConfig::config_path()
+        .parent()
+        .map(|d| d.join(GEOMETRY_FILE_NAME))
+        .unwrap_or_else(|| app_data_dir().join(GEOMETRY_FILE_NAME))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppDirMatch {
     Outside,

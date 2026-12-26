@@ -1,13 +1,12 @@
 //! Native windowing, Easy-Mode size lock, Advanced-Mode geometry persistence,
 //! DWM dark/light titlebar, and embedded window icons.
 
-use crate::config::AppConfig;
+use crate::utils::known_folders::geometry_path;
 use serde::{Deserialize, Serialize};
 use slint::{LogicalSize, PhysicalPosition};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const MIN_SIZE: (f32, f32) = (960.0, 640.0);
-pub const GEOMETRY_FILE_NAME: &str = "window_geometry.json";
 pub const MAX_GEOMETRY_BYTES: u64 = 64 * 1024;
 const WINDOW_CHROME: (f32, f32) = (16.0, 40.0);
 const MAX_DIMENSION: f32 = 16384.0;
@@ -128,13 +127,6 @@ impl PersistedGeometry {
             maximized: self.maximized,
         }
     }
-}
-
-pub fn geometry_path() -> PathBuf {
-    AppConfig::config_path()
-        .parent()
-        .map(|d| d.join(GEOMETRY_FILE_NAME))
-        .unwrap_or_else(|| crate::utils::known_folders::app_data_dir().join(GEOMETRY_FILE_NAME))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -642,6 +634,7 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::known_folders::GEOMETRY_FILE_NAME;
     use crate::utils::test_tmp::TempDir;
 
     const FHD: PhysicalRect = PhysicalRect {

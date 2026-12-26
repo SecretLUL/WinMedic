@@ -11,6 +11,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'crates/winmedic-ui-slint/Cargo.toml'
   # Deliberately unfiltered: a `branches:` filter here matches the PR's *target*
   # branch, so restricting it to main means pull requests into any other branch
   # (long-lived feature branches, release branches) merge without ever being
