@@ -409,7 +409,7 @@ pub(super) async fn fix_device(
         .await
         .map_err(|e| e.to_string())?;
     let refusal = match &out {
-        Ok(o) if !o.success => format!(" Enable-PnpDevice: {}", o.stderr.trim()),
+        Ok(o) if !o.success => format!(" Enable-PnpDevice: {}", o.error_detail()),
         Err(e) => format!(" Enable-PnpDevice: {e}"),
         Ok(_) => String::new(),
     };

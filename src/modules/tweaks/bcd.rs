@@ -372,13 +372,12 @@ pub(crate) async fn export_bcd_backup(
     label: &str,
 ) -> Result<PathBuf, String> {
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    // Keep _folder alive across bcdedit so the backup dir stays pinned without FILE_SHARE_DELETE.
-    let (_folder, path) = RegBackupManager::with_dir(backup_dir.to_path_buf())
+    let reserved = RegBackupManager::with_dir(backup_dir.to_path_buf())
         .reserve_file_path(&format!("bcd_{stamp}_{label}"), "bak")
         .map_err(|e| {
             format!("Aborted: BCD backup folder could not be prepared ({e}). Nothing was changed.")
         })?;
-    let arg = path.to_string_lossy().into_owned();
+    let arg = reserved.path().to_string_lossy().into_owned();
     let out = runner
         .run("bcdedit.exe", &["/export", &arg], Duration::from_secs(15))
         .await?;
@@ -389,7 +388,7 @@ pub(crate) async fn export_bcd_backup(
             [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         ));
     }
-    Ok(path)
+    Ok(reserved.into_path())
 }
 
 /// Runs a `bcdedit.exe` mutation with optional PCR-11 suspension and rollback only on `bcdedit` failure.
@@ -443,7 +442,7 @@ async fn read_bcd_state(runner: &dyn CommandRunner, cpu_count: u64) -> Result<Bc
             format!(
                 "BcdStore WMI failed ({:?}): {}",
                 o.exit_code,
-                o.stderr.trim()
+                o.error_detail()
             ),
             0,
         ),

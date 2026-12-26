@@ -598,7 +598,7 @@ impl WheaLoggerModule {
             return Err(format!(
                 "powercfg /query failed (exit code {:?}): {}",
                 out.exit_code,
-                out.stderr.trim()
+                out.error_detail()
             ));
         }
         powercfg_indices(&out.stdout)

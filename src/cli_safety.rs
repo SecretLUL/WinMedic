@@ -305,7 +305,7 @@ async fn query_rps(r: &dyn CommandRunner) -> Result<Vec<RestorePoint>, String> {
         return Err(format!(
             "Restore points failed ({:?}): {}",
             o.exit_code,
-            o.stderr.trim()
+            o.error_detail()
         ));
     }
     Ok(restore_point::parse_restore_points(&o.stdout))

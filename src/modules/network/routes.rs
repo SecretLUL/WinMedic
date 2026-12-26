@@ -355,7 +355,7 @@ pub async fn query_route_snapshot(runner: &dyn CommandRunner) -> Result<RouteSna
         return Err(format!(
             "route query failed ({:?}): {}",
             out.exit_code,
-            out.stderr.trim()
+            out.error_detail()
         ));
     }
     parse_route_snapshot(&out.stdout)
@@ -405,7 +405,7 @@ pub(crate) async fn fix_stale_route(
         return Err(format!(
             "Remove-NetRoute failed ({:?}): {}",
             out.exit_code,
-            out.stderr.trim()
+            out.error_detail()
         ));
     }
     let after = query_route_snapshot(runner)
