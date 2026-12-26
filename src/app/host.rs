@@ -294,19 +294,11 @@ fn prepare_log_folder_checked(
 }
 
 fn open_folder_real(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let (_pinned, canonical) = prepare_log_folder_checked(path, false)?;
-        explorer_command(&canonical)?
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not open the folder: {e}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Err("Opening folders is only supported on Windows.".to_string())
-    }
+    let (_pinned, canonical) = prepare_log_folder_checked(path, false)?;
+    explorer_command(&canonical)?
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the folder: {e}"))
 }
 
 fn real_restart_system() -> Result<(), String> {
@@ -338,53 +330,45 @@ fn real_restart_system() -> Result<(), String> {
 }
 
 fn write_win32_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::GlobalFree;
-        use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows_sys::Win32::System::Memory::{
-            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-        };
-        const CF_UNICODETEXT: u32 = 13;
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = wide.len() * std::mem::size_of::<u16>();
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
 
-        // SAFETY: `hmem` holds `wide` (incl. NUL), is locked for copy, unlocked before
-        // `SetClipboardData`, and freed only on failure (Windows owns it on success).
-        unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err("Windows clipboard is currently busy.".to_string());
-            }
-            let _ = EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if hmem.is_null() {
-                let _ = CloseClipboard();
-                return Err("Could not allocate clipboard memory.".to_string());
-            }
-            let dst = GlobalLock(hmem) as *mut u16;
-            if dst.is_null() {
-                let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
-                return Err("Could not lock clipboard memory.".to_string());
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hmem);
-            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
-                return Err("Could not place text on the clipboard.".to_string());
-            }
-            let _ = CloseClipboard();
+    // SAFETY: `hmem` holds `wide` (incl. NUL), is locked for copy, unlocked before
+    // `SetClipboardData`, and freed only on failure (Windows owns it on success).
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Windows clipboard is currently busy.".to_string());
         }
-        Ok(())
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return Err("Could not allocate clipboard memory.".to_string());
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return Err("Could not lock clipboard memory.".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return Err("Could not place text on the clipboard.".to_string());
+        }
+        let _ = CloseClipboard();
     }
-    #[cfg(not(windows))]
-    {
-        let _ = text;
-        Err("Clipboard is only supported on Windows.".to_string())
-    }
+    Ok(())
 }
 
 #[cfg(test)]

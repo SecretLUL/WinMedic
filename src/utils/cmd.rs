@@ -371,23 +371,17 @@ pub fn system_program(program: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn system_dir() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    #[cfg(windows)]
     let dir = DIR.get_or_init(|| {
         windows_folder(windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW)
     });
-    #[cfg(not(windows))]
-    let dir = DIR.get_or_init(|| None);
     dir.as_deref()
 }
 
 pub(crate) fn windows_dir() -> Option<&'static Path> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    #[cfg(windows)]
     let dir = DIR.get_or_init(|| {
         windows_folder(windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW)
     });
-    #[cfg(not(windows))]
-    let dir = DIR.get_or_init(|| None);
     dir.as_deref()
 }
 
@@ -519,14 +513,7 @@ fn known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 fn is_process_elevated() -> bool {
-    #[cfg(windows)]
-    {
-        crate::utils::admin::is_admin()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    crate::utils::admin::is_admin()
 }
 
 fn drive_prefix(path: &Path) -> Option<String> {
@@ -829,16 +816,6 @@ fn live_system_env_context(program: &Path, temp_dir: Option<PathBuf>) -> SystemE
         let public = known_folder_path(&FOLDERID_Public);
         (pf, pf86, pw64, cpf, cpf86, cpw64, public)
     };
-    #[cfg(not(windows))]
-    let (
-        program_files,
-        program_files_x86,
-        program_w6432,
-        common_program_files,
-        common_program_files_x86,
-        common_program_w6432,
-        public_dir,
-    ) = (None, None, None, None, None, None, None);
 
     SystemEnvContext {
         windows_root: windows_dir().map(Path::to_path_buf),

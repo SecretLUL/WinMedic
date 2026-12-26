@@ -177,11 +177,6 @@ pub fn connected_devices() -> Result<Vec<PnpDevice>, String> {
     }
 }
 
-#[cfg(not(windows))]
-pub fn connected_devices() -> Result<Vec<PnpDevice>, String> {
-    Ok(Vec::new())
-}
-
 /// A text property of a device, `None` when it has none.
 ///
 /// # Safety

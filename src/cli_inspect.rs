@@ -293,7 +293,6 @@ pub fn run_history_with(last: Option<usize>, opts: Opts, env: &InspectEnv) -> Cl
     emit_json_outcome(ec::OK, v, opts, &env.identity, false, render_history)
 }
 
-#[cfg(windows)]
 fn live_reboot_pending() -> RebootPendingStatus {
     use winreg::{
         RegKey,
@@ -323,11 +322,6 @@ fn live_reboot_pending() -> RebootPendingStatus {
         pending: reason.is_some(),
         reason,
     }
-}
-
-#[cfg(not(windows))]
-fn live_reboot_pending() -> RebootPendingStatus {
-    RebootPendingStatus::default()
 }
 
 fn render_status(v: &Value) -> String {

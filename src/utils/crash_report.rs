@@ -689,26 +689,19 @@ pub fn validate_issue_url(url: &str) -> Result<(), String> {
 /// Open the validated bug-report URL directly via `explorer.exe` (no shell interpretation).
 pub fn launch_issue_form(url: &str) -> Result<(), String> {
     validate_issue_url(url)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        Command::new(crate::utils::cmd::system_program("explorer.exe")?)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Could not open the default browser: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(())
-    }
+    Command::new(crate::utils::cmd::system_program("explorer.exe")?)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Could not open the default browser: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
