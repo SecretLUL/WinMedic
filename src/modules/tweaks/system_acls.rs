@@ -422,14 +422,11 @@ async fn run_icacls(r: &dyn CommandRunner, c: &IcaclsCommand) -> Result<(), Stri
         .await
         .map_err(|e| format!("icacls failed while trying to {} ({e})", c.summary))?;
     if !out.success {
-        let detail = if out.stderr.trim().is_empty() {
-            out.stdout.trim()
-        } else {
-            out.stderr.trim()
-        };
         return Err(format!(
-            "icacls exited {:?} while trying to {} ({detail})",
-            out.exit_code, c.summary
+            "icacls exited {:?} while trying to {} ({})",
+            out.exit_code,
+            c.summary,
+            out.error_detail()
         ));
     }
     Ok(())

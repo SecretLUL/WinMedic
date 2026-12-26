@@ -198,12 +198,11 @@ fn stability_issue(
 }
 
 fn cmd_err(prefix: &str, out: &crate::utils::cmd::CmdOutput) -> String {
-    let detail = if out.stderr.trim().is_empty() {
-        out.stdout.trim()
-    } else {
-        out.stderr.trim()
-    };
-    format!("{prefix} (exit code {:?}): {detail}", out.exit_code)
+    format!(
+        "{prefix} (exit code {:?}): {}",
+        out.exit_code,
+        out.error_detail()
+    )
 }
 
 impl CrashAnalysisModule {

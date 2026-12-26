@@ -118,3 +118,6 @@ debug = "line-tables-only"
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 png = "0.18"
+
+[lints.clippy]
+cognitive_complexity = "warn"

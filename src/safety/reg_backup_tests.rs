@@ -156,6 +156,16 @@ fn check_contents_and_naming() {
     assert!(a != b && write_new(&a, b"3").is_err());
     let safe = sanitize_filename_part(r#"HKLM\B:A*D?Q"<>|"#, 120);
     assert!(!safe.contains([':', '*', '?', '"', '<', '>', '|', '\\']));
+
+    let sub = dir.create_dir("pin_target");
+    let moved = dir.join("pin_moved");
+    let reserved = RegBackupManager::with_dir(sub.clone())
+        .reserve_file_path("bcd_pin", "bak")
+        .unwrap();
+    assert!(reserved.path().ends_with("bcd_pin.bak"));
+    assert!(std::fs::rename(&sub, &moved).is_err());
+    let _path = reserved.into_path();
+    assert!(std::fs::rename(&sub, &moved).is_ok());
 }
 
 #[tokio::test]

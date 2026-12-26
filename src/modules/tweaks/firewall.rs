@@ -538,7 +538,7 @@ async fn apply(
     if !out.success {
         return Err(format!(
             "Set-NetFirewallProfile failed: {}",
-            out.stderr.trim()
+            out.error_detail()
         ));
     }
     let after = read_firewall_snapshot(runner, reg).await?;

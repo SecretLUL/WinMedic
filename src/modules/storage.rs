@@ -677,7 +677,7 @@ impl StorageModule {
             return Err(format!(
                 "The icon cache could not be rebuilt (exit {:?}): {}",
                 stop.exit_code,
-                stop.stderr.trim()
+                stop.error_detail()
             ));
         }
         let (mut freed, mut left, mut tampered) = (0u64, 0usize, false);
@@ -742,14 +742,10 @@ impl StorageModule {
             .await
             .map_err(|e| format!("fsutil could not be started to enable TRIM: {e}"))?;
         if !out.success {
-            let detail = if out.stderr.trim().is_empty() {
-                out.stdout.trim()
-            } else {
-                out.stderr.trim()
-            };
             return Err(format!(
-                "fsutil failed to enable NTFS TRIM (exit {:?}): {detail}",
-                out.exit_code
+                "fsutil failed to enable NTFS TRIM (exit {:?}): {}",
+                out.exit_code,
+                out.error_detail()
             ));
         }
         match self.ntfs_trim_disabled(dbg).await {

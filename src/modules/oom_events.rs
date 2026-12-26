@@ -79,15 +79,10 @@ pub(crate) fn oom_events_query() -> Vec<String> {
 pub(crate) fn read_oom_events(output: Result<CmdOutput, String>) -> Result<Vec<OomEvent>, String> {
     let out = output.map_err(|e| format!("wevtutil could not be run: {e}"))?;
     if !out.success {
-        let msg = if out.stderr.trim().is_empty() {
-            &out.stdout
-        } else {
-            &out.stderr
-        };
         let code = out
             .exit_code
             .map_or_else(|| "none".into(), |c| c.to_string());
-        let line = msg.trim().lines().next().unwrap_or("");
+        let line = out.error_detail().lines().next().unwrap_or("");
         return Err(format!(
             "wevtutil refused the event log query (exit code {code}): {line}"
         ));
