@@ -198,14 +198,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         summary_parts.join(", "),
     );
 
-    if let Some(ref d) = diff {
-        out.push_str("\n## Changes Since Last Scan\n");
-        let _ = writeln!(out, "- {}", d.summary_line());
-        push_diff_list(&mut out, "Resolved", &d.resolved);
-        push_diff_list(&mut out, "Persisting", &d.persisting);
-        push_diff_list(&mut out, "New", &d.new);
-    }
-
     if !open.is_empty() {
         open.sort_by_key(|i| {
             let rank = if i.fix_error.is_some() {
@@ -270,6 +262,14 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
                 }
             }
         }
+    }
+
+    if let Some(ref d) = diff {
+        out.push_str("\n## Changes Since Last Scan\n");
+        let _ = writeln!(out, "- {}", d.summary_line());
+        push_diff_list(&mut out, "Resolved", &d.resolved);
+        push_diff_list(&mut out, "Persisting", &d.persisting);
+        push_diff_list(&mut out, "New", &d.new);
     }
 
     if !not_checked.is_empty() {
