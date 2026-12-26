@@ -11,6 +11,7 @@ use crate::utils::crash_log::Running;
 use crate::utils::debug_log::{
     DebugTag, extract_os_error_code, render_debug_kv, render_debug_line,
 };
+use crate::utils::static_facts::{StaticFactsCache, StaticSystemFacts};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -518,6 +519,7 @@ pub struct DiagnosticEngine {
     pub verbose_logging: bool,
     restore_point: RestorePointService,
     post_repair_cleanup: PostRepairCleanup,
+    static_facts: StaticFactsCache,
 }
 
 impl DiagnosticEngine {
@@ -526,6 +528,7 @@ impl DiagnosticEngine {
             get_all_modules(&ModuleConfig::from(config)),
             config.verbose_logging,
         )
+        .with_static_facts(crate::utils::static_facts::global_cache())
     }
 
     pub fn with_runner(config: &AppConfig, runner: Arc<dyn CommandRunner>) -> Self {
@@ -542,7 +545,17 @@ impl DiagnosticEngine {
             verbose_logging,
             restore_point: RestorePointService::inert(),
             post_repair_cleanup: PostRepairCleanup::inert(),
+            static_facts: StaticFactsCache::inert(),
         }
+    }
+
+    pub fn with_static_facts(mut self, facts: StaticFactsCache) -> Self {
+        self.static_facts = facts;
+        self
+    }
+
+    pub fn static_facts(&self) -> StaticSystemFacts {
+        self.static_facts.get_or_init()
     }
 
     pub fn with_restore_points(mut self, service: RestorePointService) -> Self {
@@ -682,6 +695,9 @@ impl DiagnosticEngine {
                 .await;
             return all_issues;
         }
+
+        // Populate immutable OS facts once on the first cold scan; mutable state is always queried live.
+        let _cold_facts = self.static_facts.get_or_init();
 
         if self.verbose_logging {
             let _ = event_tx
@@ -2273,5 +2289,74 @@ mod tests {
                 .await;
             assert_eq!(c.load(Ordering::SeqCst), want);
         }
+    }
+
+    #[tokio::test]
+    async fn static_facts_warm_once_while_scans_read_mutable_state_fresh() {
+        struct ToggleMod {
+            has_issue: Arc<std::sync::atomic::AtomicBool>,
+            scan_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl DiagnosticModule for ToggleMod {
+            fn id(&self) -> &'static str {
+                "toggle"
+            }
+            fn name(&self) -> &'static str {
+                "toggle"
+            }
+            fn description(&self) -> &'static str {
+                ""
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+                self.scan_calls.fetch_add(1, Ordering::SeqCst);
+                if self.has_issue.load(Ordering::SeqCst) {
+                    Ok(vec![wi("mut_issue", "toggle", false)])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_ref = Arc::clone(&probe_calls);
+        let facts = StaticFactsCache::custom(move || {
+            probe_ref.fetch_add(1, Ordering::SeqCst);
+            StaticSystemFacts {
+                windows_build: Some("Windows 11 Pro 25H2, build 26200.1".into()),
+                current_build: Some(26200),
+                architecture: "x86_64".into(),
+                windows_root: std::path::PathBuf::from(r"C:\Windows"),
+                logical_cpus: Some(8),
+            }
+        });
+        let has_issue = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let eng = DiagnosticEngine::with_modules(vec![Arc::new(ToggleMod {
+            has_issue: Arc::clone(&has_issue),
+            scan_calls: Arc::clone(&scan_calls),
+        })])
+        .with_static_facts(facts.clone());
+
+        assert!(!facts.is_populated());
+        let (tx1, _rx1) = channel(16);
+        let first = eng.run_scan(tx1, CancellationToken::new()).await;
+        assert_eq!(first.len(), 1);
+        assert!(facts.is_populated());
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate mutable Windows state changing between scans.
+        has_issue.store(false, Ordering::SeqCst);
+        let (tx2, _rx2) = channel(16);
+        let second = eng.run_scan(tx2, CancellationToken::new()).await;
+        assert!(second.is_empty());
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -186,28 +186,16 @@ fn crash_logs_in_dir(dir: &Path) -> Vec<PathBuf> {
 }
 
 pub fn windows_build() -> String {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_LOCAL_MACHINE;
-
-    let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-    else {
-        return "unknown".to_string();
-    };
-    let text = |name: &str| key.get_value::<String, _>(name).unwrap_or_default();
-    let release = Some(text("DisplayVersion"))
-        .filter(|release| !release.is_empty())
-        .unwrap_or_else(|| text("ReleaseId"));
-    describe_windows(
-        &text("ProductName"),
-        &release,
-        &text("CurrentBuild"),
-        key.get_value::<u32, _>("UBR").ok(),
-    )
+    crate::utils::static_facts::cached_windows_build().unwrap_or_else(|| "unknown".to_string())
 }
 
 // ProductName still reports "Windows 10" on Windows 11; build >= 22000 distinguishes them.
-fn describe_windows(product: &str, release: &str, build: &str, revision: Option<u32>) -> String {
+pub(crate) fn describe_windows(
+    product: &str,
+    release: &str,
+    build: &str,
+    revision: Option<u32>,
+) -> String {
     let mut text = match build.parse::<u32>() {
         Ok(number) if number >= 22000 => product.replacen("Windows 10", "Windows 11", 1),
         _ => product.to_string(),

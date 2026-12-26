@@ -18,6 +18,7 @@ pub mod progress;
 pub mod registry;
 pub mod self_remove;
 pub mod service;
+pub mod static_facts;
 pub mod system_info;
 #[cfg(test)]
 pub mod test_guard;
