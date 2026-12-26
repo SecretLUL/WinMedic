@@ -374,9 +374,10 @@ impl ScheduledTasksModule {
     }
     async fn fetch_inventory(&self) -> Result<(Vec<ScheduledTask>, bool), String> {
         let ps = ps_json_script(TASK_INVENTORY_SCRIPT);
+        // Generous budget for 200+ COM tasks + ConvertTo-Json under heavy concurrent scan/Defender load.
         let out = self
             .runner
-            .query_powershell(&ps, Duration::from_secs(45))
+            .query_powershell(&ps, Duration::from_secs(90))
             .await?;
         if !out.success && out.stdout.trim().is_empty() {
             let d = err_detail(&out.stderr);
