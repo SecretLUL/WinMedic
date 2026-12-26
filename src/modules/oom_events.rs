@@ -286,7 +286,9 @@ pub(crate) fn oom_finding(module_id: &str, events: &[OomEvent]) -> Option<Issue>
             "Inspect the top commit-consuming app(s) for memory leaks and verify page file settings",
             steps,
         )
-        .with_advice_only(),
+        .with_advice_only()
+        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+        .with_fix_kind("crash_oom_virtual_memory"),
     )
 }
 

@@ -635,7 +635,8 @@ pub fn driver_store_finding(
         .with_reclaimable_bytes(total_bytes)
         .with_deletes_files(true)
         .with_pace(RepairPace::Quick)
-        .with_repair_phase(RepairPhase::StorageAndCleanup),
+        .with_repair_phase(RepairPhase::StorageAndCleanup)
+        .with_fix_kind("sys_clean_driver_store"),
     )
 }
 

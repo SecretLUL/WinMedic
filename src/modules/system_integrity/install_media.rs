@@ -27,7 +27,6 @@ fn is_local_drive_dir(path: &Path) -> bool {
     })
 }
 
-#[cfg(windows)]
 fn is_local_volume_root(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -40,11 +39,6 @@ fn is_local_volume_root(path: &Path) -> bool {
         .chain(Some(0))
         .collect();
     matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, 2 | 3 | 6)
-}
-
-#[cfg(not(windows))]
-fn is_local_volume_root(path: &Path) -> bool {
-    is_local_drive_dir(path)
 }
 
 /// Verified local `.iso` paths pinned without `FILE_SHARE_DELETE` to prevent TOCTOU swaps.
@@ -90,25 +84,18 @@ fn pin_local_iso_file(
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     let handle = pinned_dir.open_file(entry_name, &mut opts, 0, false).ok()?;
     let meta = handle.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    #[cfg(windows)]
     let final_iso = crate::utils::acl::final_path_of_file(&handle).ok()?;
-    #[cfg(not(windows))]
-    let final_iso = candidate;
     if !final_iso.to_str().is_some_and(is_valid_iso_path) || !is_local_volume_root(&final_iso) {
         return None;
     }
-    #[cfg(windows)]
     if !final_iso
         .parent()
         .is_some_and(|p| crate::utils::acl::same_final_path(pinned_dir.path(), p))

@@ -431,7 +431,9 @@ impl DiagnosticModule for PageFileModule {
                     ],
                 )
                 .with_requires_reboot(true)
-                .with_benefit(RepairBenefit::Memory),
+                .with_benefit(RepairBenefit::Memory)
+                .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+                .with_fix_kind("pagefile_disabled"),
             );
         }
 
@@ -489,7 +491,9 @@ impl DiagnosticModule for PageFileModule {
                         "Or move the page file: System Properties -> Advanced -> Performance -> Virtual memory".to_string(),
                     ],
                 )
-                .with_advice_only(),
+                .with_advice_only()
+                .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+                .with_fix_kind("pagefile_low_space"),
             );
         }
 
@@ -551,7 +555,9 @@ impl DiagnosticModule for PageFileModule {
                     ],
                 )
                 .with_requires_reboot(true)
-                .with_benefit(RepairBenefit::Memory),
+                .with_benefit(RepairBenefit::Memory)
+                .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+                .with_fix_kind("pagefile_fixed_size"),
             );
         }
 

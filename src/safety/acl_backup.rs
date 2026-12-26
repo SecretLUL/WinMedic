@@ -145,7 +145,6 @@ pub fn validate_sddl_string(sddl: &str) -> Result<(), String> {
     validate_sddl_platform(sddl)
 }
 
-#[cfg(windows)]
 fn validate_sddl_platform(sddl: &str) -> Result<(), String> {
     let parsed = ParsedWin32SecurityDescriptor::from_sddl(sddl)?;
     if parsed.sacl_present {
@@ -153,17 +152,6 @@ fn validate_sddl_platform(sddl: &str) -> Result<(), String> {
     }
     if !parsed.owner_present && !parsed.dacl_present {
         return Err("SDDL contains neither an owner nor a DACL.".to_string());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn validate_sddl_platform(sddl: &str) -> Result<(), String> {
-    if !sddl.starts_with("O:") && !sddl.starts_with("D:") {
-        return Err("SDDL must start with an owner (O:) or DACL (D:) section.".to_string());
-    }
-    if sddl.contains("S:") {
-        return Err("SDDL must not contain a SACL section.".to_string());
     }
     Ok(())
 }
@@ -473,9 +461,4 @@ fn apply_sddl_win32(target_dir: &Path, sddl: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn apply_sddl_win32(_target_dir: &Path, _sddl: &str) -> Result<(), String> {
-    Err("Restoring Windows folder permissions is only supported on Windows.".to_string())
 }

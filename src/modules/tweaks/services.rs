@@ -231,7 +231,8 @@ fn service_issue(svc: &CoreService, cfg: &ModuleConfig) -> Issue {
         steps,
     )
     .with_benefit(service_benefit(svc.name))
-    .with_requires_reboot(true);
+    .with_requires_reboot(true)
+    .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices);
     i.is_selected = false;
     i
 }

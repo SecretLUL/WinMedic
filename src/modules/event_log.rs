@@ -168,7 +168,9 @@ impl DiagnosticModule for EventLogModule {
                             "Replace the faulty module".to_string(),
                         ],
                     )
-                    .with_advice_only(),
+                    .with_advice_only()
+                    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+                    .with_fix_kind("evt_memory_test_failed"),
                 );
             } else if memory_test_passed(test.event_id) {
                 send_progress(

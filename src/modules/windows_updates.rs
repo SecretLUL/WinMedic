@@ -129,7 +129,10 @@ fn wu_issue(
     rec: impl Into<String>,
     steps: Vec<String>,
 ) -> Issue {
-    Issue::new(id, mod_id, title, CAT, sev, risk, desc, details, rec, steps)
+    let issue = Issue::new(id, mod_id, title, CAT, sev, risk, desc, details, rec, steps);
+    let phase = crate::engine::issue::RepairPhase::classify(&issue);
+    let kind = crate::utils::usage_data::fix_kind(&issue.id);
+    issue.with_repair_phase(phase).with_fix_kind(kind)
 }
 
 pub fn reboot_pending_finding(module_id: &str, evidence: &str) -> Issue {

@@ -130,23 +130,17 @@ fn own_helper_tasks() -> Vec<String> {
 /// Delete the signed-in account's background scan task, and say whether there
 /// was one. Another account's task is left to that account.
 pub fn remove_helper_task() -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        let tasks = own_helper_tasks();
-        for name in &tasks {
-            // Only a task that exists and belongs to this account is deleted,
-            // so a failure here is a real one (access denied, say) rather
-            // than "there was nothing to delete".
-            check(
-                schtasks(&["/delete", "/tn", name, "/f"])?,
-                "Could not delete the scheduled task",
-            )?;
-        }
-        Ok(!tasks.is_empty())
+    let tasks = own_helper_tasks();
+    for name in &tasks {
+        // Only a task that exists and belongs to this account is deleted,
+        // so a failure here is a real one (access denied, say) rather
+        // than "there was nothing to delete".
+        check(
+            schtasks(&["/delete", "/tn", name, "/f"])?,
+            "Could not delete the scheduled task",
+        )?;
     }
-
-    #[cfg(not(windows))]
-    Ok(false)
+    Ok(!tasks.is_empty())
 }
 
 /// End the background scan an older version's task is running right now.
@@ -251,9 +245,6 @@ pub fn remove_legacy_autostart() -> Result<bool, String> {
             .map(|()| true)
             .map_err(|e| format!("Failed to remove the old \"Start with Windows\" entry: {e}"))
     }
-
-    #[cfg(not(windows))]
-    Ok(false)
 }
 
 /// Remove whatever an earlier version registered for this account, and say

@@ -378,6 +378,8 @@ impl SystemCleanerModule {
             spec.steps.iter().map(|s| (*s).to_string()).collect(),
         )
         .with_reclaimable_bytes(stats.bytes)
+        .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+        .with_fix_kind(spec.issue_id)
         .with_deletes_files(true);
         Some(if spec.default_selected {
             issue
@@ -652,7 +654,9 @@ impl SystemCleanerModule {
                 )
                 .with_pace(RepairPace::Minutes)
                 .with_frees_unmeasured(true)
-                .with_deletes_files(true),
+                .with_deletes_files(true)
+                .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+                .with_fix_kind("sys_clean_winsxs"),
             );
         } else if analysis.cleanup_recommended {
             send_progress(

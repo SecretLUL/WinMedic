@@ -183,7 +183,7 @@ fn stability_issue(
     recommended_fix: impl Into<String>,
     steps: &[&str],
 ) -> Issue {
-    Issue::new(
+    let issue = Issue::new(
         id,
         module_id,
         title,
@@ -194,7 +194,10 @@ fn stability_issue(
         details,
         recommended_fix,
         steps.iter().map(|s| (*s).to_string()).collect(),
-    )
+    );
+    let phase = crate::engine::issue::RepairPhase::classify(&issue);
+    let kind = crate::utils::usage_data::fix_kind(&issue.id);
+    issue.with_repair_phase(phase).with_fix_kind(kind)
 }
 
 fn cmd_err(prefix: &str, out: &crate::utils::cmd::CmdOutput) -> String {
@@ -605,6 +608,8 @@ impl CrashAnalysisModule {
             .with_reclaimable_bytes(stale.bytes)
             .with_pace(RepairPace::Quick)
             .with_deletes_files(true)
+            .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+            .with_fix_kind("crash_stale_dumps")
         })
     }
 
@@ -1332,7 +1337,9 @@ pub fn gpu_tdr_resets_finding(
             rec,
             steps,
         )
-        .with_advice_only(),
+        .with_advice_only()
+        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+        .with_fix_kind("crash_gpu_tdr_resets"),
     )
 }
 

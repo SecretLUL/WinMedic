@@ -141,9 +141,9 @@ pub struct RepairSession {
     pub(super) vss_seconds: Option<u64>,
     pub(super) vss_failed: bool,
     pub(super) remaining_on_cancel: u64,
-    pub(super) slowest: Option<(String, &'static str, u64)>,
-    pub(super) last_failed: Option<(&'static str, &'static str)>,
-    pub(super) cancelled_fix: Option<&'static str>,
+    pub(super) slowest: Option<(String, String, u64)>,
+    pub(super) last_failed: Option<(String, &'static str)>,
+    pub(super) cancelled_fix: Option<String>,
     pub event_rx: Option<Receiver<RepairEvent>>,
     pub(super) outcome_rx: Option<oneshot::Receiver<RepairRunOutcome>>,
 }

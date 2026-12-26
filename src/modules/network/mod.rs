@@ -177,7 +177,11 @@ impl NetworkModule {
         fix: impl Into<String>,
         steps: Vec<String>,
     ) -> Issue {
-        Issue::new(id, "network", title, CAT, sev, risk, desc, det, fix, steps)
+        let issue = Issue::new(id, "network", title, CAT, sev, risk, desc, det, fix, steps);
+        let kind = crate::utils::usage_data::fix_kind(&issue.id);
+        issue
+            .with_repair_phase(crate::engine::issue::RepairPhase::NetworkAndTime)
+            .with_fix_kind(kind)
     }
 
     fn bkp_steps(&self, bkp: String, act: &[&str]) -> Vec<String> {
@@ -730,6 +734,7 @@ impl NetworkModule {
                 steps,
             )
             .with_requires_reboot(true)
+            .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
             .with_benefit(RepairBenefit::Internet);
             i.is_selected = false;
             out.push(i);

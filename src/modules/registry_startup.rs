@@ -348,26 +348,27 @@ impl DiagnosticModule for RegistryStartupModule {
                     ("Remove the autostart entry", Vec::new())
                 };
                 steps.push(format!("Delete '{}' from {key}", value.name));
-                issues.push(
-                    Issue::new(
-                        id,
-                        self.id(),
-                        format!("Autostart entry without its program: '{}'", value.name),
-                        "Registry & Autostart",
-                        Severity::Warning,
-                        RiskScore::Low,
-                        format!(
-                            "The autostart entry '{}' starts a file that does not exist ({}), usually left by a program that was uninstalled.",
-                            value.name,
-                            path.display()
-                        ),
-                        format!("{key}\n{} = {}", value.name, value.data),
-                        rec,
-                        steps,
-                    )
-                    .with_benefit(RepairBenefit::Leftovers)
-                    .with_pace(RepairPace::Quick),
-                );
+                let issue = Issue::new(
+                    id,
+                    self.id(),
+                    format!("Autostart entry without its program: '{}'", value.name),
+                    "Registry & Autostart",
+                    Severity::Warning,
+                    RiskScore::Low,
+                    format!(
+                        "The autostart entry '{}' starts a file that does not exist ({}), usually left by a program that was uninstalled.",
+                        value.name,
+                        path.display()
+                    ),
+                    format!("{key}\n{} = {}", value.name, value.data),
+                    rec,
+                    steps,
+                )
+                .with_benefit(RepairBenefit::Leftovers)
+                .with_pace(RepairPace::Quick)
+                .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices);
+                let kind = crate::utils::usage_data::fix_kind(&issue.id);
+                issues.push(issue.with_fix_kind(kind));
             }
             send_progress(
                 &tx,

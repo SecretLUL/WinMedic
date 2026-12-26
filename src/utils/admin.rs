@@ -46,11 +46,6 @@ pub fn is_admin() -> bool {
     }
 }
 
-#[cfg(not(windows))]
-pub fn is_admin() -> bool {
-    false
-}
-
 /// Run `f` with the `PSID` of the account this process runs as.
 fn with_current_user_sid<T>(
     f: impl FnOnce(windows_sys::Win32::Security::PSID) -> Option<T>,

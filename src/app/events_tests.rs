@@ -194,17 +194,25 @@ fn repair_dispositions_dry_run_vss_gate_and_confirm_queue() {
     }
     let (mut a, _tx, tx) = repair_rig(2);
     a.issues = vec![
-        test_issue("pf", "page_file", Severity::Warning).with_requires_reboot(true),
+        test_issue("pf", "page_file", Severity::Warning)
+            .with_requires_reboot(true)
+            .with_fix_kind("explicit_pf_kind"),
         test_issue("wx", "system_cleaner", Severity::Warning),
     ];
     let mut o = out(false, RepairTermination::Completed, 2, 0);
     let m = || "m".to_string();
+    let mut pf_out = disp("pf", "page_file", D::RebootPending { message: m() });
+    pf_out.elapsed = Some(Duration::from_secs(5));
     o.issues = vec![
-        disp("pf", "page_file", D::RebootPending { message: m() }),
+        pf_out,
         disp("wx", "system_cleaner", D::NothingToRemove { reason: m() }),
     ];
     send_out(&mut a, tx, o);
     assert!(a.issues[0].is_reboot_pending && !a.issues[0].is_fixed && a.issues[1].is_fixed);
+    assert_eq!(
+        a.repair.slowest,
+        Some(("page_file".into(), "explicit_pf_kind".into(), 5))
+    );
 
     for (dry, saved) in [(false, true), (true, false)] {
         let host = RecordingHost::shared();

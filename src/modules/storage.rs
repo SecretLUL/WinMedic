@@ -80,7 +80,7 @@ fn advice(
     rec: impl Into<String>,
     steps: Vec<String>,
 ) -> Issue {
-    Issue::new(
+    let issue = Issue::new(
         id,
         module_id,
         title,
@@ -92,7 +92,11 @@ fn advice(
         rec,
         steps,
     )
-    .with_advice_only()
+    .with_advice_only();
+    let kind = crate::utils::usage_data::fix_kind(&issue.id);
+    issue
+        .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+        .with_fix_kind(kind)
 }
 
 fn is_icon_cache_file(name: &str) -> bool {
@@ -171,6 +175,8 @@ impl PhysicalDisk {
             vec!["Back up important data immediately".into()],
         )
         .with_advice_only()
+        .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+        .with_fix_kind("storage_smart_warning")
     }
 }
 
@@ -380,7 +386,7 @@ impl DiagnosticModule for StorageModule {
         match self.dirty_bit(&dbg).await {
             Some((true, evidence)) => {
                 let d = &self.system_drive;
-                issues.push(Issue::new("storage_dirty_bit", self.id(), format!("File system inconsistency on system drive {d} (dirty bit set)"), "Storage & File System", Severity::Critical, RiskScore::High, format!("Drive {d} has the dirty bit set, pointing to incomplete writes or abrupt shutdowns."), evidence, format!("Run 'chkdsk {d} /scan' and restart Windows"), vec![format!("Run chkdsk {d} /scan online"), "Restart Windows".into()]).with_requires_reboot(true).with_benefit(RepairBenefit::Disk).with_pace(RepairPace::Long));
+                issues.push(Issue::new("storage_dirty_bit", self.id(), format!("File system inconsistency on system drive {d} (dirty bit set)"), "Storage & File System", Severity::Critical, RiskScore::High, format!("Drive {d} has the dirty bit set, pointing to incomplete writes or abrupt shutdowns."), evidence, format!("Run 'chkdsk {d} /scan' and restart Windows"), vec![format!("Run chkdsk {d} /scan online"), "Restart Windows".into()]).with_requires_reboot(true).with_benefit(RepairBenefit::Disk).with_pace(RepairPace::Long).with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining).with_fix_kind("storage_dirty_bit"));
             }
             Some((false, _)) => {}
             None => self.not_checked.push(DIRTY_BIT_NOT_CHECKED),
@@ -526,7 +532,9 @@ impl DiagnosticModule for StorageModule {
                     steps,
                 )
                 .with_reclaimable_bytes(temp.bytes)
-                .with_deletes_files(true),
+                .with_deletes_files(true)
+                .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+                .with_fix_kind("storage_temp_bloat"),
             );
         }
 
@@ -553,7 +561,9 @@ impl DiagnosticModule for StorageModule {
             )
             .with_benefit(RepairBenefit::WindowsParts)
             .with_frees_unmeasured(true)
-            .with_deletes_files(true);
+            .with_deletes_files(true)
+            .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+            .with_fix_kind("storage_icon_cache_bloated");
             issue.is_selected = false;
             issues.push(issue);
         }
@@ -1426,6 +1436,8 @@ fn ssd_trim_disabled_finding(module_id: &str, ssds: &[&DiskMedia], evidence: &st
     )
     .with_benefit(RepairBenefit::Disk)
     .with_pace(RepairPace::Quick)
+    .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
+    .with_fix_kind("storage_ssd_trim_disabled")
 }
 
 fn dirty_bit_script(drive: &str) -> String {

@@ -348,7 +348,7 @@ fn advice(
     rec: String,
     steps: Vec<String>,
 ) -> Issue {
-    Issue::new(
+    let issue = Issue::new(
         id,
         module_id,
         title,
@@ -360,7 +360,11 @@ fn advice(
         rec,
         steps,
     )
-    .with_advice_only()
+    .with_advice_only();
+    let kind = crate::utils::usage_data::fix_kind(&issue.id);
+    issue
+        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+        .with_fix_kind(kind)
 }
 
 pub fn modern_standby_wake_loop_finding(

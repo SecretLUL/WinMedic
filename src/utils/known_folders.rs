@@ -24,25 +24,11 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 pub fn local_app_data() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
-    }
-    #[cfg(not(windows))]
-    {
-        dirs::data_local_dir()
-    }
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
 }
 
 pub fn roaming_app_data() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
-    }
-    #[cfg(not(windows))]
-    {
-        dirs::data_dir()
-    }
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
 }
 
 /// Legacy `%APPDATA%\WinMedic` path, kept only for uninstall cleanup.
@@ -51,25 +37,11 @@ pub fn legacy_app_data_dir() -> Option<PathBuf> {
 }
 
 pub fn user_profile() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile)
-    }
-    #[cfg(not(windows))]
-    {
-        dirs::home_dir()
-    }
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile)
 }
 
 pub fn program_data() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
-    }
-    #[cfg(not(windows))]
-    {
-        Some(PathBuf::from(r"C:\ProgramData"))
-    }
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
 }
 
 /// Central runtime data directory (`%ProgramData%\WinMedic`), resolved via Known Folder API.
@@ -182,10 +154,7 @@ pub fn validated_temp_dir() -> Option<PathBuf> {
 
 /// Validates that `path` is safe to use as a temp directory (no system/other-user roots or links).
 pub fn validate_temp_dir(path: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
     let elevated = crate::utils::admin::is_admin();
-    #[cfg(not(windows))]
-    let elevated = false;
     validate_temp_dir_with(path, elevated, crate::utils::acl::is_admin_only_dir)
 }
 
@@ -240,12 +209,9 @@ fn validate_temp_dir_with(
         }
     }
     // Reject admin-only dirs directly so elevated cleanup cannot touch redirected system folders.
-    #[cfg(windows)]
     if elevated && !is_windows_temp(&normalized) && is_admin_only_dir(&canonical) {
         return None;
     }
-    #[cfg(not(windows))]
-    let _ = (elevated, is_admin_only_dir);
     Some(canonical)
 }
 

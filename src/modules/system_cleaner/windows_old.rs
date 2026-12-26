@@ -172,7 +172,8 @@ pub fn windows_old_finding(
         .with_reclaimable_bytes(stats.bytes)
         .with_deletes_files(true)
         .with_pace(RepairPace::Minutes)
-        .with_repair_phase(RepairPhase::StorageAndCleanup),
+        .with_repair_phase(RepairPhase::StorageAndCleanup)
+        .with_fix_kind("sys_clean_windows_old"),
     )
 }
 

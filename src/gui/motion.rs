@@ -30,41 +30,26 @@ impl MotionPreference {
 }
 
 pub fn windows_animates() -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-        };
-        let mut on: i32 = 1;
-        let read = unsafe {
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0)
-        };
-        read == 0 || on != 0
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: i32 = 1;
+    let read =
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    read == 0 || on != 0
 }
 
 /// Read Windows' `AppsUseLightTheme` value; defaults to `true` (dark) if unavailable.
 pub fn system_prefers_dark() -> bool {
-    #[cfg(windows)]
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        && let Ok(val) = key.get_value::<u32, _>("AppsUseLightTheme")
     {
-        use winreg::RegKey;
-        use winreg::enums::HKEY_CURRENT_USER;
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-            && let Ok(val) = key.get_value::<u32, _>("AppsUseLightTheme")
-        {
-            return val == 0;
-        }
-        true
+        return val == 0;
     }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    true
 }
 
 pub fn contains_cjk_ideographs(text: &str) -> bool {

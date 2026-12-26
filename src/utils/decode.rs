@@ -301,11 +301,6 @@ fn code_page_to_string(bytes: &[u8], page: CodePage) -> String {
     }
 }
 
-#[cfg(not(windows))]
-fn code_page_to_string(bytes: &[u8], _page: CodePage) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
