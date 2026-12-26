@@ -333,14 +333,23 @@ fn fmt_backups(v: &Value) -> String {
             s(b, "integrity_status")
         );
     }
-    for p in v["restore_points"].as_array().into_iter().flatten() {
-        let _ = writeln!(
-            o,
-            "  - {} | {} | {}",
-            p["sequence"],
-            s(p, "description"),
-            s(p, "created")
-        );
+    let _ = writeln!(o, "\nWindows restore points (VSS):");
+    if let Some(e) = v["restore_points_error"].as_str() {
+        let _ = writeln!(o, "  [!] {e}");
+    } else if v["restore_points_queried"] != true {
+        let _ = writeln!(o, "  (not queried)");
+    } else if let Some(pts) = v["restore_points"].as_array().filter(|a| !a.is_empty()) {
+        for p in pts {
+            let _ = writeln!(
+                o,
+                "  - {} | {} | {}",
+                p["sequence"],
+                s(p, "description"),
+                s(p, "created")
+            );
+        }
+    } else {
+        let _ = writeln!(o, "  (none)");
     }
     o.trim_end().into()
 }

@@ -561,7 +561,8 @@ async fn run_scan_command(
                 }
                 RepairEvent::VssStarted => "Creating restore point...".into(),
                 RepairEvent::VssCompleted { success, message } => {
-                    format!("   VSS {success}: {}", sc(&message))
+                    let tag = if success { "OK" } else { "X" };
+                    format!("   [{tag}] Restore point: {}", sc(&message))
                 }
                 RepairEvent::RestorePointMissing { message } => {
                     format!("[X] No restore point: {}", sc(&message))
@@ -578,7 +579,7 @@ async fn run_scan_command(
                     fixed_count: f,
                     failed_count: x,
                     remaining: r,
-                } => format!("[STOP] {f}/{x}/{r}"),
+                } => format!("[STOP] Repairs cancelled: {f} fixed, {x} failed, {r} remaining."),
                 RepairEvent::AllRepairsCompleted { .. } => continue,
             };
             println!("{msg}");

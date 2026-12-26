@@ -1,10 +1,72 @@
 //! Privacy-redacted AI prompt wrapper around the regular Markdown diagnostic report.
 
-use crate::engine::issue::Issue;
-use crate::engine::reporter::{DiagnosticReporter, REDACTED_HOSTNAME, ReportInput};
+use crate::engine::issue::{Issue, Severity};
 use crate::engine::scan_diff::{ScanDiff, SnapshotIssue};
 use crate::utils::crash_report::Identity;
 use std::fmt::Write as _;
+
+const MAX_DIFF_ITEMS: usize = 6;
+const MAX_DESCRIPTION_CHARS: usize = 320;
+const DIAGNOSTIC_DETAIL_MAX_LINES: usize = 18;
+const DIAGNOSTIC_DETAIL_MAX_CHARS: usize = 1400;
+const ROUTINE_DETAIL_MAX_LINES: usize = 6;
+const ROUTINE_DETAIL_MAX_CHARS: usize = 420;
+const MAX_STEPS_PER_FINDING: usize = 4;
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{cut}...")
+}
+
+fn truncate_multiline(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept = lines
+        .iter()
+        .take(max_lines)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let omitted = lines.len().saturating_sub(max_lines);
+    if kept.chars().count() > max_chars {
+        kept = truncate_chars(&kept, max_chars);
+    } else if omitted > 0 {
+        let _ = write!(kept, "\n... ({omitted} more line(s) omitted)");
+    }
+    kept
+}
+
+fn is_diagnostic_finding(issue: &Issue) -> bool {
+    issue.advice_only
+        || issue.fix_error.is_some()
+        || issue.severity == Severity::Critical
+        || matches!(issue.module_id.as_str(), "bsod" | "whea" | "storage")
+}
+
+fn push_diff_list(out: &mut String, label: &str, items: &[SnapshotIssue]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "- {label} ({}):", items.len());
+    for item in items.iter().take(MAX_DIFF_ITEMS) {
+        let _ = writeln!(
+            out,
+            "  - {} (`{}`)",
+            collapse_whitespace(&item.title),
+            item.id
+        );
+    }
+    let extra = items.len().saturating_sub(MAX_DIFF_ITEMS);
+    if extra > 0 {
+        let _ = writeln!(out, "  - ... ({extra} more)");
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiPromptContext {
@@ -93,26 +155,57 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         .collect();
     let diff = input.scan_diff.map(|d| scrub_diff(d, id));
 
+    let mut open: Vec<&Issue> = Vec::new();
+    let mut fixed_count = 0usize;
+    let mut restart_pending_count = 0usize;
+    for issue in &issues {
+        if issue.is_fixed || issue.nothing_to_remove.is_some() {
+            fixed_count += 1;
+        } else if issue.is_reboot_pending {
+            restart_pending_count += 1;
+        } else {
+            open.push(issue);
+        }
+    }
+    let (crit_count, warn_count, info_count) = Severity::counts(open.iter().copied());
+    let advice_count = open.iter().filter(|i| i.advice_only).count();
+    let mut summary_parts = vec![format!(
+        "{} open ({crit_count} critical, {warn_count} warning, {info_count} info; {advice_count} advice-only/manual)",
+        open.len()
+    )];
+    if fixed_count > 0 {
+        summary_parts.push(format!("{fixed_count} fixed"));
+    }
+    if restart_pending_count > 0 {
+        summary_parts.push(format!("{restart_pending_count} waiting for restart"));
+    }
+    if input.archived_count > 0 {
+        summary_parts.push(format!("{} archived (omitted)", input.archived_count));
+    }
+
     let mut out = format!(
         "Help me diagnose and fix this Windows PC based on the WinMedic report below.\n\
          Focus on root causes, prioritize open manual/failed findings, and give concise steps.\n\n\
+         ## System Context\n\
          - WinMedic: v{}\n\
-         - Windows: {} ({})\n",
+         - Windows: {} ({})\n\
+         - Health score: {}/100\n\
+         - Findings: {}\n",
         ctx.winmedic_version,
-        ctx.windows_build
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-        ctx.architecture
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
+        collapse_whitespace(&ctx.windows_build),
+        collapse_whitespace(&ctx.architecture),
+        input.health_score,
+        summary_parts.join(", "),
     );
 
-    let mut open: Vec<&Issue> = issues
-        .iter()
-        .filter(|i| !i.is_fixed && i.nothing_to_remove.is_none() && !i.is_reboot_pending)
-        .collect();
+    if let Some(ref d) = diff {
+        out.push_str("\n## Changes Since Last Scan\n");
+        let _ = writeln!(out, "- {}", d.summary_line());
+        push_diff_list(&mut out, "Resolved", &d.resolved);
+        push_diff_list(&mut out, "Persisting", &d.persisting);
+        push_diff_list(&mut out, "New", &d.new);
+    }
+
     if !open.is_empty() {
         open.sort_by_key(|i| {
             let rank = if i.fix_error.is_some() {
@@ -125,7 +218,7 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
             (i.severity, rank)
         });
         out.push_str("\n## Priority Summary\n");
-        for i in open {
+        for i in &open {
             let kind = if i.fix_error.is_some() {
                 "REPAIR FAILED"
             } else if i.advice_only {
@@ -133,7 +226,7 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
             } else {
                 "AUTO-FIXABLE"
             };
-            let title = i.title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = collapse_whitespace(&i.title);
             let _ = writeln!(
                 out,
                 "- [{}] [{kind}] {title} (`{}`)",
@@ -141,19 +234,51 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
                 i.id
             );
         }
+
+        out.push_str("\n## Open Findings\n");
+        for i in &open {
+            let _ = writeln!(
+                out,
+                "\n### [{}] {} (`{}`)",
+                i.severity.name(),
+                collapse_whitespace(&i.title),
+                i.id
+            );
+            let desc = truncate_chars(&collapse_whitespace(&i.description), MAX_DESCRIPTION_CHARS);
+            if !desc.is_empty() {
+                let _ = writeln!(out, "{desc}");
+            }
+            if let Some(err) = i.fix_error.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = writeln!(out, "- Repair error: {}", collapse_whitespace(err));
+            }
+            if !i.technical_details.trim().is_empty() {
+                let (max_lines, max_chars) = if is_diagnostic_finding(i) {
+                    (DIAGNOSTIC_DETAIL_MAX_LINES, DIAGNOSTIC_DETAIL_MAX_CHARS)
+                } else {
+                    (ROUTINE_DETAIL_MAX_LINES, ROUTINE_DETAIL_MAX_CHARS)
+                };
+                let details = truncate_multiline(i.technical_details.trim(), max_lines, max_chars);
+                let _ = writeln!(out, "```text\n{details}\n```");
+            }
+            if !i.fix_steps.is_empty() {
+                for step in i.fix_steps.iter().take(MAX_STEPS_PER_FINDING) {
+                    let _ = writeln!(out, "- {}", collapse_whitespace(step));
+                }
+                let extra = i.fix_steps.len().saturating_sub(MAX_STEPS_PER_FINDING);
+                if extra > 0 {
+                    let _ = writeln!(out, "- ... ({extra} more step(s) omitted)");
+                }
+            }
+        }
     }
 
-    let md = DiagnosticReporter::render_markdown(&ReportInput {
-        issues: &issues,
-        health_score: input.health_score,
-        audit_entries: &[],
-        archived: input.archived_count,
-        not_checked: &not_checked,
-        scan_diff: diff.as_ref(),
-        hostname: Some(REDACTED_HOSTNAME),
-    });
-    out.push('\n');
-    out.push_str(&md);
+    if !not_checked.is_empty() {
+        out.push_str("\n## Not Checked\n");
+        for note in &not_checked {
+            let _ = writeln!(out, "- {}", collapse_whitespace(note));
+        }
+    }
+
     out.push_str(
         "\n## WinMedic CLI (for coding agents)\n\
          - Inspect full finding: `winmedic --show <id> --json --redact`\n\
@@ -216,10 +341,39 @@ mod tests {
             "",
         );
         assert!(p.find("dsk").unwrap() < p.find("tdr").unwrap());
-        let want = "W11 (x64)|## Priority Summary|[WARNING] [ADVICE/MANUAL] GPU (`tdr`)|# WinMedic Diagnostic|## Changes Since Last Scan|E4101|BL|--show <id> --json --redact|--dry-run --fix <id> --json|--fix <id> --verify --json|--allow-high-risk|--backups --json|--rollback <id>";
+        let want = "W11 (x64)|## System Context|## Priority Summary|[WARNING] [ADVICE/MANUAL] GPU (`tdr`)|## Open Findings|## Changes Since Last Scan|E4101|BL|--show <id> --json --redact|--dry-run --fix <id> --json|--fix <id> --verify --json|--allow-high-risk|--backups --json|--rollback <id>";
         for s in want.split('|') {
             assert!(p.contains(s), "{s}");
         }
+    }
+
+    #[test]
+    fn prompt_caps_details_steps_and_excludes_fixed_findings() {
+        let mut fixed = mk("fx_id", "FixedItem", Severity::Info, "FIXED_SECRET");
+        fixed.is_fixed = true;
+        let long_desc = "D".repeat(MAX_DESCRIPTION_CHARS + 120);
+        let long_det = (0..30)
+            .map(|n| format!("line-{n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let steps = (0..8).map(|n| format!("step-{n}")).collect::<Vec<_>>();
+        let open = Issue::new(
+            "op_id",
+            "cleaner",
+            "OpenItem",
+            "C",
+            Severity::Warning,
+            RiskScore::Low,
+            long_desc,
+            long_det,
+            "f",
+            steps,
+        );
+        let p = run(&[fixed, open], None, &[], "A", "H", "");
+        assert!(!p.contains("FIXED_SECRET") && !p.contains("fx_id"));
+        assert_eq!(p.matches("### [WARNING] OpenItem (`op_id`)").count(), 1);
+        assert!(!p.contains("line-20") && !p.contains("step-7"));
+        assert!(p.contains("line-00") && p.contains("step-0") && p.contains("..."));
     }
 
     #[test]

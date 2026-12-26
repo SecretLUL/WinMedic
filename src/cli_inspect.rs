@@ -331,31 +331,133 @@ fn live_reboot_pending() -> RebootPendingStatus {
 }
 
 fn render_status(v: &Value) -> String {
-    let (c, t, h) = (&v["counts"], s(v, "timestamp"), &v["health_score"]);
-    let (op, fx, ar) = (&c["open"], &c["fixed"], &c["archived"]);
-    let mut o = format!("Scan {t} ({h}/100) open={op} fixed={fx} arch={ar}");
+    let mut o = String::new();
+    let _ = writeln!(o, "Last scan: {}", s(v, "timestamp"));
+    let _ = writeln!(o, "Health score: {}/100", v["health_score"]);
+    if let Some(secs) = v["scan_duration_secs"].as_u64() {
+        let _ = writeln!(o, "Scan duration: {secs}s");
+    }
+    if v["reboot_pending"] == true {
+        let reason = s(v, "reboot_reason");
+        if reason.is_empty() {
+            let _ = writeln!(o, "Reboot pending: yes");
+        } else {
+            let _ = writeln!(o, "Reboot pending: yes ({reason})");
+        }
+    } else {
+        let _ = writeln!(o, "Reboot pending: no");
+    }
+    let c = &v["counts"];
+    let _ = writeln!(
+        o,
+        "Issues: {} open ({} critical, {} warning, {} info; {} advice-only, {} failed), {} fixed, {} waiting for restart, {} archived",
+        c["open"],
+        c["open_critical"],
+        c["open_warning"],
+        c["open_info"],
+        c["advice_only"],
+        c["failed"],
+        c["fixed"],
+        c["reboot_pending"],
+        c["archived"]
+    );
+    let pend: Vec<&str> = v["pending_restart_issue_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !pend.is_empty() {
+        let _ = writeln!(o, "Restart-pending findings: {}", pend.join(", "));
+    }
+    if let Some(diff_val) = v.get("scan_diff").filter(|d| !d.is_null())
+        && let Ok(diff) = serde_json::from_value::<ScanDiff>(diff_val.clone())
+    {
+        let _ = writeln!(o, "Diff: {}", diff.summary_line());
+    }
+    let failed_mods: Vec<String> = v["module_statuses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| {
+            matches!(
+                s(m, "status").to_ascii_lowercase().as_str(),
+                "failed" | "error"
+            )
+        })
+        .map(|m| {
+            let id = s(m, "id");
+            let name = s(m, "name");
+            if name.is_empty() {
+                id.to_string()
+            } else {
+                format!("{name} ({id})")
+            }
+        })
+        .collect();
+    if !failed_mods.is_empty() {
+        let _ = writeln!(o, "Failed modules: {}", failed_mods.join(", "));
+    }
+    if let Some(notes) = v["not_checked"].as_array().filter(|a| !a.is_empty()) {
+        o.push_str("\nIncomplete checks:\n");
+        for n in notes {
+            if let Some(text) = n.as_str() {
+                let _ = writeln!(o, "  - {text}");
+            } else {
+                let _ = writeln!(o, "  - [{}] {}", s(n, "module_id"), s(n, "note"));
+            }
+        }
+    }
     for i in v["issues"].as_array().into_iter().flatten() {
         let (sv, st, tt, id) = (s(i, "severity"), s(i, "status"), s(i, "title"), s(i, "id"));
-        let _ = write!(o, "\n  [{sv}] [{st}] {tt} ({id})");
+        let _ = writeln!(o, "  [{sv}] [{st}] {tt} ({id})");
     }
-    o
+    o.trim_end().into()
 }
 
 fn render_show(v: &Value) -> String {
-    let (id, st, tt, ph) = (
-        s(v, "id"),
-        s(v, "status"),
-        s(v, "title"),
-        s(v, "repair_phase_label"),
+    let mut o = String::new();
+    let _ = writeln!(o, "Issue: {} ({})", s(v, "id"), s(v, "status"));
+    let _ = writeln!(o, "Title: {}", s(v, "title"));
+    let _ = writeln!(o, "Module: {}", s(v, "module"));
+    let _ = writeln!(o, "Category: {}", s(v, "category"));
+    let _ = writeln!(o, "Severity: {}", s(v, "severity"));
+    let _ = writeln!(o, "Risk: {}", s(v, "risk_score"));
+    let _ = writeln!(o, "Repair phase: {}", s(v, "repair_phase_label"));
+    let _ = writeln!(
+        o,
+        "Requires reboot: {} | Reboot pending: {} | Advice only: {} | Fixed: {} | Archived: {}",
+        v["requires_reboot"] == true,
+        v["is_reboot_pending"] == true,
+        v["advice_only"] == true,
+        v["is_fixed"] == true,
+        v["archived"] == true
     );
-    let mut o = format!("{id} ({st}) | {tt} | {ph}");
-    for k in ["description", "technical_details", "recommended_fix"] {
+    let nothing = s(v, "nothing_to_remove");
+    if !nothing.is_empty() {
+        let _ = writeln!(o, "Nothing to remove: {nothing}");
+    }
+    let fix_err = s(v, "fix_error");
+    if !fix_err.is_empty() {
+        let _ = writeln!(o, "Fix error: {fix_err}");
+    }
+    for (k, heading) in [
+        ("description", "Description"),
+        ("technical_details", "Technical details"),
+        ("recommended_fix", "Recommended fix"),
+    ] {
         let t = s(v, k);
         if !t.is_empty() {
-            let _ = write!(o, "\n\n{k}:\n{t}");
+            let _ = write!(o, "\n{heading}:\n{t}\n");
         }
     }
-    o
+    if let Some(steps) = v["fix_steps"].as_array().filter(|a| !a.is_empty()) {
+        o.push_str("\nFix steps:\n");
+        for (idx, step) in steps.iter().filter_map(Value::as_str).enumerate() {
+            let _ = writeln!(o, "  {}. {step}", idx + 1);
+        }
+    }
+    o.trim_end().into()
 }
 
 fn render_history(v: &Value) -> String {
@@ -363,19 +465,34 @@ fn render_history(v: &Value) -> String {
         return "No history log found.".into();
     }
     let Some(es) = v["entries"].as_array().filter(|a| !a.is_empty()) else {
-        return "Empty.".into();
+        return "History log has no matching entries.".into();
     };
-    let mut o = format!("History ({}):", v["returned"]);
+    let suffix = if v["truncated"] == true {
+        " (truncated)"
+    } else {
+        ""
+    };
+    let mut o = format!("History entries ({}){suffix}:\n", v["returned"]);
     for e in es {
-        let (ts, at, tt, st) = (
+        let took = e["duration_ms"]
+            .as_u64()
+            .map(|ms| format!(" ({ms}ms)"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            o,
+            "[{}] [{}] [{}] {} -> {}{took}",
             s(e, "timestamp"),
             s(e, "action_type"),
+            s(e, "module"),
             s(e, "title"),
-            s(e, "status"),
+            s(e, "status")
         );
-        let _ = write!(o, "\n[{ts}] {at} {tt} -> {st}");
+        let details = s(e, "details");
+        if !details.is_empty() {
+            let _ = writeln!(o, "  {details}");
+        }
     }
-    o
+    o.trim_end().into()
 }
 
 #[cfg(test)]
