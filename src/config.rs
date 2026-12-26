@@ -1,5 +1,6 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
@@ -215,7 +216,12 @@ pub struct AppConfig {
     pub advanced_mode: bool,
     pub archived_findings: Vec<ArchivedFinding>,
     pub crashes_offered_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Legacy PC-wide opt-in from pre-1.2 configs; never grants consent to accounts automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_usage_data: bool,
+    /// Per-account anonymous usage-data consent keyed by Windows account SID (`S-1-5-...`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub share_usage_data_by_account: BTreeMap<String, bool>,
     pub theme: ThemePreference,
 }
 
@@ -234,6 +240,7 @@ impl Default for AppConfig {
             archived_findings: Vec::new(),
             crashes_offered_until: None,
             share_usage_data: false,
+            share_usage_data_by_account: BTreeMap::new(),
             theme: ThemePreference::System,
         }
     }
@@ -335,7 +342,44 @@ impl AppConfig {
     pub const MAX_EVENT_LOG_HOURS_MAX: u32 = 720;
     pub const SETTING_COUNT: usize = SettingId::ALL.len();
 
+    pub fn usage_data_consent_for(&self, account_sid: Option<&str>) -> Option<bool> {
+        account_sid.and_then(|sid| self.share_usage_data_by_account.get(sid).copied())
+    }
+
+    /// Fail-closed per-account consent check; never inherits another account's or legacy PC-wide opt-in.
+    pub fn shares_usage_data_for(&self, account_sid: Option<&str>) -> bool {
+        self.usage_data_consent_for(account_sid).unwrap_or(false)
+    }
+
+    pub fn set_usage_data_for(&mut self, account_sid: Option<&str>, share: bool) -> bool {
+        let Some(sid) = account_sid else {
+            return false;
+        };
+        let prev = self
+            .share_usage_data_by_account
+            .insert(sid.to_string(), share);
+        let cleared_legacy = std::mem::take(&mut self.share_usage_data);
+        prev != Some(share) || cleared_legacy
+    }
+
+    /// True when this account has not recorded its own consent yet on a PC with prior consent state.
+    pub fn needs_account_usage_consent(&self, account_sid: Option<&str>) -> bool {
+        let Some(sid) = account_sid else {
+            return false;
+        };
+        !self.share_usage_data_by_account.contains_key(sid)
+            && (self.share_usage_data || !self.share_usage_data_by_account.is_empty())
+    }
+
     pub fn describe_id(&self, id: SettingId) -> (&'static str, String, &'static str) {
+        self.describe_id_for(id, None)
+    }
+
+    pub fn describe_id_for(
+        &self,
+        id: SettingId,
+        account_sid: Option<&str>,
+    ) -> (&'static str, String, &'static str) {
         let on_off = |b: bool| if b { "ON" } else { "OFF" }.to_string();
         match id {
             SettingId::CreateVssBeforeRepair => (
@@ -380,8 +424,8 @@ impl AppConfig {
             ),
             SettingId::ShareUsageData => (
                 "Share anonymous usage data",
-                on_off(self.share_usage_data),
-                "Anonymous counts only — no names or files",
+                on_off(self.shares_usage_data_for(account_sid)),
+                "Anonymous counts only — no names or files (this Windows account only)",
             ),
         }
     }
@@ -629,5 +673,32 @@ mod tests {
             (clamped.temp_clean_threshold_mb, clamped.max_event_log_hours),
             (100_000, 720)
         );
+
+        // Per-account usage consent is isolated by SID and never inherits legacy global opt-in.
+        let (sid_a, sid_b) = (Some("S-1-5-21-1-1-1-1001"), Some("S-1-5-21-1-1-1-1002"));
+        let mut acct = AppConfig {
+            share_usage_data: true,
+            ..AppConfig::default()
+        };
+        assert!(!acct.shares_usage_data_for(sid_a) && acct.needs_account_usage_consent(sid_a));
+        assert!(!acct.shares_usage_data_for(None) && !acct.needs_account_usage_consent(None));
+        assert!(acct.set_usage_data_for(sid_a, true));
+        assert!(
+            acct.shares_usage_data_for(sid_a)
+                && !acct.shares_usage_data_for(sid_b)
+                && !acct.share_usage_data
+                && acct.needs_account_usage_consent(sid_b)
+        );
+        assert_eq!(
+            acct.describe_id_for(SettingId::ShareUsageData, sid_a).1,
+            "ON"
+        );
+        assert_eq!(
+            acct.describe_id_for(SettingId::ShareUsageData, sid_b).1,
+            "OFF"
+        );
+        acct.save_to(&path).unwrap();
+        let (reloaded, _) = AppConfig::load_from(&path);
+        assert_eq!(reloaded, acct);
     }
 }

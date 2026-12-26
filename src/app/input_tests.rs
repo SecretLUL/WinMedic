@@ -45,10 +45,10 @@ fn modals_absorb_shortcuts_and_only_y_confirms() {
     c.open_usage_question();
     for k in [Key::Enter, Key::Char('y'), Key::Char('s'), Key::F7] {
         handle_key(&mut c, k);
-        assert!(c.usage_consent().is_some() && !c.config.share_usage_data);
+        assert!(c.usage_consent().is_some() && !c.shares_usage_data());
     }
     handle_key(&mut c, Key::Esc);
-    assert!(c.usage_consent().is_none() && !c.config.share_usage_data);
+    assert!(c.usage_consent().is_none() && !c.shares_usage_data());
 
     // Help & SettingInput absorb unrelated keys and close on Esc.
     let mut h = App::new();
