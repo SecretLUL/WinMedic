@@ -6,14 +6,16 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) plus these agent-specific rules.
 
 - Never push, force-push, open/merge PRs, or trigger releases without explicit
   maintainer approval.
+- Ask before adding `>~300` net LOC for a single task or introducing complex
+  elevated OS workarounds.
 - Talk to the maintainer in their language. Keep code, comments, docs, commits,
   and UI strings in English.
 
 ## Git & Pull Requests
 
-- **One PR per task targeting `main`:** Large PRs are fine — do not chain PRs
-  (each PR runs a full Windows CI suite). Avoid parallel PRs touching the same
-  files.
+- **PR scope:** One single-purpose PR per task targeting `main` (do not chain
+  PRs; avoid parallel PRs touching the same files). Do not mix broad refactors
+  with feature removals or UI redesigns.
 - **Commits:** One conventional commit per concern (`feat:`, `fix:`, `docs:`,
   `ci:`, `chore:`, `test:`), explaining *why* and *what was verified*.
 - **Labels & merging:** Pass `--label <label>` when creating a PR
@@ -42,44 +44,22 @@ effects:
   parsers ([guide](tests/fixtures/README.md)). If elevation is needed, give the
   maintainer a read-only capture script.
 
-## Test Scope & Anti-Bloat Rules
+## Codebase Slimness & Anti-Bloat
 
-Follow the risk-based 3-zone test architecture and anti-bloat rules in
-[CONTRIBUTING.md](CONTRIBUTING.md#tests--windows-output):
+Follow the 3-zone test architecture and anti-bloat rules in
+[CONTRIBUTING.md](CONTRIBUTING.md#tests--windows-output); for bug fixes, extend
+an existing table-driven test before adding a new `#[test]` function.
 
-- **3 Zones:** Place new tests strictly in **Zone A** (safety-critical OS,
-  `safe_fs`, junctions, restore-point/confirmation gates, real fixtures),
-  **Zone B** (`scan()`/`fix()` behavior and contracts, not internals), or
-  **Zone C** (lean UI smoke: off-screen render, WCAG contrast, critical safety
-  modals).
-- **No wording/copy assertions:** Do not use `.contains("...")` on UI prose or
-  log sentences; assert structured types, enums, issue IDs, status codes, and
-  observable effects.
-- **One test location per behavior:** Put parser and module tests under `src/`;
-  keep `tests/integration/` exclusively for cross-module end-to-end scenarios.
-- **Table-driven cases:** Use `for (case, input, expected)` loops instead of
-  copy-paste test functions for similar input/output cases.
-- **UI test budget:** Never add copy, label, or timing UI tests; only add UI
-  tests for safety barriers (e.g. confirmation modals, admin guards), and use
-  off-screen screenshot checks otherwise.
-- **Concrete value:** Every new test must prevent a concrete bug or real safety
-  risk.
-
-## Codebase Slimness & Anti-Bloat Rules
-
-- **File size budget:** Keep new or refactored files under ~500 LOC where
-  practical; simplify or use data-driven tables before splitting blindly.
-- **Test ratio budget:** Target `<= 0.35` test LOC per production LOC. Prefer
-  table-driven tests and shared test helpers over copy-pasted mock setups;
-  never test internal helpers redundantly if behavior is covered by Zone A/B/C
-  tests.
+- **Invariants beat LOC targets:** File-size (`~500 LOC`) and test-ratio
+  (`<= 0.35`) budgets are soft guidelines. Never trade safety invariants, error
+  visibility, upgrade cleanup, privacy disclosures, runnable manual commands, or
+  readable CLI/UI output for fewer lines.
 - **Concise comments:** Maximum 1–2 lines per item, only for non-obvious "why"
-  invariants. No issue-number essays, dates, or narrative diaries in comments
-  (that belongs in git commits).
-- **Declarative first:** New checks/rules should extend existing declarative
-  tables instead of adding new bespoke scan/fix boilerplate.
-- **Minimal-invasive fixes:** Do not introduce new abstraction layers, traits,
-  or DTO structs unless at least two real callers require them.
+  invariants. No issue-number essays, dates, or narrative diaries in comments.
+- **Declarative & minimal first:** Extend existing declarative tables and shared
+  primitives (`windows_rules`, `ps_json`, `CmdOutput::error_detail`,
+  `emit_json_outcome`, `ui/components/`) instead of adding bespoke boilerplate,
+  traits, or single-caller DTOs.
 
 ## Verification
 

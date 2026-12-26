@@ -1,7 +1,9 @@
 # Contributing to WinMedic
 
 WinMedic runs elevated and modifies Windows settings and the registry, so repair
-and safety code have a high bar.
+and safety code have a high bar. Prefer OS, browser, or package-manager flows
+over custom elevated updaters/uninstallers; simplify or drop a convenience
+feature if hardening it balloons complexity.
 
 ## Setup
 
@@ -46,9 +48,11 @@ Tests follow a risk-based 3-zone architecture:
 
 ### Anti-Bloat Test Rules
 
-1. **No wording/copy assertions:** Never assert UI text or log sentences with
-   `.contains("...")`; assert structured types, enums, issue IDs, status codes,
-   and observable effects instead.
+1. **No brittle prose assertions:** Never assert incidental UI/log phrasing
+   with `.contains("...")`; assert structured types, enums, issue IDs, status
+   codes, and observable effects instead. Do keep assertions for contractual
+   outputs (runnable manual commands, bounded AI prompts, non-JSON text mode,
+   surfaced error fields, and mandatory consent disclosures).
 2. **One test location per behavior:** Keep parser and module-logic tests inside
    their respective module under `src/`; reserve `tests/integration/`
    exclusively for cross-module end-to-end scenarios.
@@ -69,8 +73,10 @@ Tests follow a risk-based 3-zone architecture:
   registry values, enum names, and `DISM /English`. Match localized `.mui` text
   (EN/DE) only as a last resort and fail safe elsewhere (miss a finding rather
   than invent one).
-- Never manually decode stdout/stderr (`CommandRunner` handles it). Always check
-  exit codes first: a failed/refused command is "not checked", never "healthy".
+- Never manually decode stdout/stderr (`CommandRunner` handles it). Prefer
+  `CmdOutput::error_detail()` (falls back to `stdout`, where many Windows tools
+  write errors) and check exit codes first: a failed/refused command is
+  "not checked", never "healthy".
 
 ## High-Risk Areas
 
@@ -83,6 +89,12 @@ Tests follow a risk-based 3-zone architecture:
   and never make real network calls in tests.
 - **PowerShell**: Never interpolate runtime values into scripts; use
   `utils::cmd::ps_single_quoted`.
+- **RAII locks & rollback errors:** Never bind an RAII handle/guard to `_`
+  (drops immediately; use a named binding or wrapper like `ReservedPath`). Never
+  discard rollback/restore errors with `let _ =` — surface both errors.
+- **CLI flags (`src/cli/command.rs`):** Do not rely solely on `clap`'s
+  `requires` to block conflicting commands (`clap` waives `requires` when a
+  conflicting flag is present); keep defensive checks in `CliCommand::resolve`.
 
 ## Commits, PRs, and Labels
 
