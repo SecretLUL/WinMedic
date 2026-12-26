@@ -372,7 +372,8 @@ pub(crate) async fn export_bcd_backup(
     label: &str,
 ) -> Result<PathBuf, String> {
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let (_, path) = RegBackupManager::with_dir(backup_dir.to_path_buf())
+    // Keep _folder alive across bcdedit so the backup dir stays pinned without FILE_SHARE_DELETE.
+    let (_folder, path) = RegBackupManager::with_dir(backup_dir.to_path_buf())
         .reserve_file_path(&format!("bcd_{stamp}_{label}"), "bak")
         .map_err(|e| {
             format!("Aborted: BCD backup folder could not be prepared ({e}). Nothing was changed.")

@@ -260,11 +260,15 @@ export component ModalOverlay inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px; alignment: space-between;
                             Text {
-                                text: "Sent: anonymous counts, durations, build · Never sent: names, paths, IPs";
+                                text: "Sent: anonymous counts, durations, build · Never sent: names, paths, persistent IDs";
                                 font-size: Theme.font-caption; color: Theme.muted;
                                 wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center;
                             }
                             FluentButton { in-modal: true; text: "Preview data"; variant: "link"; clicked => { root.usage-preview-open(); } }
+                        }
+                        if root.state.usage-where-it-goes != "" : Text {
+                            text: root.state.usage-where-it-goes;
+                            font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap;
                         }
                     }
 

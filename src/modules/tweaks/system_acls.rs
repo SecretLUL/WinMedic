@@ -420,12 +420,16 @@ async fn run_icacls(r: &dyn CommandRunner, c: &IcaclsCommand) -> Result<(), Stri
     let out = r
         .run("icacls.exe", &refs, ICACLS_TIMEOUT)
         .await
-        .map_err(|e| format!("icacls failed: {e}"))?;
+        .map_err(|e| format!("icacls failed while trying to {} ({e})", c.summary))?;
     if !out.success {
-        return Err(format!(
-            "icacls exited {:?}: {}",
-            out.exit_code,
+        let detail = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
             out.stderr.trim()
+        };
+        return Err(format!(
+            "icacls exited {:?} while trying to {} ({detail})",
+            out.exit_code, c.summary
         ));
     }
     Ok(())
@@ -484,10 +488,15 @@ pub(crate) async fn fix(
     }
     for cmd in &plan.dacl_commands {
         if let Err(err) = run_icacls(r, cmd).await {
+            let mut restore_note = String::new();
             if took && let Some(res) = &plan.restore_owner {
-                let _ = run_icacls(r, res).await;
+                if let Err(re) = run_icacls(r, res).await {
+                    restore_note = format!(
+                        "; ownership could not be restored and folder may remain owned by Administrators ({re})"
+                    );
+                }
             }
-            return Err(format!("{err} (bak: {bp})"));
+            return Err(format!("{err}{restore_note} (bak: {bp})"));
         }
     }
     if let Some(res) = &plan.restore_owner {
@@ -746,6 +755,35 @@ mod tests {
                         == exp_res
             );
         }
+        // Double failure: DACL fails with stdout-only error AND restore_owner fails.
+        let m2 = MockCommandRunner::with_default_success();
+        m2.add_response(
+            "/inheritance:d",
+            CmdOutput {
+                stdout: "dacl_stdout_err".into(),
+                stderr: String::new(),
+                exit_code: Some(5),
+                success: false,
+            },
+        );
+        m2.add_response(
+            &format!("/setowner *{TRUSTED_INSTALLER_SID}"),
+            CmdOutput::failed(5, "owner_restore_err"),
+        );
+        let double_err = fix(
+            SYSTEM_ACL_PROGRAM_FILES_ID,
+            &m2,
+            &cfg,
+            &tmp.path().join("rb2"),
+            win,
+            &seq_one(r"c:\program files", vec![Ok(bpf)]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            double_err.contains("dacl_stdout_err") && double_err.contains("owner_restore_err"),
+            "{double_err}"
+        );
         #[cfg(windows)]
         {
             let p = Win32AclInspector.inspect_dir(tmp.path()).unwrap();
