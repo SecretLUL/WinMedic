@@ -131,7 +131,7 @@ pub struct CliArgs {
     #[arg(long, value_name = "FILE")]
     pub output_ai: Option<PathBuf>,
     /// Skip creating a Windows System Restore point before --auto-fix or --fix repairs. Without it, repairs stop before the first one when Windows creates no restore point
-    #[arg(long, requires = "repair_target", conflicts_with = "dry_run")]
+    #[arg(long, requires = "repair_target", conflicts_with_all = ["dry_run", "single_agent_cmd", "uninstall"])]
     pub no_vss: bool,
     /// Run only the specified comma-separated diagnostic modules (e.g. network,storage)
     #[arg(long, value_name = "MODULE_IDS", conflicts_with_all = ["skip", "offline"])]
@@ -152,16 +152,16 @@ pub struct CliArgs {
     #[arg(long)]
     pub history: bool,
     /// With --history: limit output to the most recent N entries (default: 20)
-    #[arg(long, value_name = "N", requires = "history")]
+    #[arg(long, value_name = "N", requires = "history", conflicts_with_all = ["scan_flow", "fix", "dry_run", "status", "show", "list_modules", "backups", "rollback", "archive", "unarchive", "uninstall"])]
     pub last: Option<usize>,
     /// Repair only the specified issue ID(s) (comma-separated and/or repeated --fix flags)
     #[arg(long, value_name = "ISSUE_IDS", conflicts_with = "single_agent_cmd")]
     pub fix: Vec<String>,
     /// With --fix: allow repairing RiskScore::High findings (use only after explicit user confirmation)
-    #[arg(long, requires = "fix", conflicts_with_all = ["scan_flow", "dry_run"])]
+    #[arg(long, requires = "fix", conflicts_with_all = ["scan_flow", "single_agent_cmd", "dry_run", "uninstall"])]
     pub allow_high_risk: bool,
     /// With --fix: re-scan only affected module(s) after live repairs to verify resolution
-    #[arg(long, requires = "fix", conflicts_with_all = ["scan_flow", "dry_run"])]
+    #[arg(long, requires = "fix", conflicts_with_all = ["scan_flow", "single_agent_cmd", "dry_run", "uninstall"])]
     pub verify: bool,
     /// List anchored registry backups (with SHA-256 verification) and Windows restore points
     #[arg(long)]
@@ -182,7 +182,7 @@ pub struct CliArgs {
     #[arg(long, conflicts_with_all = ["scan_flow", "single_agent_cmd", "fix", "dry_run", "json", "redact", "no_vss", "allow_high_risk", "verify", "last"])]
     pub uninstall: bool,
     /// With --uninstall: also delete %ProgramData%\WinMedic (settings, logs, reports, and registry backups) and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
-    #[arg(long, requires = "uninstall")]
+    #[arg(long, requires = "uninstall", conflicts_with_all = ["scan_flow", "single_agent_cmd", "fix", "dry_run", "json", "redact", "no_vss", "allow_high_risk", "verify", "last"])]
     pub purge: bool,
     /// Diagnose (and with --auto-fix or --dry-run, repair) an offline Windows installation (e.g. D:\Windows from WinRE or a recovery USB stick)
     #[arg(long, value_name = "WINDOWS_DIR")]
@@ -270,6 +270,55 @@ pub enum CliCommand {
 
 impl CliCommand {
     pub fn resolve(args: CliArgs) -> Result<Self, String> {
+        let has_scan_flow = args.scan
+            || args.auto_fix
+            || args.offline.is_some()
+            || args.only.is_some()
+            || args.skip.is_some()
+            || args.output.is_some()
+            || args.output_ai.is_some();
+        let has_single_agent = args.status
+            || args.show.is_some()
+            || args.list_modules
+            || args.history
+            || args.backups
+            || args.rollback.is_some()
+            || args.archive.is_some()
+            || args.unarchive.is_some();
+        // Fail closed even if clap attributes drift (clap waives `requires` on conflicting flags).
+        if args.purge && !args.uninstall {
+            return Err("--purge requires --uninstall.".into());
+        }
+        if (args.uninstall || args.purge)
+            && (has_scan_flow
+                || has_single_agent
+                || !args.fix.is_empty()
+                || args.dry_run
+                || args.json
+                || args.redact
+                || args.no_vss
+                || args.allow_high_risk
+                || args.verify
+                || args.last.is_some())
+        {
+            return Err("--uninstall/--purge cannot be combined with other options.".into());
+        }
+        if args.last.is_some()
+            && (!args.history || has_scan_flow || !args.fix.is_empty() || args.dry_run)
+        {
+            return Err("--last can only be used with --history.".into());
+        }
+        if (args.allow_high_risk || args.verify)
+            && (args.fix.is_empty() || args.dry_run || has_scan_flow || has_single_agent)
+        {
+            return Err("--allow-high-risk and --verify require live --fix.".into());
+        }
+        if args.no_vss
+            && ((!args.auto_fix && args.fix.is_empty()) || args.dry_run || has_single_agent)
+        {
+            return Err("--no-vss requires live --auto-fix or --fix.".into());
+        }
+
         let output = OutputOptions {
             json: args.json,
             redact: args.redact,
@@ -470,7 +519,9 @@ mod tests {
 --status --scan;--fix a --auto-fix;--fix a --status;--last 5;--no-vss --scan;\
 --auto-fix --dry-run --no-vss;--fix a --dry-run --verify;--fix a --dry-run --allow-high-risk;\
 --auto-fix --allow-high-risk;--status --dry-run;--backups --dry-run;--archive a --dry-run;\
---only net --skip stor;--only net --offline D:\\Windows;--skip stor --offline D:\\Windows";
+--only net --skip stor;--only net --offline D:\\Windows;--skip stor --offline D:\\Windows;\
+--rollback r.reg --verify;--rollback r.reg --allow-high-risk;--rollback r.reg --no-vss;\
+--auto-fix --purge;--dry-run --purge;--json --purge;--status --last 3";
         for c in bad.split(';') {
             let argv: Vec<&str> = c.split_whitespace().collect();
             assert_eq!(
@@ -478,6 +529,46 @@ mod tests {
                 exit_code::USAGE,
                 "{c}"
             );
+        }
+
+        let base = CliArgs {
+            scan: false,
+            auto_fix: false,
+            dry_run: false,
+            json: false,
+            redact: false,
+            output: None,
+            output_ai: None,
+            no_vss: false,
+            only: None,
+            skip: None,
+            status: false,
+            show: None,
+            list_modules: false,
+            history: false,
+            last: None,
+            fix: vec![],
+            allow_high_risk: false,
+            verify: false,
+            backups: false,
+            rollback: None,
+            archive: None,
+            unarchive: None,
+            helper: false,
+            uninstall: false,
+            purge: false,
+            offline: None,
+        };
+        let invalid_resolved = [
+            ("purge_only", CliArgs { purge: true, ..base.clone() }),
+            ("auto_fix_purge", CliArgs { auto_fix: true, purge: true, ..base.clone() }),
+            ("rollback_verify", CliArgs { rollback: Some("r".into()), verify: true, ..base.clone() }),
+            ("rollback_high_risk", CliArgs { rollback: Some("r".into()), allow_high_risk: true, ..base.clone() }),
+            ("rollback_no_vss", CliArgs { rollback: Some("r".into()), no_vss: true, ..base.clone() }),
+            ("status_last", CliArgs { status: true, last: Some(3), ..base.clone() }),
+        ];
+        for (name, args) in invalid_resolved {
+            assert!(CliCommand::resolve(args).is_err(), "resolve must reject {name}");
         }
     }
 
