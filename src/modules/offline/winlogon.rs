@@ -179,9 +179,10 @@ impl OfflineModule {
             Local::now().format("%Y%m%d_%H%M%S"),
             name.to_ascii_lowercase()
         );
-        let (_dir, path) = RegBackupManager::with_dir(self.backup_dir.clone())
+        let reserved = RegBackupManager::with_dir(self.backup_dir.clone())
             .reserve_file_path(&stem, "reg")
             .map_err(|e| format!("Aborted: backup folder failed for Winlogon\\{name} ({e})."))?;
+        let path = reserved.path();
         let arg = strip_verbatim_prefix(&path.to_string_lossy());
         let out = self
             .run_ok(
@@ -192,18 +193,18 @@ impl OfflineModule {
             )
             .await
             .map_err(|e| {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(path);
                 format!("Aborted: {e}.")
             })?;
-        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0 {
-            let _ = std::fs::remove_file(&path);
+        if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) == 0 {
+            let _ = std::fs::remove_file(path);
             return Err(format!(
                 "Aborted: backup export produced no data for Winlogon\\{name}: {}",
                 super::cmd_detail(&out)
             ));
         }
         let hive = self.target.software_hive().display().to_string();
-        let ram = if is_winre_ramdisk_path(&path) {
+        let ram = if is_winre_ramdisk_path(path) {
             " (X:\\ is volatile WinRE RAM disk.)"
         } else {
             ""

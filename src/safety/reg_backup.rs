@@ -1318,14 +1318,13 @@ impl RegBackupManager {
     /// Reserve a non-colliding file path inside the backup folder while holding
     /// the folder open without `FILE_SHARE_DELETE`, for external tools such as
     /// `bcdedit.exe /export` that write the backup file directly.
-    pub fn reserve_file_path(
-        &self,
-        stem: &str,
-        extension: &str,
-    ) -> Result<(File, PathBuf), String> {
+    pub fn reserve_file_path(&self, stem: &str, extension: &str) -> Result<ReservedPath, String> {
         let (pinned, real) = self.open_folder_to_write()?;
         let name = free_name(&real, stem, extension);
-        Ok((pinned.into_leaf_handle(), real.join(name)))
+        Ok(ReservedPath {
+            _pinned: pinned,
+            path: real.join(name),
+        })
     }
 
     /// Write `bytes` into the backup folder as `name`, for a copy that
@@ -1346,6 +1345,25 @@ impl RegBackupManager {
         write_new(&path, bytes)
             .map_err(|e| format!("{} could not be written ({e})", path.display()))?;
         Ok(self.backup_dir.join(name))
+    }
+}
+
+/// Non-colliding path reserved inside a backup folder pinned open without `FILE_SHARE_DELETE`.
+/// Keep this guard alive until the external writer finishes, then call [`Self::into_path`].
+#[must_use = "keep ReservedPath alive until the external writer finishes"]
+#[derive(Debug)]
+pub struct ReservedPath {
+    _pinned: acl::PinnedDir,
+    path: PathBuf,
+}
+
+impl ReservedPath {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.path
     }
 }
 
@@ -1708,7 +1726,7 @@ async fn unblock_added_since(runner: &dyn CommandRunner, backup: &[u8]) -> Resul
                 "{} could not be deleted (reg delete exit code {:?}): {}",
                 value.name,
                 out.exit_code,
-                out.stderr.trim()
+                out.error_detail()
             ));
         }
     }
@@ -1859,7 +1877,7 @@ async fn restore_absent_key(
                 "{} could not be deleted (reg delete exit code {:?}): {}",
                 existing.name,
                 out.exit_code,
-                out.stderr.trim()
+                out.error_detail()
             ));
         }
         deleted_count += 1;
@@ -1885,7 +1903,7 @@ async fn restore_absent_key(
                         "Removed {deleted_count} value(s), but could not delete empty key {} (reg delete exit code {:?}): {}",
                         payload.key_path,
                         out.exit_code,
-                        out.stderr.trim()
+                        out.error_detail()
                     ));
                 }
                 true

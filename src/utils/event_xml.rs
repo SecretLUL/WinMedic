@@ -79,17 +79,12 @@ pub fn event_query(log: &str, filter: &str, max_events: usize) -> Vec<String> {
 pub fn read_events(output: Result<CmdOutput, String>) -> Result<Vec<EventRecord>, String> {
     let out = output.map_err(|e| format!("wevtutil could not be run: {e}"))?;
     if !out.success {
-        let message = if out.stderr.trim().is_empty() {
-            out.stdout.trim()
-        } else {
-            out.stderr.trim()
-        };
         return Err(format!(
             "wevtutil refused the event log query (exit code {}): {}",
             out.exit_code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            message.lines().next().unwrap_or("")
+            out.error_detail().lines().next().unwrap_or("")
         ));
     }
     Ok(parse_events(&out.stdout))

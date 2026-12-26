@@ -725,13 +725,9 @@ impl SystemCleanerModule {
             },
         };
         if !dism_finished(&out) {
-            let err = if out.stderr.trim().is_empty() {
-                out.stdout
-            } else {
-                out.stderr
-            };
             return Some(Err(format!(
-                "DISM error during StartComponentCleanup: {err}"
+                "DISM error during StartComponentCleanup: {}",
+                out.error_detail()
             )));
         }
 

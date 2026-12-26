@@ -52,6 +52,16 @@ impl CmdOutput {
             stderr: stderr.into(),
         }
     }
+
+    /// Return trimmed `stderr`, falling back to trimmed `stdout` (many Windows tools write errors to `stdout`).
+    pub fn error_detail(&self) -> &str {
+        let err = self.stderr.trim();
+        if err.is_empty() {
+            self.stdout.trim()
+        } else {
+            err
+        }
+    }
 }
 
 /// Abstract runner for executing system commands and mocking them in tests.
@@ -1635,6 +1645,13 @@ mod tests {
             0
         );
         assert!(powershell_parse_errors("foreach ($x in @(1) { $x").await > 0);
+        for (out, want) in [
+            (CmdOutput::with_output(1, " out ", " err "), "err"),
+            (CmdOutput::with_output(1, " out ", "   "), "out"),
+            (CmdOutput::with_output(1, "", ""), ""),
+        ] {
+            assert_eq!(out.error_detail(), want);
+        }
 
         let qt = Duration::from_secs(20);
         let s = Scripted {
