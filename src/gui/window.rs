@@ -298,8 +298,6 @@ pub fn apply_dwm_dark_titlebar(hwnd: isize, dark: bool) {
             }
         }
     }
-    #[cfg(not(windows))]
-    let _ = (hwnd, dark);
 }
 
 pub(crate) fn select_ico_entry(ico: &[u8], target_px: u32) -> Option<&[u8]> {
@@ -399,8 +397,6 @@ pub fn apply_window_icon(hwnd: isize) -> Option<WindowIcons> {
             .any(|h| !h.is_null())
             .then_some(WindowIcons { handles });
     }
-    #[cfg(not(windows))]
-    let _ = hwnd;
     None
 }
 
@@ -479,15 +475,9 @@ fn resolve_geometry(
 
 pub fn current_geometry(window: &slint::Window, hwnd: Option<isize>) -> Option<Geometry> {
     let (phys_size, phys_pos) = (window.size(), window.position());
-    #[cfg(windows)]
     let (work_area, placement) = match hwnd.filter(|&h| h != 0) {
         Some(h) => (win32::monitor_work_area(h), win32::window_placement(h)),
         None => (None, None),
-    };
-    #[cfg(not(windows))]
-    let (work_area, placement) = {
-        let _ = hwnd;
-        (None, None)
     };
     resolve_geometry(
         (phys_size.width, phys_size.height),
@@ -548,15 +538,12 @@ pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[W
         Op::Size((w, h)) => window.set_size(LogicalSize::new(w, h)),
         Op::Pos((x, y)) => window.set_position(PhysicalPosition::new(x, y)),
         Op::Flags(r, m) => {
-            #[cfg(windows)]
             if let Some(h) = hwnd
                 && h != 0
                 && (r.is_some() || m.is_some())
             {
                 win32::set_frame_flags(h, r, m);
             }
-            #[cfg(not(windows))]
-            let _ = (hwnd, r, m);
         }
     });
 }

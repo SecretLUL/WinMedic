@@ -36,7 +36,6 @@ pub const DRIVE_FIXED: u32 = 3;
 
 /// `GetDriveTypeW` of `X:\`. It reads the drive table without touching the
 /// drive, so a share that does not answer cannot stall the scan.
-#[cfg(windows)]
 pub fn real_drive_type() -> DriveTypeSource {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     Arc::new(|letter| {
@@ -46,11 +45,6 @@ pub fn real_drive_type() -> DriveTypeSource {
             .collect();
         unsafe { GetDriveTypeW(root.as_ptr()) }
     })
-}
-
-#[cfg(not(windows))]
-pub fn real_drive_type() -> DriveTypeSource {
-    Arc::new(|_| 0)
 }
 
 /// Whether `path` names a file by the letter of a fixed drive of this PC

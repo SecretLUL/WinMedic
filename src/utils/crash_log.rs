@@ -246,11 +246,6 @@ fn stack() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(windows))]
-fn stack() -> Vec<String> {
-    Vec::new()
-}
-
 #[cfg(windows)]
 fn frame(address: *mut std::ffi::c_void) -> String {
     use windows_sys::Win32::System::LibraryLoader::{

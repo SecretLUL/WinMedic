@@ -355,18 +355,12 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
 /// Atomically write `bytes` granting `Users` read access when inside `%ProgramData%\WinMedic`.
 pub fn write_atomic_no_follow_users_read(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let (parent, _) = validate_no_link_and_parts(path)?;
-    #[cfg(windows)]
     let sddl = match crate::utils::known_folders::classify_app_dir(parent) {
         crate::utils::known_folders::AppDirMatch::Root(_)
         | crate::utils::known_folders::AppDirMatch::Subdir { .. } => {
             Some(crate::utils::acl::SDDL_FILE_ADMIN_WRITE_USERS_READ)
         }
         _ => None,
-    };
-    #[cfg(not(windows))]
-    let sddl: Option<&str> = {
-        let _ = parent;
-        None
     };
     write_atomic_no_follow_inner(path, bytes, sddl)
 }
@@ -396,66 +390,39 @@ fn write_atomic_no_follow_inner(
         ));
     }
     let tmp_name = unique_temp_name(file_name);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
 
-        let mut tmp_file = if let Some(sddl) = file_sddl {
-            crate::utils::acl::create_new_file_with_sddl(
-                &canonical_dir,
-                &tmp_name,
-                FILE_GENERIC_WRITE | DELETE,
-                0,
-                sddl,
-            )?
-        } else {
-            let mut opts = OpenOptions::new();
-            opts.write(true)
-                .create_new(true)
-                .access_mode(FILE_GENERIC_WRITE | DELETE)
-                .share_mode(0);
-            open_verified_file(&canonical_dir, &tmp_name, &mut opts, 0)?
-        };
-        if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
-            let _ = mark_handle_delete_on_close(&tmp_file);
-            return Err(e);
-        }
-        if is_reparse_path(&target_path) {
-            let _ = mark_handle_delete_on_close(&tmp_file);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or junction", target_path.display()),
-            ));
-        }
-        rename_open_handle(&tmp_file, &target_path).inspect_err(|_| {
-            let _ = mark_handle_delete_on_close(&tmp_file);
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = file_sddl;
-        let tmp_path = canonical_dir.join(&tmp_name);
+    let mut tmp_file = if let Some(sddl) = file_sddl {
+        crate::utils::acl::create_new_file_with_sddl(
+            &canonical_dir,
+            &tmp_name,
+            FILE_GENERIC_WRITE | DELETE,
+            0,
+            sddl,
+        )?
+    } else {
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = open_verified_file(&canonical_dir, &tmp_name, &mut opts, 0)?;
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = remove_verified_file(&canonical_dir, &tmp_name);
-            return Err(e);
-        }
-        drop(file);
-        if is_reparse_path(&target_path) {
-            let _ = remove_verified_file(&canonical_dir, &tmp_name);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or junction", target_path.display()),
-            ));
-        }
-        std::fs::rename(&tmp_path, &target_path).inspect_err(|_| {
-            let _ = remove_verified_file(&canonical_dir, &tmp_name);
-        })
+        opts.write(true)
+            .create_new(true)
+            .access_mode(FILE_GENERIC_WRITE | DELETE)
+            .share_mode(0);
+        open_verified_file(&canonical_dir, &tmp_name, &mut opts, 0)?
+    };
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        let _ = mark_handle_delete_on_close(&tmp_file);
+        return Err(e);
     }
+    if is_reparse_path(&target_path) {
+        let _ = mark_handle_delete_on_close(&tmp_file);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link or junction", target_path.display()),
+        ));
+    }
+    rename_open_handle(&tmp_file, &target_path).inspect_err(|_| {
+        let _ = mark_handle_delete_on_close(&tmp_file);
+    })
 }
 
 fn unique_temp_name(file_name: &OsStr) -> OsString {

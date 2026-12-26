@@ -206,14 +206,6 @@ mod com {
     }
 }
 
-#[cfg(not(windows))]
-mod com {
-    pub(super) struct Button;
-    impl Button {
-        pub(super) fn show(&self, _: super::Progress) {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -140,14 +140,3 @@ fn resume(process: std::os::windows::io::BorrowedHandle<'_>) -> std::io::Result<
     }
     Ok(())
 }
-
-#[cfg(not(windows))]
-impl Job {
-    pub fn new() -> std::io::Result<Self> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn let_go(&self) -> std::io::Result<()> {
-        Ok(())
-    }
-}

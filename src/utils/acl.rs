@@ -179,11 +179,6 @@ pub fn is_admin_only_dir(dir: &Path) -> bool {
         };
         is_admin_only_dir_security(&owner, grants.as_deref())
     }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-        true
-    }
 }
 
 #[cfg(windows)]
@@ -325,15 +320,7 @@ pub fn open_app_dir_at(
 
 /// True for OS-level `ERROR_ACCESS_DENIED` (code 5), distinct from synthetic reparse denials.
 pub(crate) fn is_os_access_denied(err: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = err;
-        false
-    }
+    err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
 }
 
 /// Read-only open of a plain file beneath a restricted parent that denies directory listing.
@@ -404,7 +391,6 @@ fn verify_plain_file_handle(file: &File, path: &Path, require_admin_acl: bool) -
 }
 
 fn verify_handle_acl(handle: &File, part: Part, display_path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
     match who_else_can_change_file(handle, part) {
         Ok(None) => Ok(()),
         Ok(Some(who)) => Err(denied(format!(
@@ -415,11 +401,6 @@ fn verify_handle_acl(handle: &File, part: Part, display_path: &Path) -> io::Resu
             "the permissions of {} could not be read ({e})",
             display_path.display()
         ))),
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (handle, part, display_path);
-        Ok(())
     }
 }
 
@@ -478,14 +459,7 @@ pub(crate) fn is_single_normal_name(name: &OsStr) -> bool {
 }
 
 pub(crate) fn is_reparse_metadata(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 pub(crate) fn is_reparse_path(path: &Path) -> bool {
@@ -542,21 +516,11 @@ pub(crate) fn open_verified_file_in_dir(
         )));
     }
     let path = canonical_dir.join(name);
-    #[cfg(windows)]
-    {
-        // Avoid passing DELETE_ON_CLOSE onto an existing link, which would delete it on close.
-        if extra_flags & FILE_FLAG_DELETE_ON_CLOSE != 0 && is_reparse_path(&path) {
-            return Err(denied(format!("{} is a link or junction", path.display())));
-        }
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
+    // Avoid passing DELETE_ON_CLOSE onto an existing link, which would delete it on close.
+    if extra_flags & FILE_FLAG_DELETE_ON_CLOSE != 0 && is_reparse_path(&path) {
+        return Err(denied(format!("{} is a link or junction", path.display())));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = extra_flags;
-        if is_reparse_path(&path) {
-            return Err(denied("link or junction"));
-        }
-    }
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
     let file = opts.open(&path)?;
     verify_plain_file_handle(&file, &path, require_admin_acl)?;
     Ok(file)
@@ -642,31 +606,16 @@ pub(crate) fn mark_handle_delete_on_close(file: &File) -> io::Result<()> {
 }
 
 pub(crate) fn remove_verified_file_in_dir(canonical_dir: &Path, name: &OsStr) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        let mut opts = OpenOptions::new();
-        opts.access_mode(FS_DELETE | FILE_READ_ATTRIBUTES)
-            .share_mode(0);
-        mark_handle_delete_on_close(&open_verified_file_in_dir(
-            canonical_dir,
-            name,
-            &mut opts,
-            0,
-            false,
-        )?)
-    }
-    #[cfg(not(windows))]
-    {
-        if !is_single_normal_name(name) {
-            return Err(invalid("invalid file name"));
-        }
-        let path = canonical_dir.join(name);
-        let meta = path.symlink_metadata()?;
-        if is_reparse_metadata(&meta) || !meta.is_file() {
-            return Err(denied("not a plain file"));
-        }
-        std::fs::remove_file(path)
-    }
+    let mut opts = OpenOptions::new();
+    opts.access_mode(FS_DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0);
+    mark_handle_delete_on_close(&open_verified_file_in_dir(
+        canonical_dir,
+        name,
+        &mut opts,
+        0,
+        false,
+    )?)
 }
 
 pub(crate) fn remove_file_no_follow(path: &Path) -> io::Result<()> {
@@ -676,29 +625,21 @@ pub(crate) fn remove_file_no_follow(path: &Path) -> io::Result<()> {
 
 fn open_dir_no_follow_pinned_io(dir: &Path) -> io::Result<(File, PathBuf)> {
     ensure_ancestors_no_reparse(dir)?;
-    #[cfg(windows)]
-    {
-        let handle = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(dir)?;
-        verify_plain_dir_meta(&handle.metadata()?, dir)?;
-        let final_path = final_path_of_file(&handle)?;
-        if !same_final_path(dir, &final_path) {
-            return Err(denied(format!(
-                "{} leads to {} via a link",
-                dir.display(),
-                final_path.display()
-            )));
-        }
-        Ok((handle, final_path))
+    let handle = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    verify_plain_dir_meta(&handle.metadata()?, dir)?;
+    let final_path = final_path_of_file(&handle)?;
+    if !same_final_path(dir, &final_path) {
+        return Err(denied(format!(
+            "{} leads to {} via a link",
+            dir.display(),
+            final_path.display()
+        )));
     }
-    #[cfg(not(windows))]
-    {
-        verify_plain_dir_meta(&dir.symlink_metadata()?, dir)?;
-        Ok((File::open(dir)?, dir.to_path_buf()))
-    }
+    Ok((handle, final_path))
 }
 
 #[cfg(windows)]
@@ -925,11 +866,6 @@ pub(crate) fn inspect_dir_security(path: &Path) -> Result<DirSecurity, String> {
         grants,
         sddl,
     })
-}
-
-#[cfg(not(windows))]
-pub(crate) fn inspect_dir_security(_path: &Path) -> Result<DirSecurity, String> {
-    Err("permissions are only read on Windows".to_string())
 }
 
 #[cfg(windows)]

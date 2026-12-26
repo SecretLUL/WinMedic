@@ -70,7 +70,6 @@ pub fn parse_smbios_type4_threads(raw: &[u8]) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-#[cfg(windows)]
 fn smbios_hardware_threads() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
@@ -86,11 +85,6 @@ fn smbios_hardware_threads() -> Option<u64> {
     (written >= 8 && written as usize <= buf.len())
         .then(|| parse_smbios_type4_threads(&buf[..written as usize]))
         .flatten()
-}
-
-#[cfg(not(windows))]
-fn smbios_hardware_threads() -> Option<u64> {
-    None
 }
 
 pub fn real_cpu_count() -> CpuCountSource {
