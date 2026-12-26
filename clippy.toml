@@ -1,0 +1,2 @@
+# Guard against deeply nested control flow while allowing long declarative tables.
+cognitive-complexity-threshold = 40
