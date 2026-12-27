@@ -1,19 +1,40 @@
 [workspace]
 members = ["crates/winmedic-ui-slint"]
 
-[package]
-name = "winmedic"
-version = "1.1.0"
+[workspace.package]
 edition = "2024"
 # Minimum supported Rust version: edition 2024 requires at least 1.85, and
 # WinMedic targets 1.95 against the locked Slint 1.19.1 dependency tree.
 # CI enforces this exact version in the `msrv` job so the two never drift apart.
 rust-version = "1.95"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+# The desktop front end: Slint pinned to 1.19.1 (GPL-3.0-only) with the winit
+# backend and pure-CPU software renderer so WinMedic never depends on fragile
+# GPU drivers or Direct3D 12/Vulkan runtime libraries.
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "raw-window-handle-06",
+] }
+
+[workspace.lints.clippy]
+cognitive_complexity = "warn"
+
+[package]
+name = "winmedic"
+version = "1.1.0"
+edition.workspace = true
+rust-version.workspace = true
 build = "build.rs"
 authors = ["Ammar <https://github.com/SecretLUL>"]
 description = "High-performance Windows Self-Healing & Diagnostic GUI in Rust"
 readme = "README.md"
-license = "GPL-3.0-only"
+license.workspace = true
 keywords = ["windows", "diagnostics", "repair", "slint", "fluent"]
 categories = ["gui", "system-administration"]
 
@@ -74,17 +95,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 winmedic-ui-slint = { path = "crates/winmedic-ui-slint" }
-# The desktop front end: Slint pinned to 1.19.1 (GPL-3.0-only) with the winit
-# backend and pure-CPU software renderer so WinMedic never depends on fragile
-# GPU drivers or Direct3D 12/Vulkan runtime libraries.
-slint = { version = "=1.19.1", default-features = false, features = [
-    "std",
-    "compat-1-2",
-    "backend-winit",
-    "renderer-software",
-    "accessibility",
-    "raw-window-handle-06",
-] }
+slint.workspace = true
 # The window's handle, which its taskbar button (`gui::taskbar`) and Windows
 # title bar / geometry helpers (`gui::window`) address via Win32 HWND.
 raw-window-handle = "0.6"
@@ -122,5 +133,5 @@ debug = "line-tables-only"
 i-slint-backend-testing = "=1.19.1"
 png = "0.18"
 
-[lints.clippy]
-cognitive_complexity = "warn"
+[lints]
+workspace = true
