@@ -1151,8 +1151,9 @@ jobs:
           CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && steps.cargo-index.outputs.cache-hit == 'true' }}
         run: cargo check --locked --all-targets
 
-  # Reads Cargo.lock rather than compiling, so it needs neither Windows nor a
-  # build of the crate — which is why it can run on the cheaper Linux runner.
+  # Evaluates the Windows MSVC dependency graph from Cargo.toml/Cargo.lock via
+  # `cargo-deny` without compiling anything, so it runs on the cheaper Linux
+  # runner while ignoring Unix/Linux-only transitive crates (e.g. `zbus`).
   audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
@@ -1162,16 +1163,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      # Plain `cargo audit` fails on a vulnerability and passes on an
-      # informational warning, which is the policy we want: a gate that goes red
-      # for reasons nobody can act on is a gate people learn to ignore, and the
-      # warnings still show up in the job log either way.
-      #
-      # The three advisories this comment used to enumerate (RUSTSEC-2024-0436
-      # `paste`, RUSTSEC-2026-0002 and RUSTSEC-2026-0253 `lru`) all arrived
-      # through ratatui and left with it when the terminal front end was
-      # replaced by the desktop GUI (now powered by Slint).
+      - uses: taiki-e/install-action@bdbd0424e15b78b35f9b453b20c4b0ee96c153b1 # cargo-deny
+
+      # Fails on any security vulnerability in the `x86_64-pc-windows-msvc`
+      # dependency graph (`deny.toml`) and reports informational advisories as
+      # warnings so they stay visible in job logs without blocking merges on
+      # upstream churn or non-Windows crates.
       - name: Audit Dependencies
-        run: cargo audit
+        run: cargo deny --locked check -W unmaintained -W unsound -W notice advisories
