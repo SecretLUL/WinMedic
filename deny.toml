@@ -1,0 +1,17 @@
+# Dependency audit policy for `cargo deny check advisories` (run in CI).
+#
+# WinMedic only ships for 64-bit Windows (MSVC). Filtering the dependency graph
+# to that target keeps Unix/Linux-only transitive crates (such as `zbus` via
+# `slint` -> `accesskit_unix`) out of the audit without silencing real Windows
+# advisories.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Security vulnerabilities always fail CI. Non-vulnerability advisories
+# (`unmaintained`, `unsound`, `notice`, `yanked`) are reported as warnings via
+# `-W` in CI so they stay visible in job logs without blocking merges.
+yanked = "warn"
+unmaintained = "all"
+unsound = "all"
