@@ -166,10 +166,11 @@ jobs:
       # first, before ten minutes of LTO build. A rehearsal skips it, so the
       # workflow itself can be tried on any commit.
       #
-      # A release counts the runs CI made for a push, which only `main` gets.
-      # A pre-release comes from a branch, whose commits CI has only seen in
-      # its pull request, so there those runs count too. Only there: a release
-      # started on a branch by mistake still stops here.
+      # A release counts the runs CI made for a push (which only `main` gets) or
+      # a manual `workflow_dispatch` CI run triggered on `main`. A pre-release
+      # comes from a branch, whose commits CI has only seen in its pull request
+      # (or a manual run on that branch), so there those runs count too. Only
+      # there: a release started on a branch by mistake still stops here.
       #
       # On `main`, a merge commit's push run can be stood in for by the run of
       # the pull request it merged: waiting for the push run to finish held up
@@ -189,15 +190,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $prerelease = $env:INPUT_PRERELEASE -eq 'true'
-          $events = if ($prerelease) { 'push', 'pull_request' } else { , 'push' }
+          $events = if ($prerelease) { 'push', 'pull_request', 'workflow_dispatch' } else { 'push', 'workflow_dispatch' }
           $where  = if ($prerelease) { 'the branch (its pull request has to be green)' } else { 'main' }
           # The files ci.yml's push trigger ignores, as labels.yml lists them.
           $docs = '^(.*\.md|docs/.*|LICENSE|\.github/ISSUE_TEMPLATE/.*)$'
           function Get-CiRuns($commit, $kind) {
-            $raw = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$commit&event=$kind&per_page=20"
+            $branchFilter = if (-not $prerelease -and $kind -eq 'workflow_dispatch') { '&branch=main' } else { '' }
+            $raw = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$commit&event=$kind$branchFilter&per_page=20"
             if ($LASTEXITCODE) { throw "Could not read the CI runs of $commit." }
             $parsed = $raw | ConvertFrom-Json
-            if ($parsed.workflow_runs) { @($parsed.workflow_runs) } else { @() }
+            $runs = if ($parsed.workflow_runs) { @($parsed.workflow_runs) } else { @() }
+            if (-not $prerelease -and $kind -eq 'workflow_dispatch') {
+              $runs = @($runs | Where-Object { $_.head_branch -eq 'main' })
+            }
+            $runs
           }
           function Get-LatestCiRun($runs) {
             $runs |
