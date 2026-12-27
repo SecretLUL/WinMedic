@@ -27,7 +27,7 @@ cognitive_complexity = "warn"
 
 [package]
 name = "winmedic"
-version = "1.1.0"
+version = "2.0.0"
 edition.workspace = true
 rust-version.workspace = true
 build = "build.rs"
