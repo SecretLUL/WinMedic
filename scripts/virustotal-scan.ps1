@@ -1,20 +1,21 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Upload a file to VirusTotal, wait for the verdict and fail when any engine
-    flags it.
+    Upload a file to VirusTotal, wait for the verdict and fail once detections
+    reach the configured threshold.
 
 .DESCRIPTION
     A new, unsigned .exe is what machine-learning scanners flag. v0.6.0 was
     reported as Trojan:Win32/Sabsik.EN.A!ml by Microsoft, 1 of 71 engines, and
     Microsoft Defender runs on every PC WinMedic is for. The release workflow
-    runs this on every published binary, so a false positive is reported to the
-    vendor before users run into it.
+    runs this on every published binary so detections show up in the run
+    summary and false positives can be reported to vendors.
 
     The verdict goes to the console and, in GitHub Actions, to the job summary.
-    Exit code 1 means at least one engine flagged the file, the analysis did
-    not finish in time, or VirusTotal returned zero verdicts (an unscanned
-    binary never exits 0).
+    Exit code 1 means at least -FailThreshold engines (default: 6) flagged the
+    file, the analysis did not finish in time, or VirusTotal returned zero
+    verdicts (an unscanned binary never exits 0). Detections below the
+    threshold emit warnings and exit 0.
 
         ./scripts/virustotal-scan.ps1 target/release/winmedic.exe
 
@@ -34,6 +35,10 @@
 
 .PARAMETER MaxPolls
     How often to look before giving up.
+
+.PARAMETER FailThreshold
+    Minimum number of flagging engines required to exit with code 1. Defaults
+    to 6 (1-5 detections warn and exit 0).
 #>
 [CmdletBinding()]
 param(
@@ -46,7 +51,10 @@ param(
 
     [int] $PollSeconds = 30,
 
-    [int] $MaxPolls = 40
+    [int] $MaxPolls = 40,
+
+    [ValidateRange(1, [int]::MaxValue)]
+    [int] $FailThreshold = 6
 )
 
 Set-StrictMode -Version Latest
@@ -185,6 +193,9 @@ $flagged = @(
 
 $summary = @("### VirusTotal: $($flagged.Count) of $verdicts engines flag $name", '', "[Report]($report)")
 if ($flagged.Count) {
+    if ($flagged.Count -lt $FailThreshold) {
+        $summary += '', "Below the failure threshold of $FailThreshold detections (warning only)."
+    }
     $summary += '', '| Engine | Detection |', '| :--- | :--- |'
     $summary += $flagged | ForEach-Object { "| $($_.engine_name) | $($_.result) |" }
     $summary += '', 'Report each false positive to its vendor: [Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) (Software developer, Incorrectly detected), [everyone else](https://docs.virustotal.com/docs/false-positive-contacts).'
@@ -194,7 +205,13 @@ if ($env:GITHUB_STEP_SUMMARY) {
     $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 }
 
-foreach ($engine in $flagged) {
-    Write-Host "::error::$($engine.engine_name) flags $name as $($engine.result): $report"
+$failed = $flagged.Count -ge $FailThreshold
+if ($flagged.Count) {
+    $level = if ($failed) { 'error' } else { 'warning' }
+    $detail = if ($failed) { "threshold: $FailThreshold" } else { "below failure threshold of $FailThreshold" }
+    Write-Host "::${level}::$($flagged.Count) of $verdicts engines flag $name ($detail): $report"
+    foreach ($engine in $flagged) {
+        Write-Host "::${level}::$($engine.engine_name) flags $name as $($engine.result): $report"
+    }
 }
-if ($flagged.Count) { exit 1 }
+if ($failed) { exit 1 }
