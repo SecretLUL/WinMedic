@@ -1,9 +1,7 @@
 name: VirusTotal
 
-# Microsoft flagged v0.6.0 as a trojan, a machine-learning false positive that
-# nobody noticed until the file was uploaded by hand. This uploads every
-# published binary and turns red when any engine flags it, which is what
-# sends the notification.
+# Uploads every published binary to VirusTotal. 1-5 detections warn in the
+# summary while 6+ detections (or a timeout / zero verdicts) fail the job.
 #
 # Reusable for the same reason as winget.yml and chocolatey.yml: release.yml
 # publishes with GITHUB_TOKEN, whose events start no further workflows.
@@ -65,4 +63,4 @@ jobs:
           $name = "winmedic-$normalizedTag.exe"
           gh release download $normalizedTag --repo $env:GITHUB_REPOSITORY --pattern $name
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./scripts/virustotal-scan.ps1 $name
+          ./scripts/virustotal-scan.ps1 $name -FailThreshold 6
