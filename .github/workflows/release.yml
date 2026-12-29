@@ -966,11 +966,9 @@ jobs:
           TAG: ${{ needs.release.outputs.tag }}
         run: ./scripts/prune-prereleases.ps1 -Keep $env:TAG -Delete
 
-  # Microsoft flagged v0.6.0 as a trojan, a machine-learning false positive that
-  # nobody noticed until the file was uploaded by hand. This uploads every
-  # published binary and turns red when any engine flags it, which is what
-  # sends the notification. The release is out and WinGet does not wait for it;
-  # only the Chocolatey push below does.
+  # Uploads every published binary to VirusTotal. 1-5 detections warn in the
+  # summary; 6+ detections (or a scan failure) fail the job and block
+  # Chocolatey below without affecting the release or WinGet.
   virustotal:
     name: Scan on VirusTotal
     needs: release
@@ -981,12 +979,9 @@ jobs:
     secrets:
       VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
 
-  # After the scan rather than beside it like WinGet: Chocolatey scans every
-  # package on VirusTotal itself, and a version an engine flags waits there for
-  # a moderator. Such a version is not pushed at all (#309); once the vendor has
-  # cleared the detection, `chocolatey.yml` pushes it by hand. Without the
-  # VIRUSTOTAL_API_KEY secret the scan job is green without scanning, and this
-  # one runs.
+  # Runs after VirusTotal: versions with 6+ detections (or a failed scan) are
+  # held back and pushed via `chocolatey.yml` once cleared. Without
+  # VIRUSTOTAL_API_KEY the scan job stays green and this one runs.
   chocolatey:
     name: Publish to Chocolatey
     needs: [release, virustotal]

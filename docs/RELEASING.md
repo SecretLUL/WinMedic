@@ -10,7 +10,7 @@ Run `release.yml` via **Actions → Run workflow** or CLI (`bump`: `patch` | `mi
 gh workflow run release.yml --ref main -f bump=patch
 ```
 
-The workflow bumps all version sites, builds (`--locked`) in a read-only `build` job, verifies `--version`, hands the bump commit to the `release` job as a git bundle to verify and tag, publishes the `.exe` + `.sha256` (keeping the PDB as a 90-day artifact), pushes the version bump to `main`, prunes older pre-releases, triggers `winget.yml`, scans on VirusTotal, and triggers `chocolatey.yml` if clean.
+The workflow bumps all version sites, builds (`--locked`) in a read-only `build` job, verifies `--version`, hands the bump commit to the `release` job as a git bundle to verify and tag, publishes the `.exe` + `.sha256` (keeping the PDB as a 90-day artifact), pushes the version bump to `main`, prunes older pre-releases, triggers `winget.yml`, scans on VirusTotal, and triggers `chocolatey.yml` if fewer than 6 engines flag it.
 
 - **CI gate:** Requires green CI on the target commit (or on the merged PR if only docs changed since; skipped on `dry_run`).
 - **Pinned Rust toolchain:** `release.yml` pins a fixed stable compiler (`1.100.1` in the `Setup Rust toolchain` step), while `ci.yml` tracks floating `stable` (plus the MSRV gate from `Cargo.toml`). Re-building a tag therefore uses the same compiler and never picks up a toolchain CI has not yet tested. To bump it, update `toolchain:` in `.github/workflows/release.yml` (keep it `>= rust-version` in `Cargo.toml`) after CI is green on the new stable release, and keep this version note in sync.
@@ -41,7 +41,7 @@ Preview locally: `./scripts/release-notes.ps1 -Tag v0.19.1 -ShowRequest` (no API
 
 ## VirusTotal & crash logs
 
-- **VirusTotal (`virustotal.yml`):** Called after publish (also supports manual `workflow_dispatch` with a release tag) and fails if any engine flags the unsigned `.exe`. Report false positives to [Microsoft WDSI](https://www.microsoft.com/en-us/wdsi/filesubmission) (*Software developer → Incorrectly detected*) and [VirusTotal's vendor list](https://docs.virustotal.com/docs/false-positive-contacts). Manual local scan: `./scripts/virustotal-scan.ps1 <file>`.
+- **VirusTotal (`virustotal.yml`):** Called after publish (also supports manual `workflow_dispatch` with a release tag). Warns on 1–5 detections and fails starting at 6 detections (or on timeout / zero verdicts). Report false positives to [Microsoft WDSI](https://www.microsoft.com/en-us/wdsi/filesubmission) (*Software developer → Incorrectly detected*) and [VirusTotal's vendor list](https://docs.virustotal.com/docs/false-positive-contacts). Manual local scan: `./scripts/virustotal-scan.ps1 <file>` (override threshold with `-FailThreshold <N>`).
 - **Crash logs:** Panics write `%ProgramData%\WinMedic\logs\crash-*.log` (last 5 kept) with offsets. Download the exact run's PDB (`gh run download <run-id> -n winmedic-<tag>-pdb`) and symbolicate with the matching `.exe`:
 
 ```powershell
@@ -51,7 +51,7 @@ Preview locally: `./scripts/release-notes.ps1 -Tag v0.19.1 -ShowRequest` (no API
 ## WinGet & Chocolatey
 
 - **WinGet (`winget.yml`):** Called by `release.yml` for stable releases (supports manual tag + `dry_run`). Uses pinned `komac` to open a PR in `microsoft/winget-pkgs` from `SecretLUL`'s fork (syncs fork first with 3 retries; if sync fails, run `gh repo sync SecretLUL/winget-pkgs --branch master` and re-run). Metadata changes go in that PR; `./scripts/winget-manifest.ps1 <ver>` builds manifests manually.
-- **Chocolatey (`chocolatey.yml`):** Called only after a green VirusTotal scan (supports manual tag + `dry_run`). Builds `packaging/chocolatey/` via `./scripts/chocolatey-package.ps1 <ver>` and pushes to [Chocolatey Community Repository](https://community.chocolatey.org/packages/winmedic). If held back by VirusTotal or moderation feedback, fix/clear and re-run `chocolatey.yml` with the same tag.
+- **Chocolatey (`chocolatey.yml`):** Called only after a green VirusTotal scan (< 6 detections; supports manual tag + `dry_run`). Builds `packaging/chocolatey/` via `./scripts/chocolatey-package.ps1 <ver>` and pushes to [Chocolatey Community Repository](https://community.chocolatey.org/packages/winmedic). If held back by VirusTotal or moderation feedback, fix/clear and re-run `chocolatey.yml` with the same tag.
 - **Upgrades:** WinMedic's in-app updater works on package-managed installs too, but `winget upgrade SecretLUL.WinMedic` / `choco upgrade winmedic` keeps package manager metadata in sync.
 
 ## Repository secrets
