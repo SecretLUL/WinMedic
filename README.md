@@ -20,7 +20,11 @@ RDP sessions, or VMs). It only looks until you click **Repair**, and it creates
 a restore point first, so you can go back. If Windows will not create one,
 WinMedic asks before it repairs without it.
 
-![WinMedic after a scan: the problems it found, what Repair does, and the Repair button](assets/screenshot.png)
+| Dark mode | Light mode |
+| :---: | :---: |
+| ![WinMedic 2.0.0 in dark mode after a scan: 3 problems found, PC Health Score, scan diff, What Repair does, and Copy for AI](assets/screenshot-dark.png) | ![WinMedic 2.0.0 in light mode after a scan: 3 problems found, PC Health Score, scan diff, What Repair does, and Copy for AI](assets/screenshot-light.png) |
+
+https://github.com/user-attachments/assets/c19086ae-ce36-43d3-b916-fadab8ab0a81
 
 ## Download
 
