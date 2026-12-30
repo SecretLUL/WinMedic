@@ -87,4 +87,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
-Copyright (c) 2026 [Ammar](https://github.com/SecretLUL). Licensed under **GPL-3.0-only** ([LICENSE](LICENSE); `v0.8.0` and earlier under MIT).
+Copyright (c) 2026 [Ammar](https://github.com/SecretLUL). Licensed under **GPL-3.0-only** ([LICENSE](LICENSE)).
