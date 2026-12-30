@@ -1,78 +1,58 @@
 # Security Policy
 
-WinMedic requests Administrator elevation, executes `DISM`, `sfc`, `reg`,
-`netsh` and PowerShell, and writes to the Windows registry. A defect in those
-paths can damage a system rather than merely crash the tool, so security
-reports are taken seriously.
+WinMedic runs with Administrator privileges, invokes system tools (`DISM`, `sfc`, `reg`, `netsh`, PowerShell), and modifies Windows settings and the registry. Security reports are taken seriously — see [docs/SAFETY_AND_PRIVACY.md](docs/SAFETY_AND_PRIVACY.md) for how WinMedic protects your system and data.
+
+---
 
 ## Supported versions
 
-Only the latest release receives fixes. Please reproduce against the newest
-version before reporting.
+Only the latest published release receives security fixes. Please verify against the newest version before reporting.
 
 | Version | Supported |
-| --- | --- |
-| The newest release | ✅ |
-| Every older one | ❌ |
+| :--- | :---: |
+| Latest release | ✅ |
+| Older releases | ❌ |
+
+---
 
 ## Reporting a vulnerability
 
-**Do not open a public issue for a security problem.**
+> [!IMPORTANT]
+> **Do not open a public issue for a security vulnerability.**
 
-Use GitHub's private reporting instead:
+Report privately through GitHub Security Advisories:
 
-1. Go to the [Security tab](https://github.com/SecretLUL/WinMedic/security)
-2. Choose **Report a vulnerability**
+1. Open the [Security tab](https://github.com/SecretLUL/WinMedic/security) and click **Report a vulnerability** (opens a private advisory visible only to maintainers).
+2. If private reporting is unavailable to you, open a public issue asking only for a private contact channel — do not include vulnerability details.
 
-That opens a private advisory visible only to the maintainers.
-
-If private reporting is unavailable to you, open a public issue containing
-nothing but a request for a private contact channel — no details.
-
-## What to include
+### What to include
 
 - WinMedic version (`winmedic.exe --version`) and Windows build number
-- Reproduction steps, ideally the smallest sequence that triggers it
-- What an attacker gains — privilege escalation, arbitrary code execution as
-  Administrator, destruction of data, or something else
-- The relevant excerpt from `%ProgramData%\WinMedic\logs\history.jsonl`
+- Minimal steps to reproduce
+- Impact (e.g., privilege escalation, arbitrary code execution as Administrator, unintended file/registry modification, or safety-gate bypass)
+- Relevant excerpt from `%ProgramData%\WinMedic\logs\history.jsonl` (redacted if needed)
 
-## Response
+### Response & disclosure
 
-You can expect an acknowledgement within a few days and an assessment of
-severity and a planned fix after that. This is a spare-time project, not a
-funded one — there is no bounty, and timelines are best effort.
+- Best-effort acknowledgement within a few days, followed by severity assessment and fix plan.
+- WinMedic is a spare-time open-source project with no bug bounty program.
+- Please allow a reasonable coordinated disclosure window before publishing details.
 
-Please give a reasonable window for a fix before publishing details.
+---
 
 ## Scope
 
-In scope:
+### In scope
 
-- Privilege escalation, or any path that makes WinMedic run attacker-controlled
-  code with the Administrator rights it holds
-- Command or PowerShell injection through a value WinMedic reads from the
-  system, a config file, or a network response
-- A repair path that destroys data outside what it declares it will change
-- A safety mechanism that reports success without having worked — a restore
-  point that was not created, a backup that was not written
-- Anything that lets the in-place updater install a binary the release did not
-  publish: a download URL that escapes
-  `https://github.com/SecretLUL/WinMedic/releases/download/`, a checksum
-  comparison that can be bypassed or satisfied by the wrong artifact, or an
-  asset name that writes outside the executable's own directory
+- **Privilege escalation & code execution:** Any path allowing an unprivileged user or untrusted input to run attacker-controlled code under WinMedic's Administrator token.
+- **Command or PowerShell injection:** Injection via values read from Windows, config/data files, or network responses.
+- **File & registry safety escapes:** Cleanup, repair, backup, or rollback paths (including symlink/junction traversal or tampered `.reg` backups) that delete or modify data outside their declared scope.
+- **Silent safety-gate failures:** A protection mechanism reporting success when it did not succeed (e.g., restore point creation, HKLM-anchored SHA-256 registry backup/rollback verification, or confirmation gates).
+- **Update-check & browser-launch escapes:** Anything that lets a hostile GitHub API response hijack the `curl` check or open an arbitrary/non-GitHub URL or command.
 
-Out of scope:
+### Out of scope
 
-- Requiring Administrator rights for repairs. This is by design and stated up
-  front; the tool cannot repair system files without them.
-- The SmartScreen warning on the released binary. It is unsigned; see the
-  download section of the README.
-- That the in-place updater's SHA256 check comes from the same host as the
-  binary it verifies. This is known and documented: it proves integrity, not
-  provenance. Code signing is the fix and is tracked separately; the updater
-  already refuses a download whose Authenticode signature Windows rejects.
-- Advisories in transitive dependencies with no exploitable path in WinMedic.
-  These are visible in the `Dependency Audit` CI job.
-- Anything that requires the attacker to already be Administrator on the
-  machine.
+- **Requiring Administrator rights:** Needed by design to diagnose and repair Windows system state (read-only inspection commands such as `--status`, `--show`, `--list-modules`, and `--history` run unelevated).
+- **Windows SmartScreen warning:** Releases are not code-signed yet; every release ships `.sha256` checksums and GitHub build provenance attestations (see [docs/CLI.md](docs/CLI.md#verify-a-download)).
+- **Non-exploitable transitive advisories:** Dependency advisories with no reachable path in WinMedic (tracked in the `Dependency Audit` CI job).
+- **Pre-existing Administrator access:** Scenarios requiring the attacker to already hold Administrator privileges on the machine.
