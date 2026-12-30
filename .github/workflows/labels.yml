@@ -11,9 +11,11 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
 
+# Queue rather than cancel concurrent `opened` + `labeled` runs so the newer
+# required check is never left `CANCELLED` and blocking merge.
 concurrency:
   group: labels-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
