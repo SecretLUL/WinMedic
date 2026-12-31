@@ -7,7 +7,7 @@ use crate::modules::{
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
+use crate::utils::event_xml::{EventRecord, log_query, logged_at, query_events_traced};
 use crate::utils::registry::{
     BackupSpec, InMemoryRegistryStore, RegData, RegView, RegistryStore, SafeRegistry,
     WindowsRegistryStore,
@@ -46,12 +46,7 @@ const ESENT_NC: &str = "Windows Search database corruption events (ESENT) were n
 const WSEARCH_ERR_NC: &str = "Windows Search Service error events were not checked: the Application event log could not be read.";
 
 fn app_query(xpath: &str, max: usize) -> Vec<String> {
-    let ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
-    event_query(
-        "Application",
-        &format!("{xpath} and TimeCreated[timediff(@SystemTime) <= {ms}]"),
-        max,
-    )
+    log_query("Application", xpath, SEARCH_LOOKBACK_DAYS * 86_400_000, max)
 }
 pub fn esent_corruption_query() -> Vec<String> {
     app_query(
@@ -357,12 +352,13 @@ impl SearchIndexModule {
 
     async fn post_rebuild_cutoff(&self, dbg: &DebugTrace) -> Option<DateTime<Utc>> {
         let mem = self.last_rebuilt_at.lock().ok().and_then(|g| *g);
-        let q = wsearch_rebuild_query();
-        let args: Vec<&str> = q.iter().map(String::as_str).collect();
-        let ev = read_events(
-            dbg.run(&self.runner, "wevtutil.exe", &args, Duration::from_secs(10))
-                .await,
+        let ev = query_events_traced(
+            dbg,
+            &self.runner,
+            &wsearch_rebuild_query(),
+            Duration::from_secs(10),
         )
+        .await
         .ok()
         .and_then(|e| latest_wsearch_rebuild_event(&e));
         [
@@ -387,11 +383,7 @@ impl SearchIndexModule {
         nc: &str,
         warn: &str,
     ) -> Vec<EventRecord> {
-        let args: Vec<&str> = query.iter().map(String::as_str).collect();
-        match read_events(
-            dbg.run(&self.runner, "wevtutil.exe", &args, Duration::from_secs(15))
-                .await,
-        ) {
+        match query_events_traced(dbg, &self.runner, &query, Duration::from_secs(15)).await {
             Ok(ev) => {
                 let f = filter_events_after_cutoff(filter(&ev), cutoff);
                 dbg.kv(key, f.len().to_string()).await;

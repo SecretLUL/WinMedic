@@ -6,7 +6,7 @@ use crate::modules::system_cleaner::{
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, parse_ps_json, ps_single_quoted};
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::event_xml::{EventRecord, read_events, system_log_query};
+use crate::utils::event_xml::{EventRecord, query_events, system_log_query};
 use crate::utils::fs_stats::{format_bytes, measure_dirs};
 use crate::utils::known_folders;
 use std::path::{Path, PathBuf};
@@ -480,14 +480,24 @@ impl DiagnosticModule for StorageModule {
             .iter()
             .for_each(|n| self.not_checked.push(n));
 
-        match self.read_wevt(storage_errors_query()).await {
+        match query_events(
+            &*self.runner,
+            &storage_errors_query(),
+            Duration::from_secs(15),
+        )
+        .await
+        {
             Ok(evs) => {
                 let older = if evs.len() < STORAGE_ERROR_LIMIT {
                     Vec::new()
                 } else {
-                    self.read_wevt(data_loss_errors_query())
-                        .await
-                        .unwrap_or_default()
+                    query_events(
+                        &*self.runner,
+                        &data_loss_errors_query(),
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .unwrap_or_default()
                 };
                 issues.extend(storage_errors_finding(self.id(), &evs, &older));
             }
@@ -819,15 +829,6 @@ impl StorageModule {
         .ok()
         .filter(|o| o.success)
         .map(|o| (volume_is_dirty(&o.stdout), o.stdout))
-    }
-
-    async fn read_wevt(&self, args: Vec<String>) -> Result<Vec<EventRecord>, String> {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        read_events(
-            self.runner
-                .run("wevtutil.exe", &refs, Duration::from_secs(15))
-                .await,
-        )
     }
 
     async fn system_drive_space(&self) -> Result<SystemDriveSpace, String> {

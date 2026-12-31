@@ -170,6 +170,7 @@ fn contract_power_battery_wake_loop_count_bounded() {
             level: Some(4),
             time_created: Some(e.to_rfc3339()),
             data: vec![],
+            ..Default::default()
         });
         kp.push(EventRecord {
             provider: KERNEL_POWER_PROVIDER.into(),
@@ -177,6 +178,7 @@ fn contract_power_battery_wake_loop_count_bounded() {
             level: Some(4),
             time_created: Some(x.to_rfc3339()),
             data: vec![("Reason".into(), "50".into())],
+            ..Default::default()
         });
         pt.push(EventRecord {
             provider: POWER_TROUBLESHOOTER_PROVIDER.into(),
@@ -188,6 +190,7 @@ fn contract_power_battery_wake_loop_count_bounded() {
                 ("WakeTime".into(), x.to_rfc3339()),
                 ("WakeSourceType".into(), "6".into()),
             ],
+            ..Default::default()
         });
     }
     let issue = modern_standby_wake_loop_finding(

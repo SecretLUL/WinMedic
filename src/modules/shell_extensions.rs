@@ -3,7 +3,7 @@
 use crate::engine::issue::{BY_HAND, Issue, RepairPace, RiskScore, Severity};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted, windows_root};
-use crate::utils::event_xml::{EventRecord, event_query, read_events};
+use crate::utils::event_xml::{EventRecord, log_query, query_events};
 use crate::utils::registry::{
     self, BackupSpec, RegData, RegKeyValues, RegView, SafeRegistry, SetValueOp,
 };
@@ -36,12 +36,10 @@ const MACHINE_WIDE_VARIABLES: &[&str] = &[
 ];
 
 pub(crate) fn app_crashes_query_for_days(days: u64) -> Vec<String> {
-    event_query(
+    log_query(
         "Application",
-        &format!(
-            "Provider[@Name='{APP_ERROR_PROVIDER}'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {}]",
-            days * 86_400_000
-        ),
+        &format!("Provider[@Name='{APP_ERROR_PROVIDER}'] and EventID=1000"),
+        days * 86_400_000,
         300,
     )
 }
@@ -54,13 +52,12 @@ pub(crate) async fn query_app_crash_events(
     runner: &dyn CommandRunner,
     days: u64,
 ) -> Result<Vec<EventRecord>, String> {
-    let query = app_crashes_query_for_days(days);
-    let args: Vec<&str> = query.iter().map(String::as_str).collect();
-    read_events(
-        runner
-            .run("wevtutil.exe", &args, Duration::from_secs(20))
-            .await,
+    query_events(
+        runner,
+        &app_crashes_query_for_days(days),
+        Duration::from_secs(20),
     )
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

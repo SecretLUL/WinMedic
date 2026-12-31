@@ -14,7 +14,7 @@ use crate::utils::cmd::{
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{
     EventRecord, MSI_PROVIDER, SCM_PROVIDER, WU_PROVIDER, event_query, logged_at, parse_events,
-    read_events, system_log_query, xpath_time,
+    query_events_traced, system_log_query, xpath_time,
 };
 use crate::utils::registry::{
     InMemoryRegistryStore, RegistryStore, SafeRegistry, WindowsRegistryStore,
@@ -294,21 +294,8 @@ impl CrashAnalysisModule {
         .unwrap_or_default()
     }
 
-    async fn query_events(
-        &self,
-        dbg: &DebugTrace,
-        query: &[String],
-        timeout: Duration,
-    ) -> Result<Vec<EventRecord>, String> {
-        let args: Vec<&str> = query.iter().map(String::as_str).collect();
-        read_events(dbg.run(&self.runner, "wevtutil.exe", &args, timeout).await)
-    }
-
     async fn events(&self, dbg: &DebugTrace, query: Vec<String>) -> Option<Vec<EventRecord>> {
-        match self
-            .query_events(dbg, &query, Duration::from_secs(20))
-            .await
-        {
+        match query_events_traced(dbg, &self.runner, &query, Duration::from_secs(20)).await {
             Ok(events) => Some(events),
             Err(err) => {
                 dbg.warn(format!("What-changed query failed: {err}")).await;
@@ -518,7 +505,7 @@ impl CrashAnalysisModule {
         kv: &str,
         note: &str,
     ) -> Option<Vec<EventRecord>> {
-        match self.query_events(dbg, query, Duration::from_secs(15)).await {
+        match query_events_traced(dbg, &self.runner, query, Duration::from_secs(15)).await {
             Ok(events) => {
                 let filtered: Vec<_> = events
                     .into_iter()
@@ -884,17 +871,15 @@ impl DiagnosticModule for CrashAnalysisModule {
         )
         .await;
         let query = system_log_query(&crash_filter(), self.lookback_ms(), 200);
-        let events = match self
-            .query_events(&dbg, &query, Duration::from_secs(15))
-            .await
-        {
-            Ok(ev) => crash_events(ev),
-            Err(err) => {
-                dbg.warn(format!("Failed to query crash event logs: {err}"))
-                    .await;
-                return Err(err);
-            }
-        };
+        let events =
+            match query_events_traced(&dbg, &self.runner, &query, Duration::from_secs(15)).await {
+                Ok(ev) => crash_events(ev),
+                Err(err) => {
+                    dbg.warn(format!("Failed to query crash event logs: {err}"))
+                        .await;
+                    return Err(err);
+                }
+            };
         let bc_ev: Vec<_> = events
             .iter()
             .filter(|e| e.event_id == 1001 && e.bugcheck_code.is_some())

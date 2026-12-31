@@ -1,7 +1,7 @@
 use crate::engine::issue::{Issue, RepairPace, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::event_xml::{EventRecord, logged_at, read_events, system_log_query};
+use crate::utils::event_xml::{EventRecord, logged_at, query_events, system_log_query};
 use chrono::{DateTime, Local, Utc};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,14 +32,10 @@ pub async fn latest_memory_test(runner: &dyn CommandRunner) -> Result<Option<Eve
         MEMORY_TEST_LOOKBACK_MS,
         1,
     );
-    let args: Vec<&str> = query.iter().map(String::as_str).collect();
-    Ok(read_events(
-        runner
-            .run("wevtutil.exe", &args, Duration::from_secs(10))
-            .await,
-    )?
-    .into_iter()
-    .find(|event| event.provider == MEMORY_DIAGNOSTICS_PROVIDER))
+    Ok(query_events(runner, &query, Duration::from_secs(10))
+        .await?
+        .into_iter()
+        .find(|event| event.provider == MEMORY_DIAGNOSTICS_PROVIDER))
 }
 
 pub async fn last_passed_memory_test(runner: &dyn CommandRunner) -> Option<DateTime<Utc>> {

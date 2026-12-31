@@ -10,8 +10,11 @@
 //! The XML is machine-written and flat, so a scanner over the handful of
 //! elements WinMedic reads is enough; there is no general XML parser here.
 
-use crate::utils::cmd::CmdOutput;
+use crate::utils::cmd::{CmdOutput, CommandRunner};
+use crate::utils::debug_log::DebugTrace;
 use chrono::{DateTime, Utc};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub const WU_PROVIDER: &str = "Microsoft-Windows-WindowsUpdateClient";
 pub const SCM_PROVIDER: &str = "Service Control Manager";
@@ -35,6 +38,16 @@ pub fn xpath_time(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// The `wevtutil` arguments for the newest `max_events` events of `log` that
+/// match `filter` and were logged within the last `lookback_ms`, as XML.
+pub fn log_query(log: &str, filter: &str, lookback_ms: u64, max_events: usize) -> Vec<String> {
+    event_query(
+        log,
+        &format!("{filter} and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"),
+        max_events,
+    )
+}
+
 /// The `wevtutil` arguments for the newest `max_events` System-log events that
 /// match `filter` and were logged within the last `lookback_ms`, as XML.
 ///
@@ -51,11 +64,7 @@ pub fn xpath_time(t: DateTime<Utc>) -> String {
 /// Either one alone left the event checks blind, and neither showed, because a
 /// refused query was read as an empty log. [`read_events`] no longer does that.
 pub fn system_log_query(filter: &str, lookback_ms: u64, max_events: usize) -> Vec<String> {
-    event_query(
-        "System",
-        &format!("{filter} and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"),
-        max_events,
-    )
+    log_query("System", filter, lookback_ms, max_events)
 }
 
 /// The `wevtutil` arguments for the newest `max_events` events of `log` that
@@ -72,13 +81,10 @@ pub fn event_query(log: &str, filter: &str, max_events: usize) -> Vec<String> {
     ]
 }
 
-/// The events in a `wevtutil qe` result, or why there are none to read.
-///
-/// No matching event is exit code 0 and no output; a non-zero exit code means
-/// the query itself was refused, which is an error and not an empty log.
-pub fn read_events(
+/// Extracts raw XML from a `wevtutil qe` result; non-zero exit is always an error, never empty.
+pub fn read_xml_output(
     output: Result<CmdOutput, crate::utils::error::OpError>,
-) -> Result<Vec<EventRecord>, String> {
+) -> Result<String, String> {
     let out = output.map_err(|e| format!("wevtutil could not be run: {e}"))?;
     if !out.success {
         return Err(format!(
@@ -89,7 +95,44 @@ pub fn read_events(
             out.error_detail().lines().next().unwrap_or("")
         ));
     }
-    Ok(parse_events(&out.stdout))
+    Ok(out.stdout)
+}
+
+/// The events in a `wevtutil qe` result, or why there are none to read.
+pub fn read_events(
+    output: Result<CmdOutput, crate::utils::error::OpError>,
+) -> Result<Vec<EventRecord>, String> {
+    Ok(parse_events(&read_xml_output(output)?))
+}
+
+/// Runs `wevtutil.exe` with `query` and returns raw XML output.
+pub async fn query_xml(
+    runner: &dyn CommandRunner,
+    query: &[String],
+    timeout: Duration,
+) -> Result<String, String> {
+    let args: Vec<&str> = query.iter().map(String::as_str).collect();
+    read_xml_output(runner.run("wevtutil.exe", &args, timeout).await)
+}
+
+/// Runs `wevtutil.exe` with `query` and parses all returned `<Event>` records.
+pub async fn query_events(
+    runner: &dyn CommandRunner,
+    query: &[String],
+    timeout: Duration,
+) -> Result<Vec<EventRecord>, String> {
+    Ok(parse_events(&query_xml(runner, query, timeout).await?))
+}
+
+/// Traced variant of [`query_events`] using [`DebugTrace::run`].
+pub async fn query_events_traced(
+    dbg: &DebugTrace,
+    runner: &Arc<dyn CommandRunner>,
+    query: &[String],
+    timeout: Duration,
+) -> Result<Vec<EventRecord>, String> {
+    let args: Vec<&str> = query.iter().map(String::as_str).collect();
+    read_events(dbg.run(runner, "wevtutil.exe", &args, timeout).await)
 }
 
 /// A program's crash, as Application Error 1000 logs it; see
@@ -119,6 +162,8 @@ pub struct EventRecord {
     pub level: Option<u8>,
     /// `SystemTime`, UTC, as Windows wrote it: `2026-08-19T18:51:42.9518113Z`.
     pub time_created: Option<String>,
+    /// `<Correlation ActivityID='...'/>`, trimmed and omitted when empty.
+    pub activity_id: Option<String>,
     /// The `EventData` fields in order; unnamed `<Data>` elements have an
     /// empty name.
     pub data: Vec<(String, String)>,
@@ -235,6 +280,10 @@ fn parse_event(event: &str) -> EventRecord {
         .unwrap_or(0);
     let level = element_text(event, "Level").and_then(|level| level.trim().parse().ok());
     let time_created = start_tag(event, "TimeCreated").and_then(|tag| attribute(tag, "SystemTime"));
+    let activity_id = start_tag(event, "Correlation")
+        .and_then(|tag| attribute(tag, "ActivityID"))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
 
     let mut data = Vec::new();
     if let Some(section) = element_text(event, "EventData") {
@@ -263,34 +312,43 @@ fn parse_event(event: &str) -> EventRecord {
         event_id,
         level,
         time_created,
+        activity_id,
         data,
     }
 }
 
-/// Where the element `name` starts — `<name` followed by a space, `>` or `/`,
+pub(crate) fn is_tag_boundary(c: char) -> bool {
+    matches!(c, ' ' | '>' | '/' | '\t' | '\r' | '\n')
+}
+
+/// Where the element `name` starts — `<name` followed by a tag boundary,
 /// so `<Data` does not match `<DataItem`.
-fn find_element(text: &str, name: &str) -> Option<usize> {
+pub(crate) fn find_element(text: &str, name: &str) -> Option<usize> {
     let open = format!("<{name}");
     let mut from = 0;
     while let Some(at) = text[from..].find(&open) {
         let start = from + at;
-        match text[start + open.len()..].chars().next() {
-            Some(' ' | '>' | '/' | '\t' | '\r' | '\n') => return Some(start),
-            _ => from = start + open.len(),
+        if text[start + open.len()..]
+            .chars()
+            .next()
+            .is_some_and(is_tag_boundary)
+        {
+            return Some(start);
         }
+        from = start + open.len();
     }
     None
 }
 
 /// The start tag of the first `name` element, without its closing `>`.
-fn start_tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn start_tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let start = find_element(text, name)?;
     let tag = &text[start..];
     Some(&tag[..tag.find('>')?])
 }
 
 /// The raw text between the first `<name ...>` and its `</name>`.
-fn element_text<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn element_text<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let element = &text[find_element(text, name)?..];
     let tag_end = element.find('>')?;
     if element[..tag_end].ends_with('/') {
@@ -301,14 +359,22 @@ fn element_text<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&content[..end])
 }
 
-/// An attribute value, in either quote style.
-fn attribute(tag: &str, name: &str) -> Option<String> {
+/// An attribute value preceded by whitespace, in either quote style.
+pub(crate) fn attribute(tag: &str, name: &str) -> Option<String> {
     for quote in ['\'', '"'] {
-        let key = format!(" {name}={quote}");
-        if let Some(at) = tag.find(&key) {
-            let value = &tag[at + key.len()..];
-            let end = value.find(quote)?;
-            return Some(unescape(&value[..end]));
+        let (pattern, mut from) = (format!("{name}={quote}"), 0);
+        while let Some(rel) = tag[from..].find(&pattern) {
+            let at = from + rel;
+            if at > 0
+                && tag[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace)
+            {
+                let value = &tag[at + pattern.len()..];
+                return Some(unescape(&value[..value.find(quote)?]));
+            }
+            from = at + pattern.len();
         }
     }
     None
@@ -430,12 +496,13 @@ mod tests {
 
     #[test]
     fn empty_and_self_closing_data_and_entities() {
-        let xml = "<Event xmlns='x'><System><Provider Name='A &amp; B'/><EventID>7</EventID></System>\
+        let xml = "<Event xmlns='x'><System><Provider\tName='A &amp; B'/><EventID>7</EventID><Correlation\nActivityID=\"{1234}\"/></System>\
                    <EventData><Data Name='Empty'/><Data Name='Text'>a &lt;b&gt;</Data><Data>anon</Data></EventData></Event>";
         let events = parse_events(xml);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].provider, "A & B");
         assert_eq!(events[0].level, None);
+        assert_eq!(events[0].activity_id.as_deref(), Some("{1234}"));
         assert_eq!(events[0].data("Empty"), Some(""));
         assert_eq!(events[0].data("Text"), Some("a <b>"));
         assert_eq!(events[0].data(""), Some("anon"));
@@ -452,6 +519,14 @@ mod tests {
         assert!(args.contains(&"/f:xml".to_string()));
         assert!(args.contains(&"/c:5".to_string()));
         assert!(!args.iter().any(|a| a.contains("AutoGeneratedDate")));
+        assert_eq!(
+            log_query("Application", "EventID=1000", 1000, 2)[..3],
+            [
+                "qe",
+                "Application",
+                "/q:*[System[EventID=1000 and TimeCreated[timediff(@SystemTime) <= 1000]]]"
+            ]
+        );
     }
 
     #[test]

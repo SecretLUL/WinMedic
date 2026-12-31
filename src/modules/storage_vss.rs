@@ -6,7 +6,7 @@ use crate::engine::issue::{
 use crate::modules::Repaired;
 use crate::utils::cmd::{CmdOutput, CommandRunner};
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::event_xml::{EventRecord, read_events, system_log_query};
+use crate::utils::event_xml::{EventRecord, query_events_traced, system_log_query};
 use crate::utils::fs_stats::format_bytes;
 use std::sync::Arc;
 use std::time::Duration;
@@ -558,9 +558,8 @@ pub async fn scan_vss_shadow_storage(
             return res;
         }
     };
-    let q = volsnap_event_36_query();
-    let refs: Vec<&str> = q.iter().map(String::as_str).collect();
-    let evs = read_events(dbg.run(r, "wevtutil.exe", &refs, WEVTUTIL_TIMEOUT).await)
+    let evs = query_events_traced(dbg, r, &volsnap_event_36_query(), WEVTUTIL_TIMEOUT)
+        .await
         .unwrap_or_else(|_| {
             res.not_checked.push(NOT_CHECKED_VOLSNAP_EVENTS.into());
             Vec::new()

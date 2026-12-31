@@ -438,12 +438,7 @@ pub(crate) async fn scan(
         }
     };
     let args = event_xml::event_query("System", TPM_WMI_FILTER, TPM_WMI_MAX_EVENTS);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ev_res = event_xml::read_events(
-        runner
-            .run("wevtutil.exe", &refs, Duration::from_secs(15))
-            .await,
-    );
+    let ev_res = event_xml::query_events(runner, &args, Duration::from_secs(15)).await;
     let events = ev_res
         .as_ref()
         .map_or_else(|_| vec![], |r| extract_tpm_wmi_events(r));

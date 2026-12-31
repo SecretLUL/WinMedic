@@ -5,7 +5,7 @@ use crate::modules::{
 };
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::event_xml::{
-    DEFENDER_SIGNATURES, EventRecord, STORE_SERVICE, WU_PROVIDER, logged_at, read_events,
+    DEFENDER_SIGNATURES, EventRecord, STORE_SERVICE, WU_PROVIDER, logged_at, query_events,
     system_log_query,
 };
 use crate::utils::fs_stats::{dir_stats_recursive, format_bytes, measure_dirs};
@@ -637,13 +637,13 @@ impl DiagnosticModule for WindowsUpdatesModule {
             Some("Reading Windows Update's install events (19 and 20)..."),
         )
         .await;
-        let query = install_events_query();
-        let args: Vec<&str> = query.iter().map(String::as_str).collect();
-        match read_events(
-            self.runner
-                .run("wevtutil.exe", &args, Duration::from_secs(15))
-                .await,
-        ) {
+        match query_events(
+            &*self.runner,
+            &install_events_query(),
+            Duration::from_secs(15),
+        )
+        .await
+        {
             Ok(events) => {
                 let failed = failing_updates(&events);
                 if failed.is_empty() {

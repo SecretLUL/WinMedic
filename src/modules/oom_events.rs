@@ -1,8 +1,13 @@
 //! Out-of-commit diagnostics from Resource-Exhaustion-Detector Event 2004.
 
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
-use crate::utils::cmd::{CmdOutput, CommandRunner};
-use crate::utils::event_xml::{system_log_query, unescape};
+#[cfg(test)]
+use crate::utils::cmd::CmdOutput;
+use crate::utils::cmd::CommandRunner;
+use crate::utils::event_xml::{
+    attribute, element_text, find_element, is_tag_boundary, query_xml, start_tag, system_log_query,
+    unescape,
+};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -76,20 +81,13 @@ pub(crate) fn oom_events_query() -> Vec<String> {
     system_log_query(&filter, OOM_LOOKBACK_DAYS * 86_400_000, OOM_EVENT_LIMIT)
 }
 
+#[cfg(test)]
 pub(crate) fn read_oom_events(
-    output: Result<CmdOutput, crate::utils::error::OpError>,
+    output: Result<crate::utils::cmd::CmdOutput, crate::utils::error::OpError>,
 ) -> Result<Vec<OomEvent>, String> {
-    let out = output.map_err(|e| format!("wevtutil could not be run: {e}"))?;
-    if !out.success {
-        let code = out
-            .exit_code
-            .map_or_else(|| "none".into(), |c| c.to_string());
-        let line = out.error_detail().lines().next().unwrap_or("");
-        return Err(format!(
-            "wevtutil refused the event log query (exit code {code}): {line}"
-        ));
-    }
-    Ok(parse_oom_events(&out.stdout))
+    Ok(parse_oom_events(&crate::utils::event_xml::read_xml_output(
+        output,
+    )?))
 }
 
 pub(crate) fn parse_oom_events(xml: &str) -> Vec<OomEvent> {
@@ -298,13 +296,8 @@ pub(crate) async fn oom_findings(
     runner: &dyn CommandRunner,
     module_id: &str,
 ) -> Result<Vec<Issue>, String> {
-    let query = oom_events_query();
-    let args: Vec<&str> = query.iter().map(String::as_str).collect();
-    let events = read_oom_events(
-        runner
-            .run("wevtutil.exe", &args, Duration::from_secs(15))
-            .await,
-    )?;
+    let xml = query_xml(runner, &oom_events_query(), Duration::from_secs(15)).await?;
+    let events = parse_oom_events(&xml);
     Ok(oom_finding(module_id, &events).into_iter().collect())
 }
 
@@ -519,62 +512,6 @@ fn truncate_chars(text: &str, max: usize) -> String {
             text.chars().take(max.saturating_sub(3)).collect::<String>()
         )
     }
-}
-
-fn is_tag_boundary(c: char) -> bool {
-    matches!(c, ' ' | '>' | '/' | '\t' | '\r' | '\n')
-}
-
-/// Finds `<name` with a tag boundary so `<System` does not match `<SystemInfo>`.
-fn find_element(text: &str, name: &str) -> Option<usize> {
-    let (open, mut from) = (format!("<{name}"), 0);
-    while let Some(at) = text[from..].find(&open) {
-        let start = from + at;
-        if text[start + open.len()..]
-            .chars()
-            .next()
-            .is_some_and(is_tag_boundary)
-        {
-            return Some(start);
-        }
-        from = start + open.len();
-    }
-    None
-}
-
-fn start_tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let tag = &text[find_element(text, name)?..];
-    Some(&tag[..tag.find('>')?])
-}
-
-fn element_text<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let elem = &text[find_element(text, name)?..];
-    let tag_end = elem.find('>')?;
-    if elem[..tag_end].ends_with('/') {
-        return Some("");
-    }
-    let content = &elem[tag_end + 1..];
-    Some(&content[..content.find(&format!("</{name}>"))?])
-}
-
-fn attribute(tag: &str, name: &str) -> Option<String> {
-    for quote in ['\'', '"'] {
-        let (pattern, mut from) = (format!("{name}={quote}"), 0);
-        while let Some(rel) = tag[from..].find(&pattern) {
-            let at = from + rel;
-            if at > 0
-                && tag[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace)
-            {
-                let value = &tag[at + pattern.len()..];
-                return Some(unescape(&value[..value.find(quote)?]));
-            }
-            from = at + pattern.len();
-        }
-    }
-    None
 }
 
 #[cfg(test)]

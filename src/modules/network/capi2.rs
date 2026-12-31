@@ -3,7 +3,7 @@
 use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
-use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
+use crate::utils::event_xml::{EventRecord, log_query, logged_at, query_events};
 use crate::utils::service::{
     self, RestartOutcome, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
 };
@@ -29,11 +29,12 @@ pub const SERVICE_CACHE_SIDS: [(&str, &str); 3] = [
 const SKIP_MSG: &str = "Skipped: refreshing CAPI2 cache requires restarting cryptsvc. Enable 'Restart services automatically' or run certutil manually.";
 
 pub fn capi2_events_query() -> Vec<String> {
-    event_query(
+    log_query(
         "Application",
         &format!(
-            "Provider[@Name='{CAPI2_PROVIDER}'] and (EventID={CAPI2_CTL_EVENT_ID} or EventID=4098 or EventID=4111) and TimeCreated[timediff(@SystemTime) <= {LOOKBACK_MS}]"
+            "Provider[@Name='{CAPI2_PROVIDER}'] and (EventID={CAPI2_CTL_EVENT_ID} or EventID=4098 or EventID=4111)"
         ),
+        LOOKBACK_MS,
         200,
     )
 }
@@ -93,13 +94,8 @@ pub(crate) async fn scan_capi2(
     auto_restart: bool,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {
-    let q = capi2_events_query();
-    let args: Vec<&str> = q.iter().map(String::as_str).collect();
-    let Ok(events) = read_events(
-        runner
-            .run("wevtutil.exe", &args, Duration::from_secs(15))
-            .await,
-    ) else {
+    let Ok(events) = query_events(runner, &capi2_events_query(), Duration::from_secs(15)).await
+    else {
         not_checked.push(NOT_CHECKED);
         return Vec::new();
     };

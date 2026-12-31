@@ -6,7 +6,7 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{
-    EventRecord, logged_at, parse_events, read_events, system_log_query,
+    EventRecord, logged_at, parse_events, query_events_traced, system_log_query,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,11 +84,7 @@ impl WheaLoggerModule {
             u64::from(self.window_hours()) * 3_600_000,
             WHEA_EVENT_LIMIT,
         );
-        let args: Vec<&str> = q.iter().map(String::as_str).collect();
-        read_events(
-            dbg.run(&self.runner, "wevtutil.exe", &args, Duration::from_secs(15))
-                .await,
-        )
+        query_events_traced(dbg, &self.runner, &q, Duration::from_secs(15)).await
     }
 
     /// Re-query fatal/CPU/memory events when high-frequency Event 17 fills the first page.
