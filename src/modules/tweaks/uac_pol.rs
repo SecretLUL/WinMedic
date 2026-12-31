@@ -4,10 +4,15 @@ use crate::engine::issue::{BY_HAND, Issue, RepairPhase, RiskScore, Severity};
 use crate::modules::registry_startup::{
     CandidateParseConfig, all_candidates_missing, parse_command_candidates,
 };
+pub use crate::modules::tweaks::policies::PREG_HEADER;
+pub use crate::modules::windows_rules::policies::{
+    ENABLE_LUA_VALUE, HKLM_SYSTEM_POLICY_KEY as UAC_POLICY_KEY, UAC_DISABLED_ID, UAC_DISABLED_RULE,
+};
+use crate::modules::windows_rules::{RuleTarget, evaluate_reg_rule, fix_reg_rule};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted};
-use crate::utils::registry::{BackupSpec, RegData, RegView, RegistryStore, SafeRegistry};
+use crate::utils::registry::{RegistryStore, SafeRegistry};
 use crate::utils::system_info::on_fixed_drive;
 use serde::Deserialize;
 use std::io::Read;
@@ -15,13 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const UAC_DISABLED_ID: &str = "tweak_uac_disabled";
 pub const POL_MACHINE_CORRUPT_ID: &str = "tweak_pol_machine_corrupt";
 pub const POL_USER_CORRUPT_ID: &str = "tweak_pol_user_corrupt";
 pub const ORPHANED_AV_ID: &str = "tweak_orphaned_av_registration";
-pub const UAC_POLICY_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-pub const ENABLE_LUA_VALUE: &str = "EnableLUA";
-pub const PREG_HEADER: &[u8; 8] = b"PReg\x01\x00\x00\x00";
 pub const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 pub const MAX_POL_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 pub const UAC_NOT_CHECKED: &str = "User Account Control (UAC) status was not checked: EnableLUA could not be read from the registry.";
@@ -460,39 +461,10 @@ pub(crate) async fn scan(
 ) -> Vec<Issue> {
     let mut issues = Vec::new();
     if let Some(reg) = &seams.uac_registry {
-        match SafeRegistry::new(Arc::clone(reg))
-            .read_dword(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64)
-            .await
-        {
-            Ok(Some(0)) => {
-                let mut steps = Vec::new();
-                if cfg.auto_backup_registry {
-                    steps.push(format!(
-                        "Back up {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} in {}",
-                        paths.backup_dir.display()
-                    ));
-                }
-                steps.extend([
-                    format!("Set {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} = 1"),
-                    "Read EnableLUA back to verify".into(),
-                    "Restart Windows".into(),
-                ]);
-                let mut i = super::tweak_issue(
-                    UAC_DISABLED_ID,
-                    "User Account Control (UAC) is disabled",
-                    Severity::Critical,
-                    RiskScore::High,
-                    "EnableLUA is 0, removing the elevation boundary and breaking Store apps.",
-                    format!("{UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} = 0x0"),
-                    "Back up EnableLUA, restore it to 1, and restart Windows",
-                    steps,
-                )
-                .with_requires_reboot(true)
-                .with_repair_phase(RepairPhase::PoliciesAndServices);
-                i.is_selected = false;
-                issues.push(i);
-            }
-            Ok(_) => {}
+        let safe = SafeRegistry::new(Arc::clone(reg));
+        match evaluate_reg_rule(&RuleTarget::Online(&safe), &UAC_DISABLED_RULE).await {
+            Ok(Some(h)) => issues.push(h.to_issue(super::MODULE_ID, cfg.auto_backup_registry)),
+            Ok(None) => {}
             Err(_) => nc.push(UAC_NOT_CHECKED),
         }
     }
@@ -595,33 +567,20 @@ pub(crate) async fn fix(
             let safe = SafeRegistry::new(Arc::clone(reg))
                 .with_backup_dir(paths.backup_dir.clone())
                 .with_auto_backup(cfg.auto_backup_registry);
-            if safe
-                .read_dword(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64)
-                .await
-                .map_err(|e| e.to_string())?
-                != Some(0)
-            {
-                return Ok("UAC is already enabled - nothing to change.".into());
-            }
-            let rec = safe
-                .set_value_verified(
-                    UAC_POLICY_KEY,
-                    ENABLE_LUA_VALUE,
-                    &RegData::Dword(1),
-                    RegView::Wow64_64,
-                    Some(BackupSpec::value(
-                        UAC_POLICY_KEY,
-                        ENABLE_LUA_VALUE,
-                        RegView::Wow64_64,
-                        "Before re-enabling UAC",
-                    )),
+            let changed = fix_reg_rule(
+                &RuleTarget::Online(&safe),
+                &UAC_DISABLED_RULE,
+                "Before re-enabling UAC",
+            )
+            .await?;
+            Ok(if changed.is_empty() {
+                "UAC is already enabled - nothing to change.".into()
+            } else {
+                format!(
+                    "Re-enabled UAC.{} Restart Windows.",
+                    super::backup_note(safe.auto_backup(), " A registry backup was taken first.")
                 )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(format!(
-                "Re-enabled UAC.{} Restart Windows.",
-                rec.map_or(String::new(), |r| format!(" Backup: {}.", r.file_path))
-            ))
+            })
         }
         POL_MACHINE_CORRUPT_ID | POL_USER_CORRUPT_ID => {
             let scope = if id == POL_MACHINE_CORRUPT_ID {

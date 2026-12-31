@@ -72,6 +72,7 @@ const NCSI_RULE: RegRule = RegRule {
         root: RegRoot::HklmSystemCcs,
         subkey: r"Services\NlaSvc\Parameters\Internet",
         value: NCSI_ACTIVE_PROBING_VALUE,
+        view: RegView::Default,
         fault: RegCondition::DwordEq(0),
         fix: RegFix::SetDword(1),
     }],

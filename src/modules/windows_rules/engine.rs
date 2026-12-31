@@ -52,6 +52,7 @@ pub struct RegCheck {
     pub root: RegRoot,
     pub subkey: &'static str,
     pub value: &'static str,
+    pub view: RegView,
     pub fault: RegCondition,
     pub fix: RegFix,
 }
@@ -100,10 +101,15 @@ impl<'a> RuleTarget<'a> {
         };
         Some((resolved, display))
     }
-    pub async fn read_value(&self, key: &str, name: &str) -> Result<Option<RegValue>, String> {
+    pub async fn read_value(
+        &self,
+        key: &str,
+        name: &str,
+        view: RegView,
+    ) -> Result<Option<RegValue>, String> {
         match self {
             Self::Online(r) | Self::OfflineStore(r, _, _) => r
-                .read_value(key, name, RegView::Default)
+                .read_value(key, name, view)
                 .await
                 .map_err(|e| e.to_string()),
             Self::OfflineHive(runner, _, _) => registry::query_value(*runner, key, name).await,
@@ -236,7 +242,7 @@ pub async fn evaluate_reg_rule<'a>(
         let Some((k, disp)) = target.key_paths(c.root, c.subkey) else {
             continue;
         };
-        let val = target.read_value(&k, c.value).await?;
+        let val = target.read_value(&k, c.value, c.view).await?;
         if c.fault.matches(val.as_ref()) {
             matched.push(MatchedReg(c, k, disp, val));
         }
@@ -269,22 +275,22 @@ pub async fn fix_reg_rule(
     let Some(hit) = evaluate_reg_rule(target, rule).await? else {
         return Ok(Vec::new());
     };
-    let (mut backups, mut seen, vd) = (Vec::new(), BTreeSet::new(), RegView::Default);
+    let (mut backups, mut seen) = (Vec::new(), BTreeSet::new());
     let (mut dels, mut sets, mut values) = (Vec::new(), Vec::new(), Vec::new());
     for m in &hit.matched {
-        let (k, v) = (&m.1, m.0.value);
+        let (k, v, view) = (&m.1, m.0.value, m.0.view);
         match m.0.fix {
             RegFix::AdviceOnly => continue,
-            RegFix::DeleteValue => dels.push(DeleteValueOp::new(k, v, vd)),
-            RegFix::SetDword(n) => sets.push(SetValueOp::named(k, v, RegData::Dword(n), vd)),
-            RegFix::SetSz(s) => sets.push(SetValueOp::named(k, v, RegData::Sz(s.into()), vd)),
+            RegFix::DeleteValue => dels.push(DeleteValueOp::new(k, v, view)),
+            RegFix::SetDword(n) => sets.push(SetValueOp::named(k, v, RegData::Dword(n), view)),
+            RegFix::SetSz(s) => sets.push(SetValueOp::named(k, v, RegData::Sz(s.into()), view)),
         }
         values.push(v);
         if seen.insert(backup_lbl(rule.backup_value, k, v).to_ascii_lowercase()) {
             backups.push(if rule.backup_value {
-                BackupSpec::value(k, v, vd, backup_desc)
+                BackupSpec::value(k, v, view, backup_desc)
             } else {
-                BackupSpec::key(k, vd, backup_desc)
+                BackupSpec::key(k, view, backup_desc)
             });
         }
     }
@@ -334,7 +340,10 @@ pub async fn evaluate_service_rule(
             else {
                 return Ok(false);
             };
-            Ok(reg.read_value(&k, "Start").await?.and_then(|v| v.number())
+            Ok(reg
+                .read_value(&k, "Start", RegView::Default)
+                .await?
+                .and_then(|v| v.number())
                 == Some(u64::from(SERVICE_DISABLED)))
         }
     }

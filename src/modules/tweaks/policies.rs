@@ -58,10 +58,7 @@ async fn query_compound_hits(safe: &SafeRegistry) -> Result<Vec<PolicyHit>, Stri
             .flatten()
             .map(|v| v.data)
     };
-    let mut hits: Vec<_> = policy_hits(&wu, &store, edition.as_deref())
-        .into_iter()
-        .filter(|h| matches!(h.id, "tweak_policy_wsus" | "tweak_policy_store_off"))
-        .collect();
+    let mut hits = policy_hits(&wu, &store, edition.as_deref());
     hits.extend(defender_policy_hit(&def));
     Ok(hits)
 }
@@ -349,7 +346,7 @@ pub(super) fn policy_benefit(issue_id: &str) -> Option<RepairBenefit> {
         })
 }
 
-const PREG_HEADER: &[u8; 8] = b"PReg\x01\x00\x00\x00";
+pub const PREG_HEADER: &[u8; 8] = b"PReg\x01\x00\x00\x00";
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
 const REG_DWORD: u32 = 4;

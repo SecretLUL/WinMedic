@@ -1,6 +1,6 @@
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
-use crate::utils::registry::{InMemoryRegistryStore, RegView};
+use crate::utils::registry::{InMemoryRegistryStore, RegData, RegView};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
 use std::collections::HashMap;
@@ -91,6 +91,12 @@ async fn uac_pol_and_orphaned_av_contracts() {
         };
         let i = scan(&m, &cfg, &p, &|_| DRIVE_FIXED, &seams, &nc).await;
         assert!(!i.is_empty() == flag && !nc.notes().is_empty() == note);
+        if flag {
+            assert_eq!(
+                (i[0].requires_reboot, i[0].is_selected, i[0].repair_phase),
+                (true, false, Some(RepairPhase::PoliciesAndServices))
+            );
+        }
     }
     let reg = uac_s(Some(0));
     let seams = UacPolSeams {
