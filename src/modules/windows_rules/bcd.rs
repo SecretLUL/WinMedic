@@ -1,6 +1,7 @@
 //! Shared Boot Configuration Data (BCD) parsing and trap evaluation rules for
 //! both online `{current}` and offline WinRE `{default}` boot entries.
 
+use crate::utils::cmd::{parse_ps_json, ps_vec_or_one};
 use serde::Deserialize;
 
 // Official Microsoft `BcdElementType` values (`BcdLibraryElementTypes` = 0x1...,
@@ -199,14 +200,32 @@ pub fn evaluate_bcd(state: &BcdState, mode: BcdEvalMode) -> Vec<BcdTrap> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BcdInt {
+    U64(u64),
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl BcdInt {
+    fn parse(&self) -> Option<u64> {
+        match self {
+            Self::U64(n) => Some(*n),
+            Self::Str(s) => parse_bcd_integer(s),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct RawBcdResponse {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     logical_cpus: Option<u64>,
-    #[serde(default)]
-    elements: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    elements: Vec<RawBcdElement>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,17 +233,9 @@ struct RawBcdElement {
     #[serde(rename = "type")]
     element_type: u32,
     #[serde(default)]
-    integer: Option<serde_json::Value>,
+    integer: Option<BcdInt>,
     #[serde(default)]
     boolean: Option<bool>,
-}
-
-fn parse_u64_value(val: &serde_json::Value) -> Option<u64> {
-    match val {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => parse_bcd_integer(s),
-        _ => None,
-    }
 }
 
 /// Parse a decimal or `0x`-prefixed hexadecimal BCD integer.
@@ -251,48 +262,28 @@ fn safeboot_mode_label(code: u64) -> String {
 
 /// Parse the JSON emitted by the WMI `ROOT\WMI` `BcdStore` query.
 pub fn parse_bcd_wmi_json(stdout: &str) -> Result<BcdState, String> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Err("BcdStore WMI query returned empty output".to_string());
-    }
-    let resp: RawBcdResponse =
-        serde_json::from_str(trimmed).map_err(|e| format!("Could not parse BcdStore JSON: {e}"))?;
+    let resp: RawBcdResponse = parse_ps_json(stdout)?;
     if !resp.ok {
         return Err(resp
             .error
             .unwrap_or_else(|| "BcdStore WMI query failed".to_string()));
     }
 
-    let raw_elements: Vec<RawBcdElement> = match resp.elements {
-        serde_json::Value::Null => Vec::new(),
-        serde_json::Value::Array(arr) => serde_json::from_value(serde_json::Value::Array(arr))
-            .map_err(|e| format!("Invalid BcdStore elements array: {e}"))?,
-        obj @ serde_json::Value::Object(_) => {
-            vec![
-                serde_json::from_value(obj)
-                    .map_err(|e| format!("Invalid BcdStore element object: {e}"))?,
-            ]
-        }
-        other => {
-            return Err(format!("Unexpected BcdStore elements payload: {other}"));
-        }
-    };
-
     let mut state = BcdState {
         logical_cpus: resp.logical_cpus.unwrap_or(0),
         ..Default::default()
     };
 
-    for el in raw_elements {
+    for el in resp.elements {
         match el.element_type {
             BCD_TYPE_NUMPROC => {
-                state.numproc = el.integer.as_ref().and_then(parse_u64_value);
+                state.numproc = el.integer.as_ref().and_then(BcdInt::parse);
             }
             BCD_TYPE_TRUNCATE_MEMORY => {
-                state.truncatememory = el.integer.as_ref().and_then(parse_u64_value);
+                state.truncatememory = el.integer.as_ref().and_then(BcdInt::parse);
             }
             BCD_TYPE_REMOVE_MEMORY => {
-                state.removememory = el.integer.as_ref().and_then(parse_u64_value);
+                state.removememory = el.integer.as_ref().and_then(BcdInt::parse);
             }
             BCD_TYPE_USE_PLATFORM_CLOCK => {
                 state.useplatformclock = el.boolean;
@@ -301,7 +292,7 @@ pub fn parse_bcd_wmi_json(stdout: &str) -> Result<BcdState, String> {
                 state.safeboot = el
                     .integer
                     .as_ref()
-                    .and_then(parse_u64_value)
+                    .and_then(BcdInt::parse)
                     .map(safeboot_mode_label);
             }
             BCD_TYPE_TEST_SIGNING => {
@@ -311,7 +302,7 @@ pub fn parse_bcd_wmi_json(stdout: &str) -> Result<BcdState, String> {
                 state.nointegritychecks = el.boolean;
             }
             BCD_TYPE_HYPERVISOR_LAUNCH_TYPE => {
-                state.hypervisorlaunchtype = match el.integer.as_ref().and_then(parse_u64_value) {
+                state.hypervisorlaunchtype = match el.integer.as_ref().and_then(BcdInt::parse) {
                     Some(0) => HypervisorLaunchType::Off,
                     Some(1) => HypervisorLaunchType::Auto,
                     _ => HypervisorLaunchType::Unknown,
@@ -328,7 +319,7 @@ pub fn parse_bcd_wmi_json(stdout: &str) -> Result<BcdState, String> {
 /// response so the `bcdedit` fallback can still use `Win32_Processor` hardware
 /// thread count when `root/cimv2` succeeded even though `root/wmi` failed.
 pub fn parse_bcd_wmi_fallback_cpus(stdout: &str) -> u64 {
-    serde_json::from_str::<RawBcdResponse>(stdout.trim())
+    parse_ps_json::<RawBcdResponse>(stdout)
         .ok()
         .and_then(|resp| resp.logical_cpus)
         .unwrap_or(0)

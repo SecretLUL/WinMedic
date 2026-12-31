@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{BY_HAND, Issue, Severity};
 use crate::modules::storage::storage_advice;
-use crate::utils::cmd::{CommandRunner, parse_ps_json};
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::debug_log::DebugTrace;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -62,7 +62,7 @@ pub(crate) struct ReliabilitySnapshot {
     pub(crate) hresult: String,
     #[serde(default)]
     pub(crate) error: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub(crate) disks: Vec<DiskReliability>,
 }
 
@@ -107,7 +107,7 @@ pub(crate) struct BitLockerSnapshot {
     pub(crate) hresult: String,
     #[serde(default)]
     pub(crate) error: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub(crate) volumes: Vec<BitLockerVolume>,
 }
 
@@ -127,6 +127,7 @@ pub(crate) struct BitLockerVolume {
     pub(crate) protection_status: Option<u32>,
     #[serde(default = "default_true")]
     pub(crate) protectors_ok: bool,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub(crate) protector_types: Vec<u32>,
 }
 

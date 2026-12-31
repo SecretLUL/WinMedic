@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::Unchecked;
-use crate::utils::cmd::{CommandRunner, ps_single_quoted};
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_single_quoted};
 use crate::utils::event_xml::{self, EventRecord};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -468,52 +468,38 @@ $results = foreach ($t in $targets) {{
     )
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawEnrich {
-    #[serde(default)]
-    file: String,
-    #[serde(default)]
-    vendor: String,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    service: String,
-    #[serde(default)]
-    inf: String,
-    #[serde(default)]
+    file: Option<String>,
+    vendor: Option<String>,
+    version: Option<String>,
+    service: Option<String>,
+    inf: Option<String>,
     file_exists: Option<bool>,
-    #[serde(default)]
     last_write_utc: Option<String>,
 }
 
 pub fn apply_enrichment_json(drivers: &mut [HvciBlockerDriver], json: &str) -> Result<(), String> {
-    let t = json.trim();
-    if t.is_empty() {
-        return Ok(());
-    }
-    let e = |e| format!("Could not parse driver enrichment JSON: {e}");
-    let items: Vec<RawEnrich> = if t.starts_with('[') {
-        serde_json::from_str(t).map_err(e)?
-    } else if t.starts_with('{') {
-        vec![serde_json::from_str(t).map_err(e)?]
-    } else {
-        return Err("Unexpected driver enrichment payload".into());
-    };
+    let items: Vec<RawEnrich> = parse_ps_json(json)?;
     for it in items {
+        let file = it.file.as_deref().unwrap_or_default().trim();
         let Some(d) = drivers
             .iter_mut()
-            .find(|d| d.filename.eq_ignore_ascii_case(it.file.trim()))
+            .find(|d| d.filename.eq_ignore_ascii_case(file))
         else {
             continue;
         };
         for (dst, src) in [
-            (&mut d.vendor, &it.vendor),
-            (&mut d.driver_version, &it.version),
-            (&mut d.service_name, &it.service),
-            (&mut d.package_inf, &it.inf),
+            (&mut d.vendor, it.vendor.as_deref()),
+            (&mut d.driver_version, it.version.as_deref()),
+            (&mut d.service_name, it.service.as_deref()),
+            (&mut d.package_inf, it.inf.as_deref()),
         ] {
-            if dst.is_none() && !src.trim().is_empty() {
-                *dst = Some(src.trim().into());
+            if dst.is_none()
+                && let Some(val) = src.map(str::trim).filter(|s| !s.is_empty())
+            {
+                *dst = Some(val.into());
             }
         }
         d.file_exists = it.file_exists.or(d.file_exists);

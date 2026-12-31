@@ -5,7 +5,7 @@ pub use crate::modules::windows_rules::bcd::{
     BCD_TYPE_HYPERVISOR_LAUNCH_TYPE, BcdState, HypervisorLaunchType,
 };
 use crate::modules::{ModuleConfig, Unchecked, dism_finished};
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
@@ -30,8 +30,8 @@ const VIRTUALIZATION_FEATURES_SCRIPT: &str = r#"try {
 #[derive(Debug, Deserialize)]
 struct RawFeats {
     ok: bool,
-    #[serde(default)]
-    enabled: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    enabled: Vec<String>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -53,27 +53,13 @@ fn norm_features(raw: Vec<String>) -> Vec<String> {
 }
 
 pub fn parse_virtualization_features_json(stdout: &str) -> Result<Vec<String>, String> {
-    let t = stdout.trim();
-    if t.is_empty() {
-        return Err("Win32_OptionalFeature query returned empty output".into());
-    }
-    let r: RawFeats = serde_json::from_str(t)
-        .map_err(|e| format!("Could not parse optional features JSON: {e}"))?;
+    let r: RawFeats = parse_ps_json(stdout)?;
     if !r.ok {
         return Err(r
             .error
             .unwrap_or_else(|| "Win32_OptionalFeature query failed".into()));
     }
-    let names = match r.enabled {
-        serde_json::Value::Null => vec![],
-        serde_json::Value::String(s) => vec![s],
-        serde_json::Value::Array(a) => a
-            .into_iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        other => return Err(format!("Unexpected enabled features payload: {other}")),
-    };
-    Ok(norm_features(names))
+    Ok(norm_features(r.enabled))
 }
 
 pub fn parse_dism_features_table(stdout: &str) -> Result<Vec<String>, String> {

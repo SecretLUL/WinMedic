@@ -1,7 +1,7 @@
 use super::policies::{PolicyHit, is_on};
 use crate::engine::issue::{Issue, RiskScore, Severity};
 use crate::modules::Unchecked;
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::registry::{RegKeyValues, RegView, SafeRegistry, expand_hive};
 use serde::Deserialize;
 use std::time::Duration;
@@ -225,22 +225,19 @@ struct RawDefenderExclusions {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    paths: serde_json::Value,
-    #[serde(default)]
-    extensions: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    paths: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    extensions: Vec<Option<String>>,
 }
 
-fn json_string_list(val: &serde_json::Value) -> Vec<String> {
-    match val {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .map(ToString::to_string)
-            .collect(),
-        serde_json::Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
-        _ => Vec::new(),
-    }
+fn clean_list(items: Vec<Option<String>>) -> Vec<String> {
+    items
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn looks_like_unprivileged_placeholder(item: &str) -> bool {
@@ -250,19 +247,14 @@ fn looks_like_unprivileged_placeholder(item: &str) -> bool {
 }
 
 pub fn parse_defender_exclusions_json(stdout: &str) -> Result<DefenderExclusions, String> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Err("Defender exclusions query returned empty output".to_string());
-    }
-    let resp: RawDefenderExclusions = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Could not parse Defender exclusions JSON: {e}"))?;
+    let resp: RawDefenderExclusions = parse_ps_json(stdout)?;
     if !resp.ok {
         return Err(resp
             .error
             .unwrap_or_else(|| "Defender exclusions query failed".to_string()));
     }
-    let paths = json_string_list(&resp.paths);
-    let extensions = json_string_list(&resp.extensions);
+    let paths = clean_list(resp.paths);
+    let extensions = clean_list(resp.extensions);
     if paths
         .iter()
         .chain(&extensions)
