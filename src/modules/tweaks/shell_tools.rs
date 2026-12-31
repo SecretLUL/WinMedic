@@ -8,7 +8,7 @@ use crate::modules::registry_startup::{
 use crate::modules::windows_rules::expand_system_root;
 pub use crate::modules::windows_rules::policies::{
     POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
-    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, tool_and_privacy_policy_hits,
+    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID,
 };
 pub(super) use crate::modules::windows_rules::winlogon::WINLOGON_KEY;
 use crate::modules::windows_rules::winlogon::{

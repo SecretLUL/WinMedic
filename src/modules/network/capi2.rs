@@ -3,10 +3,8 @@
 use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
-use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
-use crate::utils::service::{
-    self, RestartOutcome, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
-};
+use crate::utils::event_xml::{EventRecord, log_query, logged_at, query_events};
+use crate::utils::service::{self, RestartOutcome, ScopedStopOutput, ScopedStopPolicy};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,11 +27,12 @@ pub const SERVICE_CACHE_SIDS: [(&str, &str); 3] = [
 const SKIP_MSG: &str = "Skipped: refreshing CAPI2 cache requires restarting cryptsvc. Enable 'Restart services automatically' or run certutil manually.";
 
 pub fn capi2_events_query() -> Vec<String> {
-    event_query(
+    log_query(
         "Application",
         &format!(
-            "Provider[@Name='{CAPI2_PROVIDER}'] and (EventID={CAPI2_CTL_EVENT_ID} or EventID=4098 or EventID=4111) and TimeCreated[timediff(@SystemTime) <= {LOOKBACK_MS}]"
+            "Provider[@Name='{CAPI2_PROVIDER}'] and (EventID={CAPI2_CTL_EVENT_ID} or EventID=4098 or EventID=4111)"
         ),
+        LOOKBACK_MS,
         200,
     )
 }
@@ -93,13 +92,8 @@ pub(crate) async fn scan_capi2(
     auto_restart: bool,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {
-    let q = capi2_events_query();
-    let args: Vec<&str> = q.iter().map(String::as_str).collect();
-    let Ok(events) = read_events(
-        runner
-            .run("wevtutil.exe", &args, Duration::from_secs(15))
-            .await,
-    ) else {
+    let Ok(events) = query_events(runner, &capi2_events_query(), Duration::from_secs(15)).await
+    else {
         not_checked.push(NOT_CHECKED);
         return Vec::new();
     };
@@ -205,13 +199,6 @@ async fn fix_capi2_cache_with_temp_dir(
     auto_restart: bool,
     temp_dir: &Path,
 ) -> Result<String, String> {
-    let note = |r: &RestartOutcome| {
-        r.error_note(
-            "cryptsvc restarted.",
-            "Restart Windows to start cryptsvc.",
-            "Restart Windows if TLS fails.",
-        )
-    };
     let rw = runner.clone();
     let outcome = service::with_stopped_services(
         runner.clone(),
@@ -264,25 +251,15 @@ async fn fix_capi2_cache_with_temp_dir(
     let ScopedStopOutput {
         value: cleared,
         restart,
-    } = match outcome {
-        Ok(o) => o,
-        Err(ScopedStopError::RestartDisallowed) => return Err(SKIP_MSG.into()),
-        Err(ScopedStopError::Disabled(_)) => {
-            return Err(
-                "Cryptographic Services (cryptsvc) is disabled; re-enable it first.".into(),
-            );
-        }
-        Err(ScopedStopError::NotInstalled(_)) => return Err("cryptsvc is not installed.".into()),
-        Err(ScopedStopError::ConfigQueryFailed { error, .. }) => {
-            return Err(format!("Could not query cryptsvc: {error}"));
-        }
-        Err(ScopedStopError::StopFailed { error, restart }) => {
-            return Err(format!("{error}. {}", note(&restart)));
-        }
-        Err(ScopedStopError::WorkFailed { error, restart }) => {
-            return Err(format!("{error}. {}", note(&restart)));
-        }
-    };
+    } = outcome.map_err(|e| {
+        e.format_error(
+            SKIP_MSG,
+            "",
+            "cryptsvc restarted.",
+            "Restart Windows to start cryptsvc.",
+            "Restart Windows if TLS fails.",
+        )
+    })?;
     match restart {
         RestartOutcome::AllRunning => {}
         RestartOutcome::NotRunning(nr) => {

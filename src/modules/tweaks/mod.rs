@@ -52,7 +52,7 @@ pub use services::{WirelessHardware, parse_wireless_hardware};
 pub use shell_tools::{
     IFEO_ID_PREFIX, POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
     POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, WINLOGON_SHELL_ID, ifeo_issue_id,
-    ifeo_key, is_default_winlogon_shell, orphaned_debugger_target, tool_and_privacy_policy_hits,
+    ifeo_key, is_default_winlogon_shell, orphaned_debugger_target,
 };
 
 #[cfg(test)]

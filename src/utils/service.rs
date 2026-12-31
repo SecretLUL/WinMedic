@@ -236,6 +236,36 @@ pub async fn start_type(runner: &dyn CommandRunner, service: &str) -> Result<Opt
         .ok_or_else(|| format!("sc qc '{service}' succeeded but reported no START_TYPE"))
 }
 
+pub async fn config(
+    runner: &dyn CommandRunner,
+    service: &str,
+) -> Result<Option<ServiceConfig>, String> {
+    let Some(stdout) = run_sc_query(runner, "qc", service).await? else {
+        return Ok(None);
+    };
+    parse_config(&stdout)
+        .map(Some)
+        .ok_or_else(|| format!("sc qc '{service}' succeeded but reported no TYPE"))
+}
+
+pub async fn all_statuses(runner: &dyn CommandRunner) -> Result<Vec<ServiceStatus>, String> {
+    let out = runner
+        .run(
+            "sc.exe",
+            &["query", "type=", "service", "state=", "all"],
+            Duration::from_secs(30),
+        )
+        .await?;
+    let statuses = parse_status_list(&out.stdout);
+    if !out.success || statuses.is_empty() {
+        return Err(format!(
+            "sc query listed no services (exit code {:?})",
+            out.exit_code
+        ));
+    }
+    Ok(statuses)
+}
+
 // Large buffer prevents exit 234 (ERROR_MORE_DATA) on services with many dependents.
 const ENUMDEPEND_BUFFER: &str = "65536";
 
@@ -321,6 +351,33 @@ pub enum ScopedStopError<E> {
         error: E,
         restart: RestartOutcome,
     },
+}
+
+impl ScopedStopError<String> {
+    pub fn format_error(
+        self,
+        disallowed: &str,
+        stop_context: &str,
+        restarted_ok: &str,
+        restart_hint: &str,
+        verify_hint: &str,
+    ) -> String {
+        let note = |r: &RestartOutcome| r.error_note(restarted_ok, restart_hint, verify_hint);
+        match self {
+            Self::RestartDisallowed => disallowed.to_string(),
+            Self::NotInstalled(svc) => format!("Service '{svc}' is not installed."),
+            Self::Disabled(svc) => format!("Service '{svc}' is disabled; re-enable it first."),
+            Self::ConfigQueryFailed { error, .. } => error,
+            Self::StopFailed { error, restart } => {
+                if stop_context.is_empty() {
+                    format!("{error}. {}", note(&restart))
+                } else {
+                    format!("{error}, {stop_context}. {}", note(&restart))
+                }
+            }
+            Self::WorkFailed { error, restart } => format!("{error} {}", note(&restart)),
+        }
+    }
 }
 
 // Normal Ok/Err paths call `restart_sync` inline; `Drop` only runs on async cancellation.
@@ -499,6 +556,29 @@ pub enum EnableStartOutcome {
     StateUnverified(String),
 }
 
+impl EnableStartOutcome {
+    pub fn format_summary(&self, enabled_msg: &str, not_running_hint: &str) -> String {
+        match self {
+            Self::NotRequested => format!("{enabled_msg}."),
+            Self::SkippedByPolicy => format!(
+                "{enabled_msg}. Starting it was skipped because 'Restart services automatically' is off in the settings."
+            ),
+            Self::Running(_) => format!("{enabled_msg} and started."),
+            Self::NotRunning(state) => {
+                let why = match state {
+                    Some(SERVICE_STOPPED) => "it is stopped".to_string(),
+                    Some(other) => format!("state {other}"),
+                    None => "its state is unknown".to_string(),
+                };
+                format!("{enabled_msg}, but it did not start ({why}). {not_running_hint}")
+            }
+            Self::StateUnverified(err) => format!(
+                "{enabled_msg}; whether it started could not be checked: {err}. {not_running_hint}"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnableOutcome {
     pub start_type: u32,
@@ -511,6 +591,20 @@ pub enum EnableError {
     ReadbackFailed(String),
     ServiceMissing,
     StillDisabled,
+}
+
+impl EnableError {
+    pub fn format_for(self, service: &str) -> String {
+        match self {
+            Self::ConfigFailed(e) | Self::ReadbackFailed(e) => e,
+            Self::StillDisabled => format!(
+                "Windows accepted the change but '{service}' is still disabled - a group policy may enforce it"
+            ),
+            Self::ServiceMissing => format!(
+                "Windows accepted the change for '{service}' but its start type could not be verified (service not found)"
+            ),
+        }
+    }
 }
 
 /// Re-enable a service: `sc config` -> `sc qc` read-back -> conditional `net start` -> `sc query` read-back.
@@ -609,6 +703,49 @@ pub enum EnsureRunningError {
         status: ServiceStatus,
         start_output: CmdOutput,
     },
+}
+
+impl EnsureRunningError {
+    pub fn format_for(
+        self,
+        label: &str,
+        disallowed_msg: &str,
+        disabled_hint: &str,
+        did_not_start_hint: &str,
+    ) -> String {
+        let tail = |h: &str| {
+            if h.is_empty() {
+                String::new()
+            } else {
+                format!(" {h}")
+            }
+        };
+        match self {
+            Self::RestartDisallowed => disallowed_msg.to_string(),
+            Self::NotInstalled => format!("{label} is not installed - nothing was changed."),
+            Self::Disabled => format!(
+                "{label} is disabled (START_TYPE {SERVICE_DISABLED}) and cannot be started.{} Nothing was changed.",
+                tail(disabled_hint)
+            ),
+            Self::QueryFailed(e) | Self::StartCommandError(e) => e,
+            Self::VerifyFailed(e) => {
+                format!("Attempted to start {label}, but its state could not be verified: {e}")
+            }
+            Self::Disappeared => {
+                format!("Attempted to start {label}, but the service disappeared.")
+            }
+            Self::DidNotStart {
+                status,
+                start_output,
+            } => format!(
+                "{label} did not start (STATE {}, WIN32_EXIT_CODE {}){}.{}",
+                status.state,
+                status.exit_code,
+                format_start_output_detail(&start_output),
+                tail(did_not_start_hint)
+            ),
+        }
+    }
 }
 
 pub fn format_start_output_detail(start_output: &CmdOutput) -> String {

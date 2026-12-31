@@ -4,7 +4,7 @@ use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::event_xml::{EventRecord, logged_at, read_events, system_log_query};
+use crate::utils::event_xml::{EventRecord, logged_at, query_events_traced, system_log_query};
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -823,15 +823,12 @@ impl PowerBatteryModule {
     }
 
     async fn read_ev(&self, dbg: &DebugTrace, args: Vec<String>, note: &str) -> Vec<EventRecord> {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        read_events(
-            dbg.run(&self.runner, "wevtutil.exe", &refs, Duration::from_secs(15))
-                .await,
-        )
-        .unwrap_or_else(|_| {
-            self.not_checked.push(note);
-            Vec::new()
-        })
+        query_events_traced(dbg, &self.runner, &args, Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|_| {
+                self.not_checked.push(note);
+                Vec::new()
+            })
     }
 }
 

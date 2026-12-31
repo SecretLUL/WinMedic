@@ -1,6 +1,6 @@
 //! WinMedic crash discovery, privacy redaction, and GitHub issue URL builder.
 
-use crate::utils::event_xml::{EventRecord, event_query};
+use crate::utils::event_xml::{EventRecord, log_query};
 use chrono::{DateTime, Utc};
 
 pub const ISSUE_URL_PREFIX: &str = "https://github.com/SecretLUL/WinMedic/issues/new?";
@@ -9,12 +9,10 @@ pub const MAX_URL_LEN: usize = 2000;
 const LOOKBACK_DAYS: u64 = 30;
 
 pub fn own_crashes_query() -> Vec<String> {
-    event_query(
+    log_query(
         "Application",
-        &format!(
-            "Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {}]",
-            LOOKBACK_DAYS * 86_400_000
-        ),
+        "Provider[@Name='Application Error'] and EventID=1000",
+        LOOKBACK_DAYS * 86_400_000,
         300,
     )
 }

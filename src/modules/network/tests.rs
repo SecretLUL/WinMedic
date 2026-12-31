@@ -484,8 +484,11 @@ async fn nrpt_ncsi_and_not_checked_contracts() {
     }
 
     let hn = H::ok();
-    hn.store
-        .insert_dword(NCSI_INTERNET_KEY, NCSI_ACTIVE_PROBING_VALUE, 0);
+    hn.store.insert_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet",
+        "EnableActiveProbing",
+        0,
+    );
     assert!(find(&hn.run().await.0, "net_ncsi_probing_disabled").is_selected);
 
     let ha = H {

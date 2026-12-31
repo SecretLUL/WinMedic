@@ -1,17 +1,19 @@
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::system_cleaner::{clean_path_contents, cleanup_result, sweep_blocking};
+use crate::modules::windows_rules::{ServiceRule, ServiceTarget, evaluate_service_rule};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, console_lines, send_progress,
 };
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::event_xml::{
-    DEFENDER_SIGNATURES, EventRecord, STORE_SERVICE, WU_PROVIDER, logged_at, read_events,
+    DEFENDER_SIGNATURES, EventRecord, STORE_SERVICE, WU_PROVIDER, logged_at, query_events,
     system_log_query,
 };
 use crate::utils::fs_stats::{dir_stats_recursive, format_bytes, measure_dirs};
+#[cfg(test)]
+use crate::utils::service::SERVICE_STOPPED;
 use crate::utils::service::{
-    self, EnableError, EnableStartOutcome, RestartOutcome, SERVICE_DISABLED, SERVICE_STOPPED,
-    ScopedStopError, ScopedStopOutput, ScopedStopPolicy, StartAfterEnable, StartMode,
+    self, RestartOutcome, ScopedStopOutput, ScopedStopPolicy, StartAfterEnable, StartMode,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,10 +41,28 @@ const SERVICE_NOT_CHECKED: &str =
 const FAILED_UPDATES_NOT_CHECKED: &str =
     "Updates that keep failing were not checked: the event log could not be read.";
 const CACHE_SERVICES: [&str; 3] = ["wuauserv", "bits", "cryptsvc"];
-const SERVICE_LABELS: [(&str, &str); 3] = [
-    ("wuauserv", "Windows Update service"),
-    ("bits", "Background Intelligent Transfer Service (BITS)"),
-    ("cryptsvc", "Cryptographic Services"),
+const WU_SERVICE_RULES: [ServiceRule; 3] = [
+    ServiceRule {
+        name: "wuauserv",
+        display: "Windows Update service",
+        restore: StartMode::Demand,
+        severity: Severity::Critical,
+        impact: "Without it Windows cannot install security updates.",
+    },
+    ServiceRule {
+        name: "bits",
+        display: "Background Intelligent Transfer Service (BITS)",
+        restore: StartMode::Demand,
+        severity: Severity::Critical,
+        impact: "Without it Windows cannot install security updates.",
+    },
+    ServiceRule {
+        name: "cryptsvc",
+        display: "Cryptographic Services",
+        restore: StartMode::Demand,
+        severity: Severity::Critical,
+        impact: "Without it Windows cannot install security updates.",
+    },
 ];
 pub const REBOOT_PENDING: &str = "wu_reboot_pending";
 pub const UPDATE_RESET: &str = "wu_update_reset";
@@ -358,26 +378,6 @@ pub fn failed_update_findings(module_id: &str, failed: &[FailedUpdate]) -> Vec<I
     }).collect()
 }
 
-fn map_stop_error(err: ScopedStopError<String>, disallowed: &str, stop_note: &str) -> String {
-    let note = |r: &RestartOutcome| {
-        r.error_note(
-            "The stopped services were started again.",
-            "Restart Windows to start them.",
-            "Restart Windows if updates fail.",
-        )
-    };
-    match err {
-        ScopedStopError::RestartDisallowed => disallowed.into(),
-        ScopedStopError::StopFailed { error, restart } => {
-            format!("{error}, {stop_note}. {}", note(&restart))
-        }
-        ScopedStopError::WorkFailed { error, restart } => format!("{error} {}", note(&restart)),
-        ScopedStopError::NotInstalled(s)
-        | ScopedStopError::Disabled(s)
-        | ScopedStopError::ConfigQueryFailed { error: s, .. } => s,
-    }
-}
-
 async fn emit(tx: Option<&Sender<String>>, line: impl Into<String>) {
     if let Some(tx) = tx {
         let _ = tx.send(line.into()).await;
@@ -435,7 +435,15 @@ impl WindowsUpdatesModule {
         };
         service::with_stopped_services(self.runner.clone(), &CACHE_SERVICES, policy, work)
             .await
-            .map_err(|e| map_stop_error(e, disallowed, stop_note))
+            .map_err(|e| {
+                e.format_error(
+                    disallowed,
+                    stop_note,
+                    "The stopped services were started again.",
+                    "Restart Windows to start them.",
+                    "Restart Windows if updates fail.",
+                )
+            })
     }
 
     async fn reset_components(&self, log_tx: Option<&Sender<String>>) -> Result<String, String> {
@@ -557,30 +565,58 @@ impl DiagnosticModule for WindowsUpdatesModule {
         )
         .await;
         sleep(Duration::from_millis(150)).await;
-        for (svc, name) in SERVICE_LABELS {
-            match service::start_type(&*self.runner, svc).await {
-                Ok(Some(SERVICE_DISABLED)) => {
-                    let mut steps = vec![format!("sc config {svc} start= demand")];
+        let svc_target = ServiceTarget::OnlineScm(&*self.runner);
+        for rule in &WU_SERVICE_RULES {
+            match evaluate_service_rule(&svc_target, rule).await {
+                Ok(true) => {
+                    let mut steps = vec![format!(
+                        "sc config {} start= {}",
+                        rule.name,
+                        rule.restore.sc_arg()
+                    )];
                     if self.config.auto_restart_services {
-                        steps.push(format!("net start {svc}"));
+                        steps.push(format!("net start {}", rule.name));
                     }
-                    issues.push(wu_issue(format!("wu_svc_disabled_{svc}"), self.id(), format!("Service '{name}' is disabled"), Severity::Critical, RiskScore::Medium, format!("The system service '{name}' ({svc}) is disabled. Without it Windows cannot install security updates."), format!("sc qc {svc}: START_TYPE 4 (DISABLED)"), format!("Reset service '{svc}' to start type 'Manual/Demand'"), steps).with_benefit(RepairBenefit::Updates));
+                    issues.push(
+                        wu_issue(
+                            format!("wu_svc_disabled_{}", rule.name),
+                            self.id(),
+                            format!("Service '{}' is disabled", rule.display),
+                            rule.severity,
+                            RiskScore::Medium,
+                            format!(
+                                "The system service '{}' ({}) is disabled. {}",
+                                rule.display, rule.name, rule.impact
+                            ),
+                            format!("sc qc {}: START_TYPE 4 (DISABLED)", rule.name),
+                            format!(
+                                "Reset service '{}' to start type 'Manual/Demand'",
+                                rule.name
+                            ),
+                            steps,
+                        )
+                        .with_benefit(RepairBenefit::Updates),
+                    );
                 }
-                Ok(Some(_)) => {
+                Ok(false) => {
                     prog(
                         35,
-                        &format!("Service '{svc}' enabled"),
-                        Some(&format!("Service '{name}' ({svc}) is not disabled.")),
+                        &format!("Service '{}' enabled", rule.name),
+                        Some(&format!(
+                            "Service '{}' ({}) is not disabled.",
+                            rule.display, rule.name
+                        )),
                     )
                     .await
                 }
-                Ok(None) | Err(_) => {
+                Err(_) => {
                     self.not_checked.push(SERVICE_NOT_CHECKED);
                     prog(
                         35,
-                        &format!("Service '{svc}' not checked"),
+                        &format!("Service '{}' not checked", rule.name),
                         Some(&format!(
-                            "sc qc {svc} reported no start type; the service was not checked."
+                            "sc qc {} reported no start type; the service was not checked.",
+                            rule.name
                         )),
                     )
                     .await;
@@ -637,13 +673,13 @@ impl DiagnosticModule for WindowsUpdatesModule {
             Some("Reading Windows Update's install events (19 and 20)..."),
         )
         .await;
-        let query = install_events_query();
-        let args: Vec<&str> = query.iter().map(String::as_str).collect();
-        match read_events(
-            self.runner
-                .run("wevtutil.exe", &args, Duration::from_secs(15))
-                .await,
-        ) {
+        match query_events(
+            &*self.runner,
+            &install_events_query(),
+            Duration::from_secs(15),
+        )
+        .await
+        {
             Ok(events) => {
                 let failed = failing_updates(&events);
                 if failed.is_empty() {
@@ -674,32 +710,18 @@ impl DiagnosticModule for WindowsUpdatesModule {
             if !CACHE_SERVICES.contains(&svc) {
                 return Err(format!("Unknown issue ID: {issue_id}"));
             }
-            let out = service::enable_service(&*self.runner, svc, StartMode::Demand, StartAfterEnable::IfAllowed(self.config.auto_restart_services)).await.map_err(|e| match e {
-                EnableError::ConfigFailed(s) | EnableError::ReadbackFailed(s) => s,
-                EnableError::StillDisabled => format!("Windows accepted the change but '{svc}' is still disabled - a group policy may enforce it"),
-                EnableError::ServiceMissing => format!("Windows accepted the change for '{svc}' but its start type could not be verified (service not found)"),
-            })?;
-            return Ok(match out.start {
-                EnableStartOutcome::SkippedByPolicy | EnableStartOutcome::NotRequested => format!(
-                    "Service '{svc}' was set to start type 'Manual'. Starting it was skipped because 'Restart services automatically' is off in the settings."
-                ),
-                EnableStartOutcome::Running(_) => {
-                    format!("Service '{svc}' was set to start type 'Manual' and started.")
-                }
-                EnableStartOutcome::NotRunning(st) => {
-                    let why = match st {
-                        Some(SERVICE_STOPPED) => "it is stopped".into(),
-                        Some(o) => format!("state {o}"),
-                        None => "its state is unknown".into(),
-                    };
-                    format!(
-                        "Service '{svc}' was set to start type 'Manual', but it did not start ({why}). Windows starts a Manual service when something needs it."
-                    )
-                }
-                EnableStartOutcome::StateUnverified(e) => format!(
-                    "Service '{svc}' was set to start type 'Manual'; whether it started could not be checked: {e}"
-                ),
-            });
+            let out = service::enable_service(
+                &*self.runner,
+                svc,
+                StartMode::Demand,
+                StartAfterEnable::IfAllowed(self.config.auto_restart_services),
+            )
+            .await
+            .map_err(|e| e.format_for(svc))?;
+            return Ok(out.start.format_summary(
+                &format!("Service '{svc}' was set to start type 'Manual'"),
+                "Windows starts a Manual service when something needs it.",
+            ));
         }
         match issue_id {
             "wu_cache_bloat" => self.clean_update_cache(log_tx.as_ref()).await,

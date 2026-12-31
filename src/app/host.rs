@@ -10,7 +10,7 @@ use crate::safety::restore_point::RestorePointService;
 use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
 use crate::utils::crash_log;
 use crate::utils::crash_report;
-use crate::utils::event_xml::{EventRecord, read_events};
+use crate::utils::event_xml::{EventRecord, query_events};
 use crate::utils::updater::{self, UpdateCheckOutcome};
 use crate::utils::usage_data;
 use std::future::Future;
@@ -251,13 +251,12 @@ impl DesktopHost for RealDesktopHost {
                     .filter_map(|p| super::crash_offer::read_bounded_crash_log(p))
                     .collect()
             });
-            let query = crash_report::own_crashes_query();
-            let args: Vec<&str> = query.iter().map(String::as_str).collect();
-            let events = read_events(
-                SystemCommandRunner::new()
-                    .run("wevtutil.exe", &args, Duration::from_secs(20))
-                    .await,
+            let events = query_events(
+                &SystemCommandRunner::new(),
+                &crash_report::own_crashes_query(),
+                Duration::from_secs(20),
             )
+            .await
             .unwrap_or_default();
             (logs, events)
         })

@@ -21,9 +21,9 @@ const ZERO_GUID: &str = "{00000000-0000-0000-0000-000000000000}";
 
 pub fn hvci_event_query(lookback_ms: u64, max_events: usize) -> Vec<String> {
     let filter = format!(
-        "Provider[@Name='{CODE_INTEGRITY_PROVIDER}'] and (EventID=3004 or EventID=3033 or EventID=3089) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
+        "Provider[@Name='{CODE_INTEGRITY_PROVIDER}'] and (EventID=3004 or EventID=3033 or EventID=3089)"
     );
-    event_xml::event_query(CODE_INTEGRITY_LOG, &filter, max_events)
+    event_xml::log_query(CODE_INTEGRITY_LOG, &filter, lookback_ms, max_events)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,11 +80,6 @@ pub fn extract_driver_filename(path: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-pub fn driver_path_matches_filename(path: &str, expected: &str) -> bool {
-    let e = clean(expected);
-    !e.is_empty() && extract_driver_filename(path).is_some_and(|n| n.eq_ignore_ascii_case(&e))
-}
-
 /// Only `.sys` / `.inf` artifacts; excludes user-mode `.dll` / `.exe` CIG blocks under Event 3033.
 pub fn is_driver_artifact_path(path: &str) -> bool {
     extract_driver_filename(path).is_some_and(|n| {
@@ -93,52 +88,11 @@ pub fn is_driver_artifact_path(path: &str) -> bool {
     })
 }
 
-fn find_open_tag(text: &str, tag: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(at) = text[from..].find(tag) {
-        let start = from + at;
-        if matches!(
-            text[start + tag.len()..].chars().next(),
-            Some(' ' | '>' | '/' | '\t' | '\r' | '\n')
-        ) {
-            return Some(start);
-        }
-        from = start + tag.len();
-    }
-    None
-}
-
-fn extract_single_activity_id(event_xml: &str) -> Option<String> {
-    let slice = &event_xml[find_open_tag(event_xml, "<Correlation")?..];
-    let tag = &slice[..slice.find('>')?];
-    for q in ['\'', '"'] {
-        let needle = format!("ActivityID={q}");
-        let mut from = 0;
-        while let Some(rel) = tag[from..].find(&needle) {
-            let at = from + rel;
-            if at > 0 && matches!(tag.as_bytes()[at - 1], b' ' | b'\t' | b'\r' | b'\n') {
-                let val = &tag[at + needle.len()..];
-                let id = val[..val.find(q)?].trim();
-                return (!id.is_empty() && !id.eq_ignore_ascii_case(ZERO_GUID))
-                    .then(|| id.to_string());
-            }
-            from = at + needle.len();
-        }
-    }
-    None
-}
-
-fn extract_activity_ids(xml: &str) -> Vec<Option<String>> {
-    let (mut ids, mut rest) = (Vec::new(), xml);
-    while let Some(start) = find_open_tag(rest, "<Event") {
-        let body = &rest[start..];
-        let end = body
-            .find("</Event>")
-            .map_or(body.len(), |i| i + "</Event>".len());
-        ids.push(extract_single_activity_id(&body[..end]));
-        rest = &body[end..];
-    }
-    ids
+fn non_zero_activity_id(r: &EventRecord) -> Option<String> {
+    r.activity_id
+        .as_deref()
+        .filter(|id| !id.eq_ignore_ascii_case(ZERO_GUID))
+        .map(str::to_string)
 }
 
 fn opt_bool(raw: Option<&str>) -> Option<bool> {
@@ -165,16 +119,49 @@ fn field(ev: &EventRecord, names: &[&str]) -> Option<String> {
         .find_map(|&n| ev.data(n).map(clean).filter(|s| !s.is_empty()))
 }
 
-struct SigInfo {
-    activity_id: Option<String>,
-    file_lower: Option<String>,
-    logged: Option<DateTime<Utc>>,
+#[derive(Clone, Default)]
+struct SigFields {
     publisher: Option<String>,
     issuer: Option<String>,
     page_hash: Option<bool>,
     sig_type: Option<u32>,
     ver_err: Option<u32>,
     not_after: Option<String>,
+}
+
+impl SigFields {
+    fn from_record(r: &EventRecord) -> Self {
+        Self {
+            publisher: field(r, &["PublisherName", "SignerName"]),
+            issuer: field(r, &["IssuerName"]),
+            page_hash: opt_bool(r.data("PageHash")),
+            sig_type: opt_u32(r.data("SignatureType")),
+            ver_err: opt_u32(r.data("VerificationError")),
+            not_after: field(r, &["NotValidAfter"]),
+        }
+    }
+
+    fn merge_from(&mut self, s: &Self) {
+        fill_opt(&mut self.publisher, s.publisher.clone());
+        fill_opt(&mut self.issuer, s.issuer.clone());
+        fill_opt(&mut self.sig_type, s.sig_type);
+        fill_opt(&mut self.not_after, s.not_after.clone());
+        if self.page_hash != Some(false) && s.page_hash.is_some() {
+            self.page_hash = s.page_hash;
+        }
+        if self.ver_err.is_none()
+            || matches!((self.ver_err, s.ver_err), (Some(0), Some(v)) if v != 0)
+        {
+            self.ver_err = s.ver_err;
+        }
+    }
+}
+
+struct SigInfo {
+    activity_id: Option<String>,
+    file_lower: Option<String>,
+    logged: Option<DateTime<Utc>>,
+    sig: SigFields,
 }
 
 struct RawBlock {
@@ -187,12 +174,7 @@ struct RawBlock {
     file_lower: String,
     status: Option<String>,
     inf: Option<String>,
-    publisher: Option<String>,
-    issuer: Option<String>,
-    page_hash: Option<bool>,
-    sig_type: Option<u32>,
-    ver_err: Option<u32>,
-    not_after: Option<String>,
+    sig: SigFields,
     exact_sig: bool,
 }
 
@@ -202,40 +184,22 @@ fn fill_opt<T>(d: &mut Option<T>, s: Option<T>) {
     }
 }
 
-impl RawBlock {
-    fn apply_sig(&mut self, s: &SigInfo) {
-        fill_opt(&mut self.publisher, s.publisher.clone());
-        fill_opt(&mut self.issuer, s.issuer.clone());
-        fill_opt(&mut self.sig_type, s.sig_type);
-        fill_opt(&mut self.not_after, s.not_after.clone());
-        if matches!(
-            (self.page_hash, s.page_hash),
-            (_, Some(false)) | (None, Some(true))
-        ) {
-            self.page_hash = s.page_hash;
-        }
-        if self.ver_err.is_none()
-            || matches!((self.ver_err, s.ver_err), (Some(0), Some(v)) if v != 0)
-        {
-            self.ver_err = s.ver_err;
-        }
-    }
+pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
+    parse_hvci_blockers_records(&event_xml::parse_events(xml))
 }
 
-pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
-    let records = event_xml::parse_events(xml);
-    let aids = extract_activity_ids(xml);
+fn parse_hvci_blockers_records(records: &[EventRecord]) -> Vec<HvciBlockerDriver> {
     let (mut blocks, mut sigs, mut discarded) = (
         Vec::<RawBlock>::new(),
         Vec::<SigInfo>::new(),
         HashSet::<String>::new(),
     );
 
-    for (idx, r) in records.iter().enumerate() {
+    for r in records {
         if !r.provider.eq_ignore_ascii_case(CODE_INTEGRITY_PROVIDER) {
             continue;
         }
-        let aid = aids.get(idx).cloned().flatten();
+        let aid = non_zero_activity_id(r);
         match r.event_id {
             3004 | 3033 => {
                 let path = field(r, &["FileNameBuffer", "FileName"]);
@@ -262,12 +226,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                     file_lower: fl,
                     status: field(r, &["Status", "ErrorCode"]),
                     inf,
-                    publisher: field(r, &["PublisherName", "SignerName"]),
-                    issuer: field(r, &["IssuerName"]),
-                    page_hash: opt_bool(r.data("PageHash")),
-                    sig_type: opt_u32(r.data("SignatureType")),
-                    ver_err: opt_u32(r.data("VerificationError")),
-                    not_after: field(r, &["NotValidAfter"]),
+                    sig: SigFields::from_record(r),
                     exact_sig: false,
                 });
             }
@@ -277,12 +236,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                     .and_then(|p| extract_driver_filename(&p))
                     .map(|n| n.to_ascii_lowercase()),
                 logged: event_xml::logged_at(r),
-                publisher: field(r, &["PublisherName", "SignerName"]),
-                issuer: field(r, &["IssuerName"]),
-                page_hash: opt_bool(r.data("PageHash")),
-                sig_type: opt_u32(r.data("SignatureType")),
-                ver_err: opt_u32(r.data("VerificationError")),
-                not_after: field(r, &["NotValidAfter"]),
+                sig: SigFields::from_record(r),
             }),
             _ => {}
         }
@@ -307,7 +261,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                     .as_deref()
                     .is_some_and(|ba| ba.eq_ignore_ascii_case(sa))
                 {
-                    b.apply_sig(s);
+                    b.sig.merge_from(&s.sig);
                     b.exact_sig = true;
                     handled[i] = true;
                 }
@@ -326,7 +280,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                     && !(s.activity_id.is_some() && b.activity_id.is_some())
                     && b.file_lower == *sf
                 {
-                    b.apply_sig(s);
+                    b.sig.merge_from(&s.sig);
                     hit = true;
                 }
             }
@@ -346,27 +300,23 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                 .min_by_key(|&(d, bi)| (d, bi))
                 .map(|(_, bi)| bi)
         {
-            blocks[bi].apply_sig(s);
+            blocks[bi].sig.merge_from(&s.sig);
         }
     }
 
-    let mut by_name = BTreeMap::<String, (Option<DateTime<Utc>>, HvciBlockerDriver)>::new();
+    let mut by_name =
+        BTreeMap::<String, (Option<DateTime<Utc>>, SigFields, HvciBlockerDriver)>::new();
     for ev in blocks {
-        let (best_ts, d) = by_name.entry(ev.file_lower.clone()).or_insert_with(|| {
+        let (best_ts, sig, d) = by_name.entry(ev.file_lower.clone()).or_insert_with(|| {
             (
                 ev.logged,
+                ev.sig.clone(),
                 HvciBlockerDriver {
                     filename: ev.file.clone(),
                     device_path: ev.path.clone(),
                     latest_time: ev.time.clone(),
                     status: ev.status.clone(),
-                    vendor: ev.publisher.clone(),
-                    issuer: ev.issuer.clone(),
                     package_inf: ev.inf.clone(),
-                    page_hash: ev.page_hash,
-                    signature_type: ev.sig_type,
-                    verification_error: ev.ver_err,
-                    not_valid_after: ev.not_after.clone(),
                     ..Default::default()
                 },
             )
@@ -382,21 +332,21 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
             d.device_path = ev.path;
         }
         fill_opt(&mut d.status, ev.status);
-        fill_opt(&mut d.vendor, ev.publisher);
-        fill_opt(&mut d.issuer, ev.issuer);
         fill_opt(&mut d.package_inf, ev.inf);
-        fill_opt(&mut d.signature_type, ev.sig_type);
-        fill_opt(&mut d.not_valid_after, ev.not_after);
-        if d.page_hash != Some(false) && ev.page_hash.is_some() {
-            d.page_hash = ev.page_hash;
-        }
-        if d.verification_error.is_none()
-            || matches!((d.verification_error, ev.ver_err), (Some(0), Some(v)) if v != 0)
-        {
-            d.verification_error = ev.ver_err;
-        }
+        sig.merge_from(&ev.sig);
     }
-    let mut out: Vec<_> = by_name.into_values().map(|(_, d)| d).collect();
+    let mut out: Vec<_> = by_name
+        .into_values()
+        .map(|(_, sig, mut d)| {
+            d.vendor = sig.publisher;
+            d.issuer = sig.issuer;
+            d.page_hash = sig.page_hash;
+            d.signature_type = sig.sig_type;
+            d.verification_error = sig.ver_err;
+            d.not_valid_after = sig.not_after;
+            d
+        })
+        .collect();
     out.sort_by(|a, b| {
         b.occurrences.cmp(&a.occurrences).then_with(|| {
             a.filename
@@ -625,19 +575,11 @@ pub fn hvci_blockers_issue(drivers: &[HvciBlockerDriver]) -> Issue {
 
 pub(crate) async fn scan(runner: &dyn CommandRunner, not_checked: &Unchecked) -> Vec<Issue> {
     let args = hvci_event_query(DEFAULT_LOOKBACK_MS, DEFAULT_MAX_EVENTS);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let xml = match runner
-        .run("wevtutil.exe", &refs, Duration::from_secs(20))
-        .await
-    {
-        Ok(out) if out.success => out.stdout,
-        other => {
-            let _ = event_xml::read_events(other);
-            not_checked.push(HVCI_BLOCKERS_NOT_CHECKED);
-            return vec![];
-        }
+    let Ok(records) = event_xml::query_events(runner, &args, Duration::from_secs(20)).await else {
+        not_checked.push(HVCI_BLOCKERS_NOT_CHECKED);
+        return vec![];
     };
-    let mut drivers = parse_hvci_blockers_xml(&xml);
+    let mut drivers = parse_hvci_blockers_records(&records);
     if drivers.is_empty() {
         return vec![];
     }
@@ -757,11 +699,7 @@ mod tests {
         f.add_response("wevtutil.exe", CmdOutput::failed(15007, "m"));
         let nc = Unchecked::default();
         assert!(scan(&f, &nc).await.is_empty() && nc.notes() == vec![HVCI_BLOCKERS_NOT_CHECKED]);
-        assert!(
-            is_driver_artifact_path(r"C:\a.sys")
-                && !is_driver_artifact_path(r"C:\a.dll")
-                && !driver_path_matches_filename(r"C:\HDAudBus.sys", "bus.sys")
-        );
+        assert!(is_driver_artifact_path(r"C:\a.sys") && !is_driver_artifact_path(r"C:\a.dll"));
         let da = "ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'";
         let dxml = [
             ev(

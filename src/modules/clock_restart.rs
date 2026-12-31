@@ -8,9 +8,7 @@ use crate::utils::registry::{
     self, BackupSpec, InMemoryRegistryStore, RegData, RegKeyValues, RegView, RegistryStore,
     SafeRegistry, WindowsRegistryStore,
 };
-use crate::utils::service::{
-    self, EnsureRunningError, EnsureRunningOptions, RestartPolicy, StartPoll,
-};
+use crate::utils::service::{self, EnsureRunningOptions, RestartPolicy, StartPoll};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,21 +213,12 @@ impl ClockRestartModule {
             poll: StartPoll::WAIT_RUNNING,
         };
         if let Err(err) = service::ensure_running(&*self.runner, "W32Time", opts).await {
-            return Err(match err {
-                EnsureRunningError::Disabled => "The Windows Time service (W32Time) is disabled, so Windows cannot set its clock. Nothing was changed; re-enable the service first (the Tweaks & Policies check reports it).".to_string(),
-                EnsureRunningError::NotInstalled => "The Windows Time service (W32Time) is not installed on this system. Nothing was changed.".to_string(),
-                EnsureRunningError::RestartDisallowed => "Skipped: setting the clock needs the Windows Time service (W32Time), which is stopped, and 'Restart services automatically' is off in the settings. Nothing was changed.".to_string(),
-                EnsureRunningError::QueryFailed(e)
-                | EnsureRunningError::StartCommandError(e)
-                | EnsureRunningError::VerifyFailed(e) => e,
-                EnsureRunningError::Disappeared => "Attempted to start the Windows Time service (W32Time), but the service could not be found.".to_string(),
-                EnsureRunningError::DidNotStart { status, start_output } => format!(
-                    "The Windows Time service (W32Time) did not start (STATE {}, WIN32_EXIT_CODE {}){}.",
-                    status.state,
-                    status.exit_code,
-                    service::format_start_output_detail(&start_output)
-                ),
-            });
+            return Err(err.format_for(
+                "The Windows Time service (W32Time)",
+                "Skipped: setting the clock needs the Windows Time service (W32Time), which is stopped, and 'Restart services automatically' is off in the settings. Nothing was changed.",
+                "Re-enable the service first (the Tweaks & Policies check reports it).",
+                "",
+            ));
         }
         let resync = self
             .runner

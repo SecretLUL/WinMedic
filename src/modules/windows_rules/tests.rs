@@ -5,12 +5,13 @@ use super::bcd::{
     parse_bcd_integer, parse_bcd_wmi_json, parse_bcdedit_bool, parse_bcdedit_enum,
 };
 use super::engine::{
-    RegCondition, RuleTarget, ServiceRule, ServiceTarget, evaluate_reg_rule, evaluate_service_rule,
-    fix_reg_rule, fix_service_rule_in_registry,
+    RegCondition, RuleTarget, ServiceRule, ServiceTarget, evaluate_reg_rule, evaluate_reg_rules,
+    evaluate_service_rule, fix_reg_rule, fix_service_rule_in_registry,
 };
 use super::policies::{
-    HKLM_SYSTEM_POLICY_KEY, OFFLINE_POLICY_RULES, POLICY_DISABLE_REGEDIT_ID, TLS12_CLIENT_KEY,
-    TLS12_CLIENT_RULE, policy_rule_by_id, store_policies_apply, tool_and_privacy_policy_hits,
+    HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY, OFFLINE_POLICY_RULES,
+    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, POLICY_REG_RULES, TLS12_CLIENT_KEY,
+    TLS12_CLIENT_RULE, WU_CHECK_HIDDEN, policy_rule_by_id, store_policies_apply,
     wu_and_store_policy_hits,
 };
 use super::profiles::{
@@ -203,17 +204,25 @@ async fn reg_and_service_rules_online_offline_and_backups() {
             .await
             .unwrap()
     );
-    let hits = [
-        tool_and_privacy_policy_hits(
-            &registry::parse_reg_query("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableTaskMgr    REG_DWORD    0x1\r\n"),
-            &[], &[], &[], &[],
-        ).len(),
+    let pol_mem = Arc::new(InMemoryRegistryStore::new());
+    pol_mem.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableTaskMgr", 1);
+    pol_mem.insert_dword(registry::WU_POLICY_KEY, "SetDisableUXWUAccess", 1);
+    let pol_safe = SafeRegistry::new(pol_mem).with_auto_backup(false);
+    let (pol_hits, pol_errs) =
+        evaluate_reg_rules(&RuleTarget::Online(&pol_safe), POLICY_REG_RULES).await;
+    assert!(pol_errs.is_empty());
+    let pol_ids: Vec<&str> = pol_hits.iter().map(|h| h.rule.id).collect();
+    assert_eq!(pol_ids, [WU_CHECK_HIDDEN, POLICY_DISABLE_TASKMGR_ID]);
+    assert_eq!(
         wu_and_store_policy_hits(
             &registry::parse_reg_query("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\r\n    SetDisableUXWUAccess    REG_DWORD    0x1\r\n"),
             &registry::parse_reg_query("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\WindowsStore\r\n    RemoveWindowsStore    REG_DWORD    0x1\r\n"),
             Some("Enterprise"),
-        ).len(),
-    ];
-    assert_eq!(hits, [1, 2]);
+        )
+        .into_iter()
+        .map(|h| h.id)
+        .collect::<Vec<_>>(),
+        ["tweak_policy_store_off"]
+    );
     assert!(store_policies_apply("Enterprise") && !store_policies_apply("Professional"));
 }

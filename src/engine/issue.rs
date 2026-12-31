@@ -140,7 +140,7 @@ const NETWORK_PHASE_SUBSTRINGS: &str = "nrpt autoconfig pac_proxy ncsi";
 const POLICIES_PREFIXES: &str = "\
 wu_svc_ tweak_svc_ tweak_policy tweak_bcd tweak_hypervisor_ tweak_ifeo tweak_tls tweak_authroot \
 tweak_winlogon tweak_shell tweak_firewall_ tweak_file_assoc_ tweak_appinit_ tweak_msi_ \
-tweak_system_path_ net_capi2_ audio_svc_ dev_vulkan_ search_index_ shell_folder_";
+tweak_system_path_ tweak_uac_ net_capi2_ audio_svc_ dev_vulkan_ search_index_ shell_folder_";
 const POLICIES_SUBSTRINGS: &str = "_bcd_ ifeo winlogon authroot tls_ _tls wlansvc bthserv policy";
 const STORAGE_CLEANUP_IDS: &str = "wu_cache_bloat crash_stale_dumps";
 const CRASH_POLICIES_SUBSTRINGS: &str = "throttle cpu power";
