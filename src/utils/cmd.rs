@@ -2,6 +2,7 @@ use crate::utils::decode::{CodePage, LineDecoder, decode_output_in};
 use crate::utils::error::OpError;
 use crate::utils::job::Job;
 use crate::utils::pnp::PnpDevice;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::ffi::OsString;
 use std::io::{PipeReader, Read};
@@ -62,6 +63,15 @@ impl CmdOutput {
         } else {
             err
         }
+    }
+
+    /// Return the first non-empty line from [`Self::error_detail`], trimmed.
+    pub fn error_line(&self) -> &str {
+        self.error_detail()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
     }
 }
 
@@ -201,6 +211,20 @@ pub fn parse_ps_json<T: DeserializeOwned>(stdout: &str) -> Result<T, String> {
     Err(format!("Failed to parse PowerShell JSON: {primary_err}"))
 }
 
+/// PowerShell 5.1 collapses 1-element nested arrays into a bare JSON object.
+pub fn ps_vec_or_one<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    match serde_json::Value::deserialize(de)? {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => items.into_iter().map(serde_json::from_value).collect(),
+        other => serde_json::from_value(other).map(|one| vec![one]),
+    }
+    .map_err(serde::de::Error::custom)
+}
+
 async fn ps_json_via<T: DeserializeOwned>(
     runner: &dyn CommandRunner,
     script: &str,
@@ -213,7 +237,7 @@ async fn ps_json_via<T: DeserializeOwned>(
         return Err(format!(
             "PowerShell query failed (exit code {:?}): {}",
             out.exit_code,
-            out.stderr.lines().next().unwrap_or("").trim()
+            out.error_line()
         ));
     }
     parse_ps_json(&out.stdout)
@@ -1637,12 +1661,53 @@ mod tests {
             0
         );
         assert!(powershell_parse_errors("foreach ($x in @(1) { $x").await > 0);
-        for (out, want) in [
-            (CmdOutput::with_output(1, " out ", " err "), "err"),
-            (CmdOutput::with_output(1, " out ", "   "), "out"),
-            (CmdOutput::with_output(1, "", ""), ""),
+        for (out, want_detail, want_line) in [
+            (
+                CmdOutput::with_output(1, " out ", " err \nsecond "),
+                "err \nsecond",
+                "err",
+            ),
+            (
+                CmdOutput::with_output(1, "  out1 \r\nout2 ", "   "),
+                "out1 \r\nout2",
+                "out1",
+            ),
+            (CmdOutput::with_output(1, "", ""), "", ""),
         ] {
-            assert_eq!(out.error_detail(), want);
+            assert_eq!(out.error_detail(), want_detail);
+            assert_eq!(out.error_line(), want_line);
+        }
+        // Stdout-only failure detail must not be swallowed by `ps_json`.
+        let m_err = MockCommandRunner::new();
+        m_err.add_response(
+            "Fail-Item",
+            CmdOutput::with_output(1, "stdout boom\nmore", ""),
+        );
+        let r_err: Arc<dyn CommandRunner> = Arc::new(m_err);
+        let err = r_err
+            .ps_json::<Vec<Item>>("Fail-Item", t)
+            .await
+            .unwrap_err();
+        assert!(err.contains("stdout boom"), "{err}");
+
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct Boxed {
+            #[serde(default, deserialize_with = "ps_vec_or_one")]
+            items: Vec<Item>,
+        }
+        for (raw, want) in [
+            (
+                r#"{"items":{"name":"one"}}"#,
+                vec![Item { name: "one".into() }],
+            ),
+            (
+                r#"{"items":[{"name":"a"},{"name":"b"}]}"#,
+                vec![Item { name: "a".into() }, Item { name: "b".into() }],
+            ),
+            (r#"{"items":null}"#, vec![]),
+            (r#"{}"#, vec![]),
+        ] {
+            assert_eq!(parse_ps_json::<Boxed>(raw).unwrap().items, want);
         }
 
         let qt = Duration::from_secs(20);

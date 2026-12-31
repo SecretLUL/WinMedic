@@ -49,23 +49,6 @@ use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
-pub(super) fn cmd_detail(out: &CmdOutput) -> String {
-    [out.stderr.trim(), out.stdout.trim()]
-        .join(" ")
-        .trim()
-        .to_string()
-}
-
-pub(super) fn first_line(out: &CmdOutput, fb: &str) -> String {
-    out.stderr
-        .lines()
-        .chain(out.stdout.lines())
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(fb)
-        .to_string()
-}
-
 pub struct OfflineModule {
     pub(super) target: OfflineTarget,
     pub(super) runner: Arc<dyn CommandRunner>,
@@ -197,7 +180,7 @@ impl OfflineModule {
             Err(format!(
                 "{label} failed (exit code {:?}): {}",
                 out.exit_code,
-                cmd_detail(&out)
+                out.error_detail()
             ))
         }
     }

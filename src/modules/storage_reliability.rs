@@ -1,7 +1,8 @@
 //! Advice-only NVMe/SSD reliability counter and BitLocker diagnostics (CIM JSON).
 
-use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
-use crate::utils::cmd::{CommandRunner, parse_ps_json};
+use crate::engine::issue::{BY_HAND, Issue, Severity};
+use crate::modules::storage::storage_advice;
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::debug_log::DebugTrace;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -33,6 +34,7 @@ pub(crate) const BITLOCKER_STATUS_SCRIPT: &str = r#"try { $vols = @(Get-CimInsta
 pub(crate) struct StorageHealthScanResult {
     pub(crate) issues: Vec<Issue>,
     pub(crate) not_checked: Vec<String>,
+    pub(crate) physical_disks: Option<Vec<DiskReliability>>,
 }
 
 impl StorageHealthScanResult {
@@ -40,6 +42,9 @@ impl StorageHealthScanResult {
         self.issues.extend(other.issues);
         for note in other.not_checked {
             push_unique(&mut self.not_checked, &note);
+        }
+        if self.physical_disks.is_none() {
+            self.physical_disks = other.physical_disks;
         }
     }
 }
@@ -57,7 +62,7 @@ pub(crate) struct ReliabilitySnapshot {
     pub(crate) hresult: String,
     #[serde(default)]
     pub(crate) error: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub(crate) disks: Vec<DiskReliability>,
 }
 
@@ -84,6 +89,13 @@ pub(crate) struct DiskReliability {
     pub(crate) power_on_hours: Option<u64>,
 }
 
+impl DiskReliability {
+    /// True for SSD (4), SCM (5), or NVMe bus (17).
+    pub(crate) fn is_ssd(&self) -> bool {
+        matches!(self.media_type, Some(4 | 5)) || self.bus_type == Some(17)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct BitLockerSnapshot {
     pub(crate) ok: bool,
@@ -95,7 +107,7 @@ pub(crate) struct BitLockerSnapshot {
     pub(crate) hresult: String,
     #[serde(default)]
     pub(crate) error: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub(crate) volumes: Vec<BitLockerVolume>,
 }
 
@@ -115,6 +127,7 @@ pub(crate) struct BitLockerVolume {
     pub(crate) protection_status: Option<u32>,
     #[serde(default = "default_true")]
     pub(crate) protectors_ok: bool,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub(crate) protector_types: Vec<u32>,
 }
 
@@ -236,11 +249,16 @@ pub(crate) async fn scan_storage_reliability_and_bitlocker(
                 dbg.warn(format!("MSFT_PhysicalDisk failed: {}", snap.hresult))
                     .await;
             }
-            evaluate_storage_reliability(mid, &snap)
+            let mut res = evaluate_storage_reliability(mid, &snap);
+            if snap.ok {
+                res.physical_disks = Some(snap.disks);
+            }
+            res
         }
         None => StorageHealthScanResult {
             issues: Vec::new(),
             not_checked: vec![NOT_CHECKED_STORAGE_RELIABILITY.into()],
+            physical_disks: None,
         },
     };
     let bl =
@@ -263,37 +281,11 @@ pub(crate) async fn scan_storage_reliability_and_bitlocker(
             None => StorageHealthScanResult {
                 issues: Vec::new(),
                 not_checked: vec![NOT_CHECKED_BITLOCKER.into()],
+                physical_disks: None,
             },
         };
     out.extend(bl);
     out
-}
-
-fn advice(
-    id: String,
-    module_id: &str,
-    title: String,
-    sev: Severity,
-    body: (String, String, String),
-    steps: Vec<String>,
-) -> Issue {
-    let issue = Issue::new(
-        id,
-        module_id,
-        title,
-        "Storage & File System",
-        sev,
-        RiskScore::Low,
-        body.0,
-        body.1,
-        body.2,
-        steps,
-    )
-    .with_advice_only();
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue
-        .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
-        .with_fix_kind(kind)
 }
 
 fn build_reliability_issue(
@@ -408,18 +400,16 @@ fn build_reliability_issue(
         idx,
         used,
     );
-    Some(advice(
+    Some(storage_advice(
         id,
         module_id,
         format!("SSD/NVMe reliability warning for '{name}': {joined}"),
         sev,
-        (
-            format!(
-                "Storage reliability counters for '{name}' report {joined}.{note} Back up important data and check cooling or plan a drive replacement as needed."
-            ),
-            details,
-            "Back up important data and inspect the drive with its vendor tool".into(),
+        format!(
+            "Storage reliability counters for '{name}' report {joined}.{note} Back up important data and check cooling or plan a drive replacement as needed."
         ),
+        details,
+        "Back up important data and inspect the drive with its vendor tool",
         steps,
     ))
 }
@@ -507,12 +497,14 @@ fn build_bitlocker_issue(
         format!("{BY_HAND}{}", fill(s2)),
     ];
     let id = unique_id(&format!("{BITLOCKER_ISSUE_PREFIX}{kind}"), &slug, idx, used);
-    Some(advice(
+    Some(storage_advice(
         id,
         module_id,
         fill(title),
         Severity::Warning,
-        (fill(desc), details, fill(rec)),
+        fill(desc),
+        details,
+        fill(rec),
         steps,
     ))
 }

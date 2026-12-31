@@ -1,7 +1,7 @@
 //! Offline servicing: DISM, `pending.xml`, `CBS.log`, and pinned-ACL offline SFC.
 
+use super::OfflineModule;
 use super::target::{OfflineTarget, strip_verbatim_prefix};
-use super::{OfflineModule, first_line};
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::modules::system_integrity::{
     ComponentStoreHealth, SfcOutcome, cbs_unrepaired_corruption, last_sfc_run, scannow_finished,
@@ -472,7 +472,10 @@ impl OfflineModule {
             Err(format!(
                 "Offline DISM /RestoreHealth failed (exit code {:?}): {}",
                 out.exit_code,
-                first_line(&out, "no error detail")
+                match out.error_line() {
+                    "" => "no error detail",
+                    line => line,
+                }
             ))
         }
     }
@@ -489,7 +492,10 @@ impl OfflineModule {
             return Err(format!(
                 "Offline SFC failed (exit code {:?}): {}",
                 out.exit_code,
-                first_line(&out, "SFC error")
+                match out.error_line() {
+                    "" => "SFC error",
+                    line => line,
+                }
             ));
         }
         let (p, req) = (guard.path().to_path_buf(), self.require_admin_sfc_log_dir);
@@ -538,7 +544,10 @@ impl OfflineModule {
             return Err(format!(
                 "Offline DISM /RevertPendingActions failed (exit code {:?}): {}",
                 out.exit_code,
-                first_line(&out, "no error detail")
+                match out.error_line() {
+                    "" => "no error detail",
+                    line => line,
+                }
             ));
         }
         let deferred = out.exit_code == Some(DISM_DONE_RESTART_PENDING)

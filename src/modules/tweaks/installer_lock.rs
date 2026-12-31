@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::registry::{BackupSpec, RegView, SafeRegistry};
 use serde::Deserialize;
 use std::time::Duration;
@@ -33,44 +33,22 @@ struct RawMsiexec {
     ok: bool,
     #[serde(default)]
     count: Option<usize>,
-    #[serde(default)]
-    pids: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    pids: Vec<u32>,
     #[serde(default)]
     error: Option<String>,
 }
 
 pub fn parse_msiexec_processes_json(stdout: &str) -> Result<MsiexecProcessState, String> {
-    let t = stdout.trim();
-    if t.is_empty() {
-        return Err("msiexec.exe process query returned empty output".into());
-    }
-    let r: RawMsiexec = serde_json::from_str(t)
-        .map_err(|e| format!("Could not parse msiexec.exe process JSON: {e}"))?;
+    let r: RawMsiexec = parse_ps_json(stdout)?;
     if !r.ok {
         return Err(r
             .error
             .unwrap_or_else(|| "msiexec.exe process query failed".into()));
     }
-    let pids = match r.pids {
-        serde_json::Value::Null => vec![],
-        serde_json::Value::Number(n) => vec![
-            n.as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or("Invalid PID")?,
-        ],
-        serde_json::Value::Array(a) => a
-            .into_iter()
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|x| u32::try_from(x).ok())
-                    .ok_or("Invalid PID")
-            })
-            .collect::<Result<_, _>>()?,
-        other => return Err(format!("Unexpected pids payload: {other}")),
-    };
     Ok(MsiexecProcessState {
-        count: r.count.map_or(pids.len(), |c| c.max(pids.len())),
-        pids,
+        count: r.count.map_or(r.pids.len(), |c| c.max(r.pids.len())),
+        pids: r.pids,
     })
 }
 

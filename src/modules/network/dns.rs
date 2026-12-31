@@ -56,7 +56,7 @@ pub(super) fn dns_probe_failure(out: &CmdOutput) -> String {
         None => format!(
             "no address returned (exit code {:?}) {}",
             out.exit_code,
-            out.stderr.lines().next().unwrap_or("").trim()
+            out.error_line()
         )
         .trim_end()
         .to_string(),

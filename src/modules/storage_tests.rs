@@ -36,9 +36,8 @@ fn vss(u: &str, a: &str, x: &str) -> String {
 fn healthy() -> MockCommandRunner {
     let m = MockCommandRunner::new();
     let e1 = r#"{"drive":"C:","free_bytes":245482201088,"total_bytes":1799247360000}"#;
-    let e2 = r#"{"ok":true,"error_code":"","hresult":"","error":"","disks":[]}"#;
+    let e2 = r#"{"ok":true,"error_code":"","hresult":"","error":"","disks":[{"device_id":"0","friendly_name":"Samsung SSD 980 PRO 2TB","serial":"S1","unique_id":"eui.1","media_type":4,"bus_type":17,"health_status":0,"counter_ok":true,"has_counter":false}]}"#;
     let e3 = r#"{"ok":true,"supported":false,"error_code":"InvalidNamespace","hresult":"0x8004100e","error":"","volumes":[]}"#;
-    let e4 = r#"{"media_type":"4","bus_type":"17","name":"Samsung SSD 980 PRO 2TB"}"#;
     for (p, o) in [
         ("DirtyBitSet", "False\r\n"),
         ("Get-PhysicalDisk", DISKS),
@@ -47,7 +46,6 @@ fn healthy() -> MockCommandRunner {
         ("MSFT_Partition", PARTS),
         ("MSFT_PhysicalDiskToStorageReliabilityCounter", e2),
         ("Win32_EncryptableVolume", e3),
-        ("MSFT_PhysicalDisk", e4),
         (
             "behavior query DisableDeleteNotify",
             "NTFS DisableDeleteNotify = 0\r\n",
@@ -245,6 +243,43 @@ async fn space_winre_trim_and_vss_resize() {
         parse_fsutil_trim_disabled("NTFS DisableDeleteNotify = 0"),
         Some(false)
     );
+    // Single MSFT_PhysicalDisk spawn feeds both reliability and SSD TRIM detection; failure marks both unchecked.
+    let m_trim = healthy().with_override(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::ok("NTFS DisableDeleteNotify = 1\r\n"),
+    );
+    let trim_issues = iso(&m_trim).scan(None).await.unwrap();
+    assert!(
+        trim_issues
+            .iter()
+            .any(|i| i.id == "storage_ssd_trim_disabled")
+    );
+    assert_eq!(
+        m_trim
+            .executed()
+            .iter()
+            .filter(|c| c.contains("MSFT_PhysicalDisk"))
+            .count(),
+        1
+    );
+    for bad_rel in [
+        CmdOutput::failed(1, "wmi denied"),
+        CmdOutput::ok(
+            r#"{"ok":false,"error_code":"","hresult":"0x80041001","error":"fail","disks":[]}"#,
+        ),
+    ] {
+        let m_fail =
+            healthy().with_override("MSFT_PhysicalDiskToStorageReliabilityCounter", bad_rel);
+        let mod_fail = iso(&m_fail);
+        assert!(mod_fail.scan(None).await.unwrap().is_empty());
+        let nc = mod_fail.not_checked();
+        assert!(
+            nc.iter()
+                .any(|n| n == crate::modules::storage_reliability::NOT_CHECKED_STORAGE_RELIABILITY)
+                && nc.iter().any(|n| n == SSD_TRIM_NOT_CHECKED),
+            "{nc:?}"
+        );
+    }
     for (set, rb, ok) in [
         (
             CmdOutput::ok(""),
