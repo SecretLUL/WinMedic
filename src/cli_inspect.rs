@@ -324,6 +324,14 @@ fn live_reboot_pending() -> RebootPendingStatus {
     }
 }
 
+// `ModuleStatus::Failed(String)` serializes as `{"Failed": "..."}`; keep string fallback for legacy JSON.
+fn is_failed_module_status(status: &Value) -> bool {
+    status.get("Failed").is_some()
+        || status
+            .as_str()
+            .is_some_and(|st| matches!(st.to_ascii_lowercase().as_str(), "failed" | "error"))
+}
+
 fn render_status(v: &Value) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "Last scan: {}", s(v, "timestamp"));
@@ -373,12 +381,7 @@ fn render_status(v: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| {
-            matches!(
-                s(m, "status").to_ascii_lowercase().as_str(),
-                "failed" | "error"
-            )
-        })
+        .filter(|m| is_failed_module_status(&m["status"]))
         .map(|m| {
             let id = s(m, "id");
             let name = s(m, "name");
@@ -477,7 +480,7 @@ fn render_history(v: &Value) -> String {
             "[{}] [{}] [{}] {} -> {}{took}",
             s(e, "timestamp"),
             s(e, "action_type"),
-            s(e, "module"),
+            s(e, "module_id"),
             s(e, "title"),
             s(e, "status")
         );
@@ -494,6 +497,7 @@ mod tests {
     use super::*;
     use crate::app::scan_state::MAX_SCAN_STATE_BYTES as MAX_B;
     use crate::engine::issue::RiskScore;
+    use crate::modules::ModuleStatus;
     use crate::utils::test_tmp::TempDir;
     use std::{collections::HashSet, io::Write as _};
     const fn op(json: bool, redact: bool) -> InspectOptions {
@@ -545,11 +549,50 @@ mod tests {
         let arch = iss("a1", "storage", Severity::Warning).with_advice_only();
         let old = ScanSnapshot::from_issues_at(&[w("old")], 55, "2026-12-18 10:00:00");
         sn.save(&old).unwrap();
-        let st0 = ScanState::new(70, vec![crit, wt], vec![], Some(12)).with_archived(vec![arch]);
+        let mstats = vec![
+            (
+                "network".into(),
+                "Network".into(),
+                String::new(),
+                ModuleStatus::Passed,
+            ),
+            (
+                "devices".into(),
+                "Devices".into(),
+                String::new(),
+                ModuleStatus::Warning(1),
+            ),
+            (
+                "storage".into(),
+                "Storage".into(),
+                String::new(),
+                ModuleStatus::Failed("access denied".into()),
+            ),
+        ];
+        let st0 = ScanState::new(70, vec![crit, wt], mstats, Some(12)).with_archived(vec![arch]);
         st0.save_to(sp).unwrap();
         let sv = jv(&run_status_with(jr, &env));
         let rd = sv["scan_diff"]["resolved"][0]["id"] == "old";
         assert!(sv["health_score"] == 70 && sv["counts"]["open"] == 1 && rd);
+        let st_txt = run_status_with(t, &env);
+        assert!(
+            st_txt.exit_code == 0
+                && st_txt
+                    .stdout
+                    .as_deref()
+                    .unwrap()
+                    .lines()
+                    .any(|l| l == "Failed modules: Storage (storage)")
+        );
+        for (raw, exp) in [
+            (json!({"Failed": "denied"}), true),
+            (json!("failed"), true),
+            (json!("Error"), true),
+            (json!("Passed"), false),
+            (json!({"Warning": 1}), false),
+        ] {
+            assert_eq!(is_failed_module_status(&raw), exp);
+        }
         let sh = jv(&run_show_with("n1", jr, &env));
         let no_id = !sh["title"].as_str().unwrap().contains("AliceDev");
         assert!(sh["technical_details"] == "DETAIL_40" && no_id);
@@ -586,6 +629,13 @@ mod tests {
             let ok = h.exit_code == 0 && hv["returned"] == ret && hv["truncated"] == tr;
             assert!(ok && !h.stdout.unwrap().contains("AliceDev"));
         }
+        let ht = run_history_with(Some(2), t, &env);
+        let htext = ht.stdout.as_deref().unwrap();
+        assert!(
+            ht.exit_code == 0
+                && htext.contains("[2026-12-18 10:00:00] [FIX] [n] e21 -> OK")
+                && !htext.contains("[]")
+        );
         let over = vec![b' '; MAX_B as usize + 16];
         let v99 =
             br#"{"format":99,"timestamp":"t","health_score":1,"issues":[],"module_statuses":[]}"#;
