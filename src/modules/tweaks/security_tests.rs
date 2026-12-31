@@ -131,11 +131,18 @@ async fn scripts_bcd_scan_and_pcr11_fix() {
             "bcdedit.exe /enum {current}",
             CmdOutput::ok("identifier {current}\r\nnumproc 4\r\n"),
         );
-    let np = build(m, d.path(), false)
+    let np = build(m.clone(), d.path(), false)
         .with_cpu_count(Arc::new(|| 4))
         .scan(None)
         .await
         .unwrap();
+    assert_eq!(
+        m.executed()
+            .iter()
+            .filter(|c| c.contains("BcdStore"))
+            .count(),
+        1
+    );
     assert!(
         np.iter()
             .find(|i| i.id == BCD_NUMPROC_ID)

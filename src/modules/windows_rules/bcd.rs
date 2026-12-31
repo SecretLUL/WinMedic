@@ -20,6 +20,18 @@ pub const BCD_TYPE_SAFE_BOOT: u32 = 0x2500_0080;
 pub const BCD_TYPE_TEST_SIGNING: u32 = 0x1600_0049;
 /// `BcdLibraryBoolean_DisableIntegrityChecks` (`nointegritychecks`).
 pub const BCD_TYPE_NO_INTEGRITY_CHECKS: u32 = 0x1600_0048;
+/// `BcdOSLoaderInteger_HypervisorLaunchType` (`hypervisorlaunchtype`: 0=Off, 1=Auto).
+pub const BCD_TYPE_HYPERVISOR_LAUNCH_TYPE: u32 = 0x2500_00F0;
+
+/// Parsed `hypervisorlaunchtype` state on a Windows boot loader entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HypervisorLaunchType {
+    #[default]
+    NotSet,
+    Off,
+    Auto,
+    Unknown,
+}
 
 /// A BCD element monitored by WinMedic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +101,7 @@ pub struct BcdState {
     pub safeboot: Option<String>,
     pub testsigning: Option<bool>,
     pub nointegritychecks: Option<bool>,
+    pub hypervisorlaunchtype: HypervisorLaunchType,
 }
 
 /// Target evaluation mode controlling which BCD traps apply.
@@ -297,6 +310,13 @@ pub fn parse_bcd_wmi_json(stdout: &str) -> Result<BcdState, String> {
             BCD_TYPE_NO_INTEGRITY_CHECKS => {
                 state.nointegritychecks = el.boolean;
             }
+            BCD_TYPE_HYPERVISOR_LAUNCH_TYPE => {
+                state.hypervisorlaunchtype = match el.integer.as_ref().and_then(parse_u64_value) {
+                    Some(0) => HypervisorLaunchType::Off,
+                    Some(1) => HypervisorLaunchType::Auto,
+                    _ => HypervisorLaunchType::Unknown,
+                };
+            }
             _ => {}
         }
     }
@@ -312,6 +332,34 @@ pub fn parse_bcd_wmi_fallback_cpus(stdout: &str) -> u64 {
         .ok()
         .and_then(|resp| resp.logical_cpus)
         .unwrap_or(0)
+}
+
+fn parse_bcdedit_hypervisor_launch_type(value: &str) -> HypervisorLaunchType {
+    match value.trim().to_lowercase().as_str() {
+        "off" | "0" | "aus" | "désactivé" | "desactivado" | "disattivato" | "desativado"
+        | "uit" | "выкл" | "выкл." => HypervisorLaunchType::Off,
+        "auto"
+        | "1"
+        | "automatisch"
+        | "automatique"
+        | "automático"
+        | "automatico"
+        | "авто"
+        | "авто."
+        | "автоматически"
+        | "automatyczny"
+        | "automatycznie"
+        | "automatisk"
+        | "otomatik"
+        | "automaticky"
+        | "automatický"
+        | "automatikus"
+        | "automaattinen"
+        | "自動"
+        | "自动"
+        | "자동" => HypervisorLaunchType::Auto,
+        _ => HypervisorLaunchType::Unknown,
+    }
 }
 
 /// Parse an unambiguous boolean token printed by `bcdedit /enum`.
@@ -421,6 +469,10 @@ pub fn parse_bcdedit_enum(stdout: &str, logical_cpus: u64) -> Result<BcdState, S
             "nointegritychecks" => {
                 saw_bcd_entry = true;
                 state.nointegritychecks = parse_bcdedit_bool(rest);
+            }
+            "hypervisorlaunchtype" => {
+                saw_bcd_entry = true;
+                state.hypervisorlaunchtype = parse_bcdedit_hypervisor_launch_type(rest);
             }
             _ => {}
         }
