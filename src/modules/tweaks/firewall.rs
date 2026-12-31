@@ -4,7 +4,9 @@ use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severit
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::utils::cmd::CommandRunner;
 use crate::utils::registry::{self, BackupSpec, RegKeyValues, RegView, SafeRegistry};
-use crate::utils::service::{self, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_START_PENDING};
+#[cfg(test)]
+use crate::utils::service::SERVICE_RUNNING;
+use crate::utils::service::{self, EnsureRunningOptions, RestartPolicy, StartPoll};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -492,25 +494,28 @@ async fn apply(
     ok_pfx: &str,
     still: impl Fn(&FirewallSnapshot, FirewallProfileName) -> bool,
 ) -> Result<String, String> {
-    if let Ok(Some(SERVICE_DISABLED)) = service::start_type(runner, "mpssvc").await {
-        return Err("MpsSvc is disabled.".into());
-    }
-    if let Ok(Some(st)) = service::state(runner, "mpssvc").await
-        && !matches!(st, SERVICE_RUNNING | SERVICE_START_PENDING)
-    {
-        if !cfg.auto_restart_services {
-            return Err("MpsSvc is stopped and auto-restart is off.".into());
-        }
-        let _ = runner
-            .run("net.exe", &["start", "mpssvc"], Duration::from_secs(20))
-            .await;
-        if !matches!(
-            service::state(runner, "mpssvc").await,
-            Ok(Some(SERVICE_RUNNING | SERVICE_START_PENDING))
-        ) {
-            return Err("Could not start MpsSvc.".into());
-        }
-    }
+    let policy = if cfg.auto_restart_services {
+        RestartPolicy::AllowStart
+    } else {
+        RestartPolicy::AllowOnlyIfAlreadyRunning
+    };
+    service::ensure_running(
+        runner,
+        "mpssvc",
+        EnsureRunningOptions {
+            policy,
+            poll: StartPoll::IMMEDIATE,
+        },
+    )
+    .await
+    .map_err(|e| {
+        e.format_for(
+            "Windows Defender Firewall (mpssvc)",
+            "MpsSvc is stopped and auto-restart is off.",
+            "Enable it first (or repair it under Tweaks & Policies).",
+            "",
+        )
+    })?;
     let baks: Vec<_> = targets
         .iter()
         .map(|&p| {

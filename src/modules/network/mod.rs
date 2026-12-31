@@ -1,7 +1,6 @@
 mod adapters;
 pub mod capi2;
 mod dns;
-mod ncsi;
 mod nrpt;
 mod proxy;
 pub mod routes;
@@ -13,7 +12,6 @@ mod tests;
 
 pub use adapters::{AdapterIpv4, PhysicalAdapter, parse_adapters, parse_physical_adapters};
 pub use dns::{dns_probe_resolved, server_timed_out, static_dns_servers};
-pub use ncsi::ncsi_probing_disabled;
 pub use nrpt::{NrptRule, NrptServersKind, parse_nrpt_rules};
 pub use proxy::{
     ProxyProbe, WinHttpProxy, pac_url_endpoint, pac_url_is_on_this_pc, proxy_endpoints,
@@ -23,7 +21,6 @@ pub use winsock::{WinsockProvider, provider_is_missing, winsock_catalog_provider
 
 use adapters::*;
 use dns::*;
-use ncsi::*;
 use nrpt::*;
 use proxy::*;
 use winsock::WINSOCK_CATALOG;
@@ -71,7 +68,7 @@ const NCSI_RULE: RegRule = RegRule {
     checks: &[RegCheck {
         root: RegRoot::HklmSystemCcs,
         subkey: r"Services\NlaSvc\Parameters\Internet",
-        value: NCSI_ACTIVE_PROBING_VALUE,
+        value: "EnableActiveProbing",
         view: RegView::Default,
         fault: RegCondition::DwordEq(0),
         fix: RegFix::SetDword(1),

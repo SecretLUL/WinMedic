@@ -13,7 +13,7 @@ use crate::utils::registry::{
     WindowsRegistryStore,
 };
 use crate::utils::service::{
-    self, RestartOutcome, SERVICE_DISABLED, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
+    self, RestartOutcome, SERVICE_DISABLED, ScopedStopOutput, ScopedStopPolicy,
 };
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -442,20 +442,14 @@ impl SearchIndexModule {
             },
         )
         .await;
-        let note = |r: &RestartOutcome| {
-            r.error_note(
+        let ScopedStopOutput { restart, .. } = out.map_err(|e| {
+            e.format_error(
+                "Skipped: rebuilding the Windows Search index requires stopping and restarting WSearch. Turn on 'Restart services automatically' in the settings.",
+                &format!("so {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was not modified"),
                 "WSearch was started again cleanly.",
                 "Start WSearch manually or restart Windows.",
                 "Start WSearch manually or restart Windows.",
             )
-        };
-        let ScopedStopOutput { restart, .. } = out.map_err(|e| match e {
-            ScopedStopError::RestartDisallowed => "Skipped: rebuilding the Windows Search index requires stopping and restarting WSearch. Turn on 'Restart services automatically' in the settings.".into(),
-            ScopedStopError::NotInstalled(_) => "Aborted: the Windows Search service (WSearch) is not installed on this system.".into(),
-            ScopedStopError::Disabled(_) => "Aborted: the Windows Search service (WSearch) is disabled. Re-enable WSearch first before rebuilding the search index.".into(),
-            ScopedStopError::ConfigQueryFailed { error, .. } => error,
-            ScopedStopError::StopFailed { error, restart } => format!("Aborted: {error}, so {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was not modified. {}", note(&restart)),
-            ScopedStopError::WorkFailed { error, restart } => format!("{error} {}", note(&restart)),
         })?;
         match restart {
             RestartOutcome::AllRunning => {}

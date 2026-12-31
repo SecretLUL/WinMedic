@@ -6,7 +6,7 @@ use crate::modules::{ModuleConfig, ModuleProgress, Unchecked, send_progress};
 use crate::utils::cmd::CommandRunner;
 use crate::utils::registry::SafeRegistry;
 pub(super) use crate::utils::service::StartMode;
-use crate::utils::service::{self, EnableError, EnableStartOutcome, StartAfterEnable};
+use crate::utils::service::{self, StartAfterEnable};
 use Severity::{Critical, Info, Warning};
 use StartMode::{Auto, DelayedAuto, Demand};
 use std::time::Duration;
@@ -342,33 +342,13 @@ pub(super) async fn fix(
     };
     let outcome = service::enable_service(runner, svc.name, svc.restore, start_after)
         .await
-        .map_err(|err| match err {
-            EnableError::ConfigFailed(e) | EnableError::ReadbackFailed(e) => e,
-            EnableError::StillDisabled => format!(
-                "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
-                svc.name
-            ),
-            EnableError::ServiceMissing => format!(
-                "Windows accepted the change for '{}' but its start type could not be verified (service not found)",
-                svc.name
-            ),
-        })?;
-    let set = format!(
-        "'{}' is set to start {} again.",
-        svc.display,
-        svc.restore.label()
-    );
-    Ok(match outcome.start {
-        EnableStartOutcome::NotRequested => set,
-        EnableStartOutcome::SkippedByPolicy => format!(
-            "{set} Starting it was skipped because 'Restart services automatically' is off."
+        .map_err(|err| err.format_for(svc.name))?;
+    Ok(outcome.start.format_summary(
+        &format!(
+            "'{}' is set to start {} again",
+            svc.display,
+            svc.restore.label()
         ),
-        EnableStartOutcome::Running(_) => format!("{set} It is now running."),
-        EnableStartOutcome::NotRunning(Some(st)) => {
-            format!("{set} Not running yet (state {st}); Windows will start it at restart.")
-        }
-        EnableStartOutcome::NotRunning(None) | EnableStartOutcome::StateUnverified(_) => {
-            format!("{set} Running state could not be verified; Windows will start it at restart.")
-        }
-    })
+        "Windows will start it at restart.",
+    ))
 }

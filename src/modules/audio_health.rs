@@ -8,9 +8,8 @@ use crate::utils::cmd::{CommandRunner, ps_single_quoted};
 use crate::utils::event_xml::EventRecord;
 pub use crate::utils::service::SERVICE_DEMAND_START;
 use crate::utils::service::{
-    self, ERROR_SERVICE_NEVER_STARTED, EnsureRunningError, EnsureRunningOptions,
-    EnsureRunningOutcome, RestartPolicy, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED,
-    ServiceStatus, StartPoll,
+    self, ERROR_SERVICE_NEVER_STARTED, EnsureRunningOptions, EnsureRunningOutcome, RestartPolicy,
+    SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, ServiceStatus, StartPoll,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -507,32 +506,13 @@ pub async fn repair_service_status(
             "Started {disp} ({svc}) and verified it is running (STATE {}).",
             a.state
         ))),
-        Err(EnsureRunningError::RestartDisallowed) => Err(format!(
-            "Skipped: starting {disp} ({svc}) requires 'Restart services automatically' to be enabled in Settings. Turn on 'Restart services automatically' or start {svc} manually in services.msc."
-        )),
-        Err(EnsureRunningError::NotInstalled) => Err(format!(
-            "Service '{svc}' is not installed - nothing was changed."
-        )),
-        Err(EnsureRunningError::Disabled) => Err(format!(
-            "{disp} ({svc}) is disabled (START_TYPE {SERVICE_DISABLED}) and cannot be started. Enable it first (or repair it under Tweaks & Policies). Nothing was changed."
-        )),
-        Err(EnsureRunningError::QueryFailed(e) | EnsureRunningError::StartCommandError(e)) => {
-            Err(e)
-        }
-        Err(EnsureRunningError::VerifyFailed(e)) => Err(format!(
-            "Attempted to start {disp} ({svc}), but its state could not be verified: {e}"
-        )),
-        Err(EnsureRunningError::Disappeared) => Err(format!(
-            "Attempted to start {disp} ({svc}), but the service disappeared."
-        )),
-        Err(EnsureRunningError::DidNotStart {
-            status: a,
-            start_output,
-        }) => Err(format!(
-            "{disp} ({svc}) did not start (STATE {}, WIN32_EXIT_CODE {}){}. Check its dependencies and audio driver.",
-            a.state,
-            a.exit_code,
-            service::format_start_output_detail(&start_output)
+        Err(err) => Err(err.format_for(
+            &format!("{disp} ({svc})"),
+            &format!(
+                "Skipped: starting {disp} ({svc}) requires 'Restart services automatically' to be enabled in Settings. Turn on 'Restart services automatically' or start {svc} manually in services.msc."
+            ),
+            "Enable it first (or repair it under Tweaks & Policies).",
+            "Check its dependencies and audio driver.",
         )),
     }
 }

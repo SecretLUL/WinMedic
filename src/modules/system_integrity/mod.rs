@@ -23,15 +23,13 @@ pub use wmi_appx::{
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
 use crate::modules::service_chain;
 use crate::modules::tweaks::device_name;
+use crate::modules::windows_rules::{ServiceRule, ServiceTarget, evaluate_service_rule};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleProgress, SERVICING_TIMEOUT, console_lines, dism_finished,
     dism_restart_note, send_progress,
 };
 use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
-use crate::utils::service::{
-    self, EnableError, EnableStartOutcome, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_STOPPED,
-    StartAfterEnable, StartMode,
-};
+use crate::utils::service::{self, SERVICE_RUNNING, StartAfterEnable, StartMode};
 use dism::{
     DISM_CHECK_HEALTH_ARGS, DISM_RESTORE_HEALTH_ARGS, Dismount, MEDIA_TIMEOUT,
     STORE_REPORT_TAIL_BYTES, dism_code, dism_failure, only_backups_missing,
@@ -57,6 +55,13 @@ const RECOVERY_NOT_CHECKED: &str =
 const WMI_NOT_CHECKED: &str = "WMI was not checked: Windows did not answer the probe.";
 const APP_PACKAGES_NOT_CHECKED: &str =
     "The app packages were not checked: Windows did not list them.";
+const VSS_SERVICE_RULE: ServiceRule = ServiceRule {
+    name: "vss",
+    display: "Volume Shadow Copy service (VSS)",
+    restore: StartMode::Demand,
+    severity: Severity::Warning,
+    impact: "Windows can create neither system restore points nor consistent backups.",
+};
 
 pub struct SystemIntegrityModule {
     runner: Arc<dyn CommandRunner>,
@@ -604,27 +609,33 @@ impl SystemIntegrityModule {
         )
         .await;
         sleep(Duration::from_millis(150)).await;
-        match service::start_type(&*self.runner, "vss").await {
-            Ok(Some(SERVICE_DISABLED)) => {
-                let mut steps = vec!["sc config vss start= demand".to_string()];
+        match evaluate_service_rule(&ServiceTarget::OnlineScm(&*self.runner), &VSS_SERVICE_RULE)
+            .await
+        {
+            Ok(true) => {
+                let mut steps = vec![format!(
+                    "sc config {} start= {}",
+                    VSS_SERVICE_RULE.name,
+                    VSS_SERVICE_RULE.restore.sc_arg()
+                )];
                 if self.restart_services {
-                    steps.push("net start vss".to_string());
+                    steps.push(format!("net start {}", VSS_SERVICE_RULE.name));
                 }
                 Some(
                     self.issue(
                         "sys_vss_disabled",
-                        "Volume Shadow Copy service (VSS) is disabled",
-                        Severity::Warning,
+                        format!("{} is disabled", VSS_SERVICE_RULE.display),
+                        VSS_SERVICE_RULE.severity,
                         RiskScore::Low,
-                        "The VSS service is disabled, so Windows can create neither system restore points nor consistent backups.",
-                        "sc qc vss: START_TYPE 4 (DISABLED)",
+                        format!("The VSS service is disabled, so {}", VSS_SERVICE_RULE.impact),
+                        format!("sc qc {}: START_TYPE 4 (DISABLED)", VSS_SERVICE_RULE.name),
                         "Reset the VSS service start type to 'Manual/Demand' and enable the service",
                         steps,
                     )
                     .with_benefit(RepairBenefit::Recovery),
                 )
             }
-            Ok(Some(_)) => {
+            Ok(false) => {
                 send_progress(
                     progress_tx,
                     self.id(),
@@ -635,7 +646,7 @@ impl SystemIntegrityModule {
                 .await;
                 None
             }
-            Ok(None) | Err(_) => {
+            Err(_) => {
                 self.skip_not_checked(
                     progress_tx,
                     VSS_NOT_CHECKED,
@@ -927,30 +938,18 @@ impl DiagnosticModule for SystemIntegrityModule {
                 }
             }
             "sys_vss_disabled" => {
-                let outcome = service::enable_service(&*self.runner, "vss", StartMode::Demand, StartAfterEnable::IfAllowed(self.restart_services))
-                    .await
-                    .map_err(|err| match err {
-                        EnableError::ConfigFailed(e) | EnableError::ReadbackFailed(e) => e,
-                        EnableError::StillDisabled => "Windows accepted the change but VSS is still disabled - a group policy may enforce it".to_string(),
-                        EnableError::ServiceMissing => "Windows accepted the change for VSS, but its start type could not be verified (service not found)".to_string(),
-                    })?;
-                Ok(match outcome.start {
-                    EnableStartOutcome::SkippedByPolicy | EnableStartOutcome::NotRequested =>
-                        "Volume Shadow Copy (VSS) service set to start on demand. Starting it was skipped because 'Restart services automatically' is off in the settings.".to_string(),
-                    EnableStartOutcome::Running(_) =>
-                        "Volume Shadow Copy (VSS) service set to start on demand and started.".to_string(),
-                    EnableStartOutcome::NotRunning(state) => format!(
-                        "Volume Shadow Copy (VSS) service set to start on demand, but it did not start ({}). Windows starts VSS on demand when a shadow copy is requested.",
-                        match state {
-                            Some(SERVICE_STOPPED) => "it is stopped".to_string(),
-                            Some(other) => format!("state {other}"),
-                            None => "its state is unknown".to_string(),
-                        }
-                    ),
-                    EnableStartOutcome::StateUnverified(e) => format!(
-                        "Volume Shadow Copy (VSS) service set to start on demand; whether it started could not be checked: {e}"
-                    ),
-                })
+                let outcome = service::enable_service(
+                    &*self.runner,
+                    VSS_SERVICE_RULE.name,
+                    VSS_SERVICE_RULE.restore,
+                    StartAfterEnable::IfAllowed(self.restart_services),
+                )
+                .await
+                .map_err(|err| err.format_for("VSS"))?;
+                Ok(outcome.start.format_summary(
+                    "Volume Shadow Copy (VSS) service set to start on demand",
+                    "Windows starts VSS on demand when a shadow copy is requested.",
+                ))
             }
             "sys_winre_disabled" => {
                 let out = self

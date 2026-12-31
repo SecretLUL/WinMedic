@@ -20,7 +20,7 @@ use crate::utils::{
     },
     service::{
         self, RestartOutcome, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED,
-        ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
+        ScopedStopOutput, ScopedStopPolicy,
     },
     static_facts::StaticFactsCache,
 };
@@ -289,33 +289,30 @@ impl DevicesModule {
     }
 
     async fn clear_print_queue(&self) -> Result<String, String> {
-        let note = |r: &RestartOutcome| {
-            r.error_note(
-                "The stopped services were started again.",
-                "Restart Windows to start them.",
-                "Restart Windows if printing fails.",
-            )
-        };
         let pol = ScopedStopPolicy {
             auto_restart_services: self.restart_services,
             require_enabled: false,
         };
-        let out = service::with_stopped_services(self.runner.clone(), &[SPOOLER], pol, || async {
-            Ok::<_, String>(
-                read_files(&self.spool_dir)?
-                    .into_iter()
-                    .filter(|e| std::fs::remove_file(e.path()).is_ok())
-                    .count(),
-            )
-        })
-        .await;
-        let ScopedStopOutput { value: n, restart } = match out {
-            Ok(v) => v,
-            Err(ScopedStopError::RestartDisallowed) => return Err("Skipped: clearing the print queue stops the print spooler and starts it again. Turn on 'Restart services automatically' in the settings.".into()),
-            Err(ScopedStopError::StopFailed { error, restart }) => return Err(format!("{error}, so no print job was deleted. {}", note(&restart))),
-            Err(ScopedStopError::WorkFailed { error, restart }) => return Err(format!("The print queue could not be cleared: {error}. {}", note(&restart))),
-            Err(ScopedStopError::NotInstalled(s) | ScopedStopError::Disabled(s) | ScopedStopError::ConfigQueryFailed { error: s, .. }) => return Err(s),
-        };
+        let ScopedStopOutput { value: n, restart } =
+            service::with_stopped_services(self.runner.clone(), &[SPOOLER], pol, || async {
+                Ok::<_, String>(
+                    read_files(&self.spool_dir)
+                        .map_err(|e| format!("The print queue could not be cleared: {e}."))?
+                        .into_iter()
+                        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+                        .count(),
+                )
+            })
+            .await
+            .map_err(|e| {
+                e.format_error(
+                    "Skipped: clearing the print queue stops the print spooler and starts it again. Turn on 'Restart services automatically' in the settings.",
+                    "so no print job was deleted",
+                    "The stopped services were started again.",
+                    "Restart Windows to start them.",
+                    "Restart Windows if printing fails.",
+                )
+            })?;
         let down = match restart {
             RestartOutcome::AllRunning => vec![],
             RestartOutcome::NotRunning(l) => l,

@@ -7,7 +7,6 @@ use crate::utils::service::{
     SERVICE_RUNNING, SERVICE_STOPPED, ServiceConfig, ServiceStatus,
 };
 use std::collections::HashMap;
-use std::time::Duration;
 
 const MAX_DEPTH: usize = 6;
 const DEVICE_DISABLED: u32 = 22;
@@ -145,12 +144,7 @@ impl Walker<'_> {
         if let Some(known) = self.configs.get(&key) {
             return known.clone();
         }
-        let cfg = self
-            .runner
-            .run("sc.exe", &["qc", name], Duration::from_secs(8))
-            .await
-            .ok()
-            .and_then(|o| service::parse_config(&o.stdout));
+        let cfg = service::config(self.runner, name).await.ok().flatten();
         self.configs.insert(key, cfg.clone());
         cfg
     }
@@ -220,24 +214,6 @@ impl Walker<'_> {
     }
 }
 
-async fn service_statuses(runner: &dyn CommandRunner) -> Result<Vec<ServiceStatus>, String> {
-    let out = runner
-        .run(
-            "sc.exe",
-            &["query", "type=", "service", "state=", "all"],
-            Duration::from_secs(30),
-        )
-        .await?;
-    let statuses = service::parse_status_list(&out.stdout);
-    if !out.success || statuses.is_empty() {
-        return Err(format!(
-            "sc query listed no services (exit code {:?})",
-            out.exit_code
-        ));
-    }
-    Ok(statuses)
-}
-
 pub async fn failing_chains(
     runner: &dyn CommandRunner,
     devices: &[PnpDevice],
@@ -249,7 +225,7 @@ pub async fn failing_chains(
 }
 
 pub async fn failing(runner: &dyn CommandRunner, devices: &[PnpDevice]) -> Result<Failing, String> {
-    let statuses = service_statuses(runner).await?;
+    let statuses = service::all_statuses(runner).await?;
     let mut w = Walker {
         runner,
         statuses: &statuses,
@@ -275,7 +251,7 @@ pub async fn chains_from_service(
     devices: &[PnpDevice],
     name: &str,
 ) -> Result<Vec<Chain>, String> {
-    let statuses = service_statuses(runner).await?;
+    let statuses = service::all_statuses(runner).await?;
     let Some(s) = statuses
         .iter()
         .find(|s| s.name.eq_ignore_ascii_case(name) && s.state != SERVICE_RUNNING)

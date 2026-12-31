@@ -4,9 +4,7 @@ use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
 use crate::utils::event_xml::{EventRecord, log_query, logged_at, query_events};
-use crate::utils::service::{
-    self, RestartOutcome, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
-};
+use crate::utils::service::{self, RestartOutcome, ScopedStopOutput, ScopedStopPolicy};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,13 +199,6 @@ async fn fix_capi2_cache_with_temp_dir(
     auto_restart: bool,
     temp_dir: &Path,
 ) -> Result<String, String> {
-    let note = |r: &RestartOutcome| {
-        r.error_note(
-            "cryptsvc restarted.",
-            "Restart Windows to start cryptsvc.",
-            "Restart Windows if TLS fails.",
-        )
-    };
     let rw = runner.clone();
     let outcome = service::with_stopped_services(
         runner.clone(),
@@ -257,25 +248,15 @@ async fn fix_capi2_cache_with_temp_dir(
     let ScopedStopOutput {
         value: cleared,
         restart,
-    } = match outcome {
-        Ok(o) => o,
-        Err(ScopedStopError::RestartDisallowed) => return Err(SKIP_MSG.into()),
-        Err(ScopedStopError::Disabled(_)) => {
-            return Err(
-                "Cryptographic Services (cryptsvc) is disabled; re-enable it first.".into(),
-            );
-        }
-        Err(ScopedStopError::NotInstalled(_)) => return Err("cryptsvc is not installed.".into()),
-        Err(ScopedStopError::ConfigQueryFailed { error, .. }) => {
-            return Err(format!("Could not query cryptsvc: {error}"));
-        }
-        Err(ScopedStopError::StopFailed { error, restart }) => {
-            return Err(format!("{error}. {}", note(&restart)));
-        }
-        Err(ScopedStopError::WorkFailed { error, restart }) => {
-            return Err(format!("{error}. {}", note(&restart)));
-        }
-    };
+    } = outcome.map_err(|e| {
+        e.format_error(
+            SKIP_MSG,
+            "",
+            "cryptsvc restarted.",
+            "Restart Windows to start cryptsvc.",
+            "Restart Windows if TLS fails.",
+        )
+    })?;
     match restart {
         RestartOutcome::AllRunning => {}
         RestartOutcome::NotRunning(nr) => {
