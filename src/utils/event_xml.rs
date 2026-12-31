@@ -92,7 +92,7 @@ pub fn read_xml_output(
             out.exit_code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            out.error_detail().lines().next().unwrap_or("")
+            out.error_line()
         ));
     }
     Ok(out.stdout)

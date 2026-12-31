@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::Unchecked;
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CommandRunner, parse_ps_json};
 use crate::utils::event_xml::{self, EventRecord};
 use crate::utils::registry::{self, RegKeyValues, RegView, SafeRegistry};
 use serde::Deserialize;
@@ -49,12 +49,7 @@ struct RawFw {
 }
 
 pub fn parse_firmware_powershell_json(stdout: &str) -> Result<FirmwareType, String> {
-    let t = stdout.trim();
-    if t.is_empty() {
-        return Err("Firmware type query returned empty output".into());
-    }
-    let r: RawFw =
-        serde_json::from_str(t).map_err(|e| format!("Could not parse firmware type JSON: {e}"))?;
+    let r: RawFw = parse_ps_json(stdout)?;
     if !r.ok {
         return Err(r
             .error

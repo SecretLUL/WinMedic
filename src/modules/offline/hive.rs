@@ -162,7 +162,7 @@ impl MountedHiveGuard {
                 "reg load {} failed (exit code {:?}): {}",
                 guard.mount_key,
                 o.exit_code,
-                super::cmd_detail(&o)
+                o.error_detail()
             )),
             Err(e) => Err(e.into()),
         }
@@ -200,7 +200,7 @@ impl MountedHiveGuard {
                 "reg unload {} failed (exit code {:?}): {}",
                 self.mount_key,
                 out.exit_code,
-                super::cmd_detail(&out)
+                out.error_detail()
             ));
         }
         if self.allow_sync_fallback {

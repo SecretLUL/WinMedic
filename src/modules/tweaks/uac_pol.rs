@@ -11,7 +11,7 @@ pub use crate::modules::windows_rules::policies::{
 use crate::modules::windows_rules::{RuleTarget, evaluate_reg_rule, fix_reg_rule};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::{CommandRunner, ps_single_quoted};
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_single_quoted, ps_vec_or_one};
 use crate::utils::registry::{RegistryStore, SafeRegistry};
 use crate::utils::system_info::on_fixed_drive;
 use serde::Deserialize;
@@ -254,6 +254,16 @@ pub struct OrphanedAvProduct {
     pub missing_paths: Vec<PathBuf>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawAvProduct {
+    display_name: Option<String>,
+    instance_guid: Option<String>,
+    product_state: Option<u32>,
+    path_to_signed_product_exe: Option<String>,
+    path_to_signed_reporting_exe: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawAv {
     #[serde(default)]
@@ -264,16 +274,12 @@ struct RawAv {
     error: Option<String>,
     #[serde(default)]
     error_id: Option<String>,
-    #[serde(default)]
-    products: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    products: Vec<RawAvProduct>,
 }
 
 pub fn parse_av_products_json(stdout: &str) -> Result<AvQueryResult, String> {
-    let t = stdout.trim();
-    if t.is_empty() {
-        return Err("Empty AV JSON".into());
-    }
-    let raw: RawAv = serde_json::from_str(t).map_err(|e| format!("Invalid AV JSON: {e}"))?;
+    let raw: RawAv = parse_ps_json(stdout)?;
     if !raw.ok {
         return if raw.namespace_missing {
             Ok(AvQueryResult::NamespaceUnavailable)
@@ -284,28 +290,16 @@ pub fn parse_av_products_json(stdout: &str) -> Result<AvQueryResult, String> {
             ))
         };
     }
-    let objs: Vec<_> = match &raw.products {
-        serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_object()).collect(),
-        serde_json::Value::Object(m) => vec![m],
-        _ => vec![],
-    };
-    let gs = |o: &serde_json::Map<String, serde_json::Value>, k| {
-        o.get(k)
-            .and_then(|v| v.as_str())
-            .map_or("", str::trim)
-            .to_string()
-    };
+    let trim = |s: Option<String>| s.as_deref().unwrap_or_default().trim().to_string();
     Ok(AvQueryResult::Products(
-        objs.into_iter()
-            .map(|o| AvProduct {
-                display_name: gs(o, "display_name"),
-                instance_guid: gs(o, "instance_guid"),
-                product_state: o
-                    .get("product_state")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|n| u32::try_from(n).ok()),
-                path_to_signed_product_exe: gs(o, "path_to_signed_product_exe"),
-                path_to_signed_reporting_exe: gs(o, "path_to_signed_reporting_exe"),
+        raw.products
+            .into_iter()
+            .map(|p| AvProduct {
+                display_name: trim(p.display_name),
+                instance_guid: trim(p.instance_guid),
+                product_state: p.product_state,
+                path_to_signed_product_exe: trim(p.path_to_signed_product_exe),
+                path_to_signed_reporting_exe: trim(p.path_to_signed_reporting_exe),
             })
             .collect(),
     ))

@@ -3,7 +3,7 @@ use crate::modules::windows_rules::{
     RuleTarget, ServiceRule, ServiceTarget, evaluate_service_rule, fix_service_rule_in_registry,
 };
 use crate::modules::{ModuleConfig, ModuleProgress, Unchecked, send_progress};
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CommandRunner, parse_ps_json};
 use crate::utils::registry::SafeRegistry;
 pub(super) use crate::utils::service::StartMode;
 use crate::utils::service::{self, StartAfterEnable};
@@ -160,12 +160,7 @@ pub struct WirelessHardware {
 }
 
 pub fn parse_wireless_hardware(stdout: &str) -> Result<WirelessHardware, String> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Err("Wireless hardware CIM query returned empty output".to_string());
-    }
-    serde_json::from_str(trimmed)
-        .map_err(|e| format!("Could not parse wireless hardware JSON: {e}"))
+    parse_ps_json(stdout)
 }
 
 pub(super) const SERVICES_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services";

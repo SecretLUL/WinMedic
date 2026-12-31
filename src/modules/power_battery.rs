@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner, parse_ps_json};
+use crate::utils::cmd::{CommandRunner, SystemCommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, logged_at, query_events_traced, system_log_query};
 use chrono::{DateTime, Local, TimeDelta, Utc};
@@ -608,18 +608,6 @@ pub fn sleep_requests_finding(module_id: &str, entries: &[PowerRequestEntry]) ->
     ))
 }
 
-/// PowerShell 5.1 collapses 1-element nested arrays into a bare JSON object.
-fn vec_or_one<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    de: D,
-) -> Result<Vec<T>, D::Error> {
-    match serde_json::Value::deserialize(de)? {
-        serde_json::Value::Null => Ok(Vec::new()),
-        serde_json::Value::Array(items) => items.into_iter().map(serde_json::from_value).collect(),
-        other => serde_json::from_value(other).map(|one| vec![one]),
-    }
-    .map_err(serde::de::Error::custom)
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct WmiBatteryCapacity {
@@ -646,9 +634,9 @@ pub struct BatteryQueryResult {
     pub wmi_ok: bool,
     #[serde(default)]
     pub error: Option<String>,
-    #[serde(default, deserialize_with = "vec_or_one")]
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub wmi_batteries: Vec<WmiBatteryCapacity>,
-    #[serde(default, deserialize_with = "vec_or_one")]
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
     pub win32_batteries: Vec<Win32BatteryInfo>,
 }
 

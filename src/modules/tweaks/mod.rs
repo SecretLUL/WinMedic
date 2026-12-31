@@ -296,7 +296,8 @@ impl DiagnosticModule for TweaksModule {
         issues.extend(devices::scan(r, &safe, cfg, (self.ram)(), nc, &tx).await);
         issues.extend(policies::scan(r, &safe, cfg, nc, &tx).await);
         issues.extend(defender::scan_exclusions(r, &safe, nc).await);
-        issues.extend(bcd::scan(r, &self.backup_dir, (self.cpu_count)(), nc).await);
+        let bcd_state = bcd::read_bcd_state(r, (self.cpu_count)()).await;
+        issues.extend(bcd::scan_state(&bcd_state, &self.backup_dir, nc));
         issues.extend(profiles::scan(&safe, nc).await);
         issues.extend(shell_tools::scan(&safe, cfg, win, &*self.drive_type, nc).await);
         match evaluate_reg_rule(&RuleTarget::Online(&safe), &TLS12_CLIENT_RULE).await {
@@ -316,7 +317,7 @@ impl DiagnosticModule for TweaksModule {
         issues.extend(installer_lock::scan(r, &safe, cfg, nc).await);
         issues.extend(path_env::scan(&safe, cfg, win, nc).await);
         issues.extend(file_assoc_logon::scan(&safe, cfg, win, &*self.drive_type, nc).await);
-        issues.extend(bcd_hypervisor::scan(r, cfg, &self.backup_dir, nc).await);
+        issues.extend(bcd_hypervisor::scan_state(&bcd_state, r, cfg, &self.backup_dir, nc).await);
 
         send_progress(
             &tx,

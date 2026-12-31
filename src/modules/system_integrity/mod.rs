@@ -163,7 +163,7 @@ impl SystemIntegrityModule {
             return Err(format!(
                 "Get-AppxPackage failed (exit code {:?}): {}",
                 out.exit_code,
-                out.stderr.lines().next().unwrap_or("").trim()
+                out.error_line()
             ));
         }
         Ok(parse_appx_packages(&out.stdout))
@@ -390,12 +390,12 @@ impl SystemIntegrityModule {
                 }
                 mounted.now().await;
                 drop(pinned_isos);
-                let detail = found
-                    .stderr
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("PowerShell reported no detail");
+                let detail = found.error_line();
+                let detail = if detail.is_empty() {
+                    "PowerShell reported no detail"
+                } else {
+                    detail
+                };
                 return Err(format!(
                     "Could not inspect Windows installation media (exit code {:?}): {detail}",
                     found.exit_code
@@ -962,11 +962,7 @@ impl DiagnosticModule for SystemIntegrityModule {
                 Err(format!(
                     "reagentc /enable did not enable it (exit code {:?}): {}. Its image, Winre.wim, is usually missing then; a repair install of Windows puts it back.",
                     out.exit_code,
-                    out.stdout
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("")
+                    out.error_line()
                 ))
             }
             "sys_wmi_broken" => {

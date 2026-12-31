@@ -6,7 +6,7 @@ use crate::modules::shell_folders::expand_percent_vars;
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::safety::audit::{AuditEntry, AuditLogger};
 use crate::utils::cmd::{
-    CommandRunner, SystemCommandRunner, parse_ps_json, ps_json_script, ps_single_quoted,
+    CmdOutput, CommandRunner, SystemCommandRunner, parse_ps_json, ps_json_script, ps_single_quoted,
 };
 use crate::utils::system_info::{DriveTypeSource, is_gone, on_fixed_drive, real_drive_type};
 use sha2::{Digest, Sha256};
@@ -71,8 +71,8 @@ fn com_path(p: &str) -> &str {
     let t = p.trim_end_matches('\\');
     if t.is_empty() { r"\" } else { t }
 }
-fn err_detail(s: &str) -> &str {
-    let t = s.trim();
+fn err_detail(out: &CmdOutput) -> &str {
+    let t = out.error_detail();
     if t.is_empty() { NO_DETAIL } else { t }
 }
 fn has_prefix(p: &str, f: &str) -> bool {
@@ -384,7 +384,7 @@ impl ScheduledTasksModule {
             .query_powershell(&ps, Duration::from_secs(90))
             .await?;
         if !out.success && out.stdout.trim().is_empty() {
-            let d = err_detail(&out.stderr);
+            let d = err_detail(&out);
             return Err(format!(
                 "The scheduled task inventory could not be read: {d}"
             ));
@@ -484,7 +484,7 @@ impl ScheduledTasksModule {
             .await?;
         let full = format!("{}{}", task.path, task.name);
         if !out.success {
-            let d = err_detail(&out.stderr);
+            let d = err_detail(&out);
             let msg = if enable {
                 format!(
                     "Could not switch '{full}' back on: {d}. It can be switched on in Task Scheduler."

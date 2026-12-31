@@ -1,4 +1,5 @@
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::modules::storage_reliability::DiskReliability;
 use crate::modules::system_cleaner::safe_fs::{self, OpenDirError};
 use crate::modules::system_cleaner::{
     CleanStats, TEMP_FILE_MIN_AGE, clean_temp_dir, cleanup_result, scan_temp_dir, sweep_blocking,
@@ -57,7 +58,6 @@ const ICON_CACHE_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Queries disks, partitions, and unmounted volume free space as JSON; calls `GetSupportedSize` only on low-WinRE disks.
 const SPECIAL_PARTITIONS_SCRIPT: &str = "$vols = @{}; Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | ForEach-Object { if ($_.DeviceID) { $vols[$_.DeviceID.TrimEnd('\\').ToLowerInvariant()] = $_ } }; $disks = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Disk -ErrorAction Stop); $parts = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition -ErrorAction Stop); $lowWinReDisks = @{}; foreach ($p in $parts) { if ($p.GptType -and $p.GptType.Equals('{de94bba4-06d1-4d40-a16a-bfd50179d6ac}', [System.StringComparison]::OrdinalIgnoreCase)) { $v = $null; foreach ($ap in @($p.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $isLow = if ($v -and $null -ne $v.FreeSpace) { [int64]$v.FreeSpace -lt 262144000 } else { [int64]$p.Size -gt 0 -and [int64]$p.Size -lt 262144000 }; if ($isLow) { $lowWinReDisks[$p.DiskNumber] = $true } } }; [PSCustomObject]@{ disks = @($disks | ForEach-Object { [PSCustomObject]@{ disk_number = [uint32]$_.Number; partition_style = [uint32]$_.PartitionStyle; size_bytes = [uint64]$_.Size } }); partitions = @($parts | ForEach-Object { $v = $null; foreach ($ap in @($_.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $dl = if ($_.DriveLetter -and [int]$_.DriveLetter -gt 0) { [string]$_.DriveLetter } else { $null }; $shrink = $null; if ($lowWinReDisks.ContainsKey($_.DiskNumber) -and $dl) { try { $sr = Invoke-CimMethod -InputObject $_ -MethodName GetSupportedSize -ErrorAction Stop; if ($null -ne $sr.SizeMin) { $avail = [int64]$_.Size - [int64]$sr.SizeMin; $shrink = if ($avail -gt 0) { [uint64]$avail } else { 0 } } } catch {} }; [PSCustomObject]@{ disk_number = [uint32]$_.DiskNumber; partition_number = [uint32]$_.PartitionNumber; offset_bytes = [uint64]$_.Offset; size_bytes = [uint64]$_.Size; drive_letter = $dl; gpt_type = if ($_.GptType) { [string]$_.GptType } else { $null }; free_bytes = if ($v -and $null -ne $v.FreeSpace) { [uint64]$v.FreeSpace } else { $null }; volume_bytes = if ($v -and $null -ne $v.Capacity) { [uint64]$v.Capacity } else { $null }; max_shrink_bytes = $shrink } }) }";
-const DISK_MEDIA_SCRIPT: &str = "Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_PhysicalDisk -ErrorAction Stop | ForEach-Object { [PSCustomObject]@{ media_type = [string]$_.MediaType; bus_type = [string]$_.BusType; name = [string]$_.FriendlyName } }";
 const TRIM_REGISTRY_SCRIPT: &str = "$k = Get-Item -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' -ErrorAction Stop; $v = $k.GetValue('NtfsDisableDeleteNotify'); if ($null -eq $v) { '0' } else { $v }";
 const PHYSICAL_DISKS_SCRIPT: &str = "Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { [PSCustomObject]@{ serial = [string]$_.SerialNumber; unique_id = [string]$_.UniqueId; health = [string]$_.HealthStatus; status = [string]$_.OperationalStatus; name = [string]$_.FriendlyName } }";
 const STOP_EXPLORER_SCRIPT: &str =
@@ -70,7 +70,7 @@ const STORAGE_ERROR_DAYS: u64 = 30;
 const STORAGE_ERROR_LIMIT: usize = 20;
 
 #[allow(clippy::too_many_arguments)]
-fn advice(
+pub(crate) fn storage_advice(
     id: impl Into<String>,
     module_id: &str,
     title: impl Into<String>,
@@ -245,7 +245,7 @@ pub fn storage_errors_finding(
         "Check the cable and connector (SATA) or reseat the SSD (M.2)".into(),
         "Test the disk with its maker's tool (Samsung Magician, WD Dashboard, SeaTools)".into(),
     ];
-    Some(advice(
+    Some(storage_advice(
         "storage_disk_errors",
         mid,
         format!("Windows logged {count} storage error(s) in the last {STORAGE_ERROR_DAYS} days"),
@@ -449,26 +449,6 @@ impl DiagnosticModule for StorageModule {
             ),
             Err(_) => self.not_checked.push(SMART_NOT_CHECKED),
         }
-        match self
-            .runner
-            .ps_json::<Vec<DiskMedia>>(DISK_MEDIA_SCRIPT, Duration::from_secs(20))
-            .await
-        {
-            Ok(media) => {
-                let ssds: Vec<_> = media.iter().filter(|d| d.is_ssd()).collect();
-                if !ssds.is_empty() {
-                    match self.ntfs_trim_disabled(&dbg).await {
-                        Some((true, ev)) => {
-                            issues.push(ssd_trim_disabled_finding(self.id(), &ssds, &ev))
-                        }
-                        Some((false, _)) => {}
-                        None => self.not_checked.push(SSD_TRIM_NOT_CHECKED),
-                    }
-                }
-            }
-            Err(_) => self.not_checked.push(SSD_TRIM_NOT_CHECKED),
-        }
-
         let rel = crate::modules::storage_reliability::scan_storage_reliability_and_bitlocker(
             &self.runner,
             self.id(),
@@ -479,6 +459,22 @@ impl DiagnosticModule for StorageModule {
         rel.not_checked
             .iter()
             .for_each(|n| self.not_checked.push(n));
+
+        match rel.physical_disks.as_deref() {
+            Some(disks) => {
+                let ssds: Vec<_> = disks.iter().filter(|d| d.is_ssd()).collect();
+                if !ssds.is_empty() {
+                    match self.ntfs_trim_disabled(&dbg).await {
+                        Some((true, ev)) => {
+                            issues.push(ssd_trim_disabled_finding(self.id(), &ssds, &ev))
+                        }
+                        Some((false, _)) => {}
+                        None => self.not_checked.push(SSD_TRIM_NOT_CHECKED),
+                    }
+                }
+            }
+            None => self.not_checked.push(SSD_TRIM_NOT_CHECKED),
+        }
 
         match query_events(
             &*self.runner,
@@ -903,7 +899,7 @@ pub fn system_drive_space_finding(module_id: &str, space: &SystemDriveSpace) -> 
         format_bytes(SYSTEM_DRIVE_CRITICAL_FREE_BYTES)
     );
     let steps = vec!["Run WinMedic's cleanup repairs (Temporary Files, Windows Update Cache, Recycle Bin, Component Store Cleanup)".into(), "Move large personal files to another drive".into(), "Open Settings -> System -> Storage to find large folders".into()];
-    Some(advice(
+    Some(storage_advice(
         "storage_system_drive_low_space",
         module_id,
         title,
@@ -1297,7 +1293,7 @@ pub fn special_partition_findings_with_layout(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        issues.push(advice("storage_esp_low_space", module_id, format!("EFI System Partition is low on free space ({} free)", format_bytes(min)), if min < ESP_CRITICAL_FREE_BYTES { Severity::Critical } else { Severity::Warning }, "Low ESP free space (<15 MB) can cause boot and feature update failures.", format!("{det}\nThreshold: warning < {}, critical < {}", format_bytes(ESP_WARNING_FREE_BYTES), format_bytes(ESP_CRITICAL_FREE_BYTES)), "Free unused files from the ESP or resize it after backup", vec!["Back up important data first".into(), "Inspect ESP (mountvol S: /S) for OEM leftovers; never delete \\EFI\\Microsoft\\Boot".into(), "Resize with a trusted partition tool if genuinely too small".into()]));
+        issues.push(storage_advice("storage_esp_low_space", module_id, format!("EFI System Partition is low on free space ({} free)", format_bytes(min)), if min < ESP_CRITICAL_FREE_BYTES { Severity::Critical } else { Severity::Warning }, "Low ESP free space (<15 MB) can cause boot and feature update failures.", format!("{det}\nThreshold: warning < {}, critical < {}", format_bytes(ESP_WARNING_FREE_BYTES), format_bytes(ESP_CRITICAL_FREE_BYTES)), "Free unused files from the ESP or resize it after backup", vec!["Back up important data first".into(), "Inspect ESP (mountvol S: /S) for OEM leftovers; never delete \\EFI\\Microsoft\\Boot".into(), "Resize with a trusted partition tool if genuinely too small".into()]));
     }
     let low_wr: Vec<_> = layout
         .special
@@ -1354,29 +1350,9 @@ pub fn special_partition_findings_with_layout(
         } else {
             (format!("{det}\nMinimum required free space: {}", format_bytes(WINRE_MIN_FREE_BYTES)), "Expand the WinRE partition to at least 250 MB free".into(), vec!["Back up important data first".into(), "Follow Microsoft's WinRE resize steps (reagentc /disable, shrink OS partition, recreate recovery partition, reagentc /enable)".into()])
         };
-        issues.push(advice("storage_winre_low_space", module_id, title, Severity::Warning, "Microsoft requires at least 250 MB free in WinRE for security updates (avoids 0x80070643 / 0xc1900104 / 0x800f0922).", details, rec, steps));
+        issues.push(storage_advice("storage_winre_low_space", module_id, title, Severity::Warning, "Microsoft requires at least 250 MB free in WinRE for security updates (avoids 0x80070643 / 0xc1900104 / 0x800f0922).", details, rec, steps));
     }
     issues
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
-pub struct DiskMedia {
-    pub media_type: String,
-    pub bus_type: String,
-    pub name: String,
-}
-
-impl DiskMedia {
-    pub fn is_ssd(&self) -> bool {
-        let (m, b) = (self.media_type.trim(), self.bus_type.trim());
-        matches!(m, "4" | "5")
-            || ["SSD", "SCM", "Solid State"]
-                .iter()
-                .any(|k| m.eq_ignore_ascii_case(k))
-            || b == "17"
-            || b.eq_ignore_ascii_case("NVMe")
-    }
 }
 
 /// Reads only the numeric NTFS `DisableDeleteNotify` value, ignoring `ReFS` and localized comments.
@@ -1416,10 +1392,13 @@ pub fn parse_registry_trim_disabled(output: &str) -> Option<bool> {
     }
 }
 
-fn ssd_trim_disabled_finding(module_id: &str, ssds: &[&DiskMedia], evidence: &str) -> Issue {
+fn ssd_trim_disabled_finding(module_id: &str, ssds: &[&DiskReliability], evidence: &str) -> Issue {
     let drives = ssds
         .iter()
-        .map(|d| if d.name.is_empty() { "SSD" } else { &d.name })
+        .map(|d| {
+            let name = d.friendly_name.trim();
+            if name.is_empty() { "SSD" } else { name }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     Issue::new(

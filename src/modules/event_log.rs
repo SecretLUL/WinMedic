@@ -97,7 +97,7 @@ pub async fn schedule_memory_test(runner: &dyn CommandRunner) -> Result<String, 
     Err(format!(
         "The memory test could not be scheduled (bcdedit exit code {:?}): {}. Start 'Windows Memory Diagnostic' from the Start menu instead.",
         out.exit_code,
-        [out.stdout.trim(), out.stderr.trim()].join(" ").trim()
+        out.error_detail()
     ))
 }
 

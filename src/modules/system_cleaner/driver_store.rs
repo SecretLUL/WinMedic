@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{Issue, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::modules::Repaired;
-use crate::utils::cmd::{CmdOutput, CommandRunner};
+use crate::utils::cmd::CommandRunner;
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::fs_stats::{
     dir_stats_recursive, format_bytes, open_no_follow, reached_without_link,
@@ -661,10 +661,6 @@ pub fn extract_all_oem_infs_raw(stdout: &str) -> HashSet<String> {
     found
 }
 
-fn first_error_line(out: &CmdOutput) -> &str {
-    out.error_detail().lines().next().unwrap_or("").trim()
-}
-
 async fn run_pnputil_enum_drivers(
     runner: &Arc<dyn CommandRunner>,
     dbg: &DebugTrace,
@@ -676,7 +672,7 @@ async fn run_pnputil_enum_drivers(
         return Err(format!(
             "pnputil /enum-drivers failed (exit code {:?}): {}",
             out.exit_code,
-            first_error_line(&out)
+            out.error_line()
         ));
     }
     Ok(out.stdout)
@@ -717,7 +713,7 @@ async fn query_bound_drivers(
         return Err(format!(
             "Win32_PnPSignedDriver query failed (exit code {:?}): {}",
             out.exit_code,
-            first_error_line(&out)
+            out.error_line()
         ));
     }
     let drivers = parse_bound_drivers(&out.stdout);
@@ -856,7 +852,7 @@ pub async fn fix_driver_store_with_seam(
             Ok(out) => {
                 delete_errors.insert(
                     inf.clone(),
-                    format!("exit code {:?}: {}", out.exit_code, first_error_line(&out)),
+                    format!("exit code {:?}: {}", out.exit_code, out.error_line()),
                 );
             }
             Err(err) => {
@@ -924,7 +920,7 @@ pub async fn fix_driver_store_with_seam(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::cmd::MockCommandRunner;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
 

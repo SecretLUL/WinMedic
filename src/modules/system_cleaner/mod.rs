@@ -1238,10 +1238,9 @@ fn remaining_entries(dir: &Path, limit: usize) -> Vec<String> {
 }
 
 fn failure_reason(out: &crate::utils::cmd::CmdOutput) -> String {
-    for stream in [out.stderr.trim(), out.stdout.trim()] {
-        if !stream.is_empty() {
-            return stream.to_string();
-        }
+    let detail = out.error_detail();
+    if !detail.is_empty() {
+        return detail.to_string();
     }
     format!(
         "the command exited with code {} without writing any reason - it was suppressed rather than absent",

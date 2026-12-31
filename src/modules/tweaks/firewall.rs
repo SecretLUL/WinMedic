@@ -2,7 +2,7 @@
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::registry::{self, BackupSpec, RegKeyValues, RegView, SafeRegistry};
 #[cfg(test)]
 use crate::utils::service::SERVICE_RUNNING;
@@ -114,17 +114,86 @@ pub struct FirewallQueryParsed {
     pub products: Vec<SecurityCenterFirewall>,
 }
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum FlexScalar {
+    Bool(bool),
+    U64(u64),
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl FlexScalar {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::U64(1) => Some(true),
+            Self::U64(0) => Some(false),
+            Self::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        match self {
+            Self::U64(n) => u32::try_from(*n).ok(),
+            Self::Str(s) => {
+                let t = s.trim();
+                t.strip_prefix("0x")
+                    .or_else(|| t.strip_prefix("0X"))
+                    .map_or_else(|| t.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
+            }
+            _ => None,
+        }
+    }
+
+    fn as_outbound(&self) -> OutboundAction {
+        match self {
+            Self::U64(0) => OutboundAction::NotConfigured,
+            Self::U64(2) => OutboundAction::Allow,
+            Self::U64(4) => OutboundAction::Block,
+            Self::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "allow" | "2" => OutboundAction::Allow,
+                "block" | "4" => OutboundAction::Block,
+                "notconfigured" | "not configured" | "0" => OutboundAction::NotConfigured,
+                _ => OutboundAction::Unknown,
+            },
+            _ => OutboundAction::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawProfile {
+    name: Option<String>,
+    enabled: Option<FlexScalar>,
+    default_outbound: Option<FlexScalar>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawProduct {
+    state: Option<FlexScalar>,
+    guid: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawFw {
     #[serde(default)]
     fw_ok: bool,
-    #[serde(default)]
-    profiles: serde_json::Value,
-    #[serde(default)]
-    active_categories: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    profiles: Vec<RawProfile>,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    active_categories: Vec<String>,
     #[serde(default)]
     sc_ok: bool,
-    #[serde(default)]
-    products: serde_json::Value,
+    #[serde(default, deserialize_with = "ps_vec_or_one")]
+    products: Vec<RawProduct>,
 }
 
 pub fn decode_product_state(s: u32) -> SecurityCenterProductState {
@@ -136,92 +205,40 @@ pub fn decode_product_state(s: u32) -> SecurityCenterProductState {
         x => SecurityCenterProductState::Unknown(x),
     }
 }
-fn objs(v: &serde_json::Value) -> Vec<&serde_json::Map<String, serde_json::Value>> {
-    match v {
-        serde_json::Value::Array(a) => a.iter().filter_map(serde_json::Value::as_object).collect(),
-        serde_json::Value::Object(m) => vec![m],
-        _ => vec![],
-    }
-}
-fn jbool(v: &serde_json::Value) -> Option<bool> {
-    match v {
-        serde_json::Value::Bool(b) => Some(*b),
-        serde_json::Value::Number(n) => (n.as_u64() == Some(1))
-            .then_some(true)
-            .or((n.as_u64() == Some(0)).then_some(false)),
-        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-fn ju32(v: &serde_json::Value) -> Option<u32> {
-    v.as_u64().and_then(|x| u32::try_from(x).ok()).or_else(|| {
-        let t = v.as_str()?.trim();
-        t.strip_prefix("0x")
-            .or_else(|| t.strip_prefix("0X"))
-            .map_or_else(|| t.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
-    })
-}
-fn joutbound(v: &serde_json::Value) -> OutboundAction {
-    match v.as_u64() {
-        Some(0) => OutboundAction::NotConfigured,
-        Some(2) => OutboundAction::Allow,
-        Some(4) => OutboundAction::Block,
-        Some(_) => OutboundAction::Unknown,
-        None => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("allow" | "2") => OutboundAction::Allow,
-            Some("block" | "4") => OutboundAction::Block,
-            Some("notconfigured" | "not configured" | "0") => OutboundAction::NotConfigured,
-            _ => OutboundAction::Unknown,
-        },
-    }
-}
 
 pub fn parse_firewall_status_json(stdout: &str) -> Result<FirewallQueryParsed, String> {
-    let raw: RawFw =
-        serde_json::from_str(stdout.trim()).map_err(|e| format!("Invalid firewall JSON: {e}"))?;
-    let mut profiles: Vec<_> = objs(&raw.profiles)
+    let raw: RawFw = parse_ps_json(stdout)?;
+    let mut profiles: Vec<_> = raw
+        .profiles
         .into_iter()
-        .filter_map(|o| {
+        .filter_map(|p| {
             Some(FirewallProfileState {
-                profile: FirewallProfileName::parse(o.get("name")?.as_str()?)?,
-                enabled: o.get("enabled").and_then(jbool),
-                default_outbound: o
-                    .get("default_outbound")
-                    .map_or(OutboundAction::Unknown, joutbound),
+                profile: FirewallProfileName::parse(p.name.as_deref()?)?,
+                enabled: p.enabled.as_ref().and_then(FlexScalar::as_bool),
+                default_outbound: p
+                    .default_outbound
+                    .as_ref()
+                    .map_or(OutboundAction::Unknown, FlexScalar::as_outbound),
             })
         })
         .collect();
     profiles.sort_by_key(|p| p.profile);
     profiles.dedup_by_key(|p| p.profile);
-    let mut active_profiles: Vec<_> = match &raw.active_categories {
-        serde_json::Value::Array(a) => a
-            .iter()
-            .filter_map(|v| v.as_str())
-            .filter_map(FirewallProfileName::parse)
-            .collect(),
-        serde_json::Value::String(s) => FirewallProfileName::parse(s).into_iter().collect(),
-        _ => vec![],
-    };
+    let mut active_profiles: Vec<_> = raw
+        .active_categories
+        .iter()
+        .filter_map(|s| FirewallProfileName::parse(s))
+        .collect();
     active_profiles.sort();
     active_profiles.dedup();
-    let products = objs(&raw.products)
+    let products = raw
+        .products
         .into_iter()
-        .filter_map(|o| {
-            let s = |k| {
-                o.get(k)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
-            };
+        .filter_map(|p| {
             Some(SecurityCenterFirewall {
-                product_state: ju32(o.get("state")?)?,
-                guid: s("guid"),
-                name: s("name"),
+                product_state: p.state.as_ref()?.as_u32()?,
+                guid: p.guid.as_deref().unwrap_or_default().trim().to_string(),
+                name: p.name.as_deref().unwrap_or_default().trim().to_string(),
             })
         })
         .collect();

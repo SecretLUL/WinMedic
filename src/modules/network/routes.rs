@@ -3,8 +3,8 @@
 use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::modules::network::adapters::{guid_slug, slug};
-use crate::utils::cmd::{CommandRunner, ps_single_quoted};
-use serde_json::Value;
+use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_single_quoted, ps_vec_or_one};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -124,86 +124,137 @@ pub struct StaleRouteFinding {
     pub ambiguous: bool,
 }
 
-fn j_items<'a>(root: &'a Value, key: &str) -> Result<Vec<&'a Value>, String> {
-    match root.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(xs)) => Ok(xs.iter().filter(|v| !v.is_null()).collect()),
-        Some(v) => Ok(vec![v]),
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StrOrU64 {
+    Str(String),
+    U64(u64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl StrOrU64 {
+    fn into_string(self) -> Option<String> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::U64(n) => Some(n.to_string()),
+            Self::Other(_) => None,
+        }
+    }
+
+    fn lower_token(&self) -> Option<String> {
+        match self {
+            Self::Str(s) => Some(s.trim().to_ascii_lowercase()),
+            Self::U64(n) => Some(n.to_string()),
+            Self::Other(_) => None,
+        }
     }
 }
-fn j_str(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct RawRouteSnapshot {
+    #[serde(deserialize_with = "ps_vec_or_one")]
+    adapters: Vec<Option<RawAdapter>>,
+    #[serde(deserialize_with = "ps_vec_or_one")]
+    interfaces: Vec<Option<RawInterface>>,
+    #[serde(deserialize_with = "ps_vec_or_one")]
+    routes: Vec<Option<RawRoute>>,
 }
-fn j_opt_str(v: &Value, k: &str) -> Option<String> {
-    match v.get(k) {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct RawAdapter {
+    interface_index: Option<u32>,
+    name: Option<String>,
+    interface_description: Option<String>,
+    status: Option<String>,
+    #[serde(rename = "Virtual")]
+    virtual_adapter: Option<bool>,
+    hardware_interface: Option<bool>,
+    media_connection_state: Option<StrOrU64>,
+    interface_guid: Option<String>,
 }
-fn j_u32(v: &Value, k: &str) -> Option<u32> {
-    v.get(k)
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct RawInterface {
+    interface_index: Option<u32>,
+    interface_alias: Option<String>,
+    connection_state: Option<StrOrU64>,
+    interface_metric: Option<u32>,
 }
-fn j_bool(v: &Value, k: &str) -> Option<bool> {
-    v.get(k).and_then(Value::as_bool)
-}
-fn j_tok(v: &Value, k: &str) -> Option<String> {
-    j_opt_str(v, k).map(|s| s.trim().to_ascii_lowercase())
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+struct RawRoute {
+    destination_prefix: Option<String>,
+    next_hop: Option<String>,
+    interface_index: Option<u32>,
+    interface_alias: Option<String>,
+    route_metric: Option<u32>,
+    interface_metric: Option<u32>,
+    store: Option<StrOrU64>,
 }
 
 pub fn parse_route_snapshot(json: &str) -> Result<RouteSnapshot, String> {
-    let t = json.trim_start_matches('\u{feff}').trim();
-    if t.is_empty() {
-        return Err("route query returned empty output".into());
-    }
-    let root: Value = serde_json::from_str(t)
-        .map_err(|e| format!("route query JSON could not be parsed: {e}"))?;
-    let adapters = j_items(&root, "Adapters")?
+    let raw: RawRouteSnapshot = parse_ps_json(json)?;
+    let adapters = raw
+        .adapters
         .into_iter()
-        .map(|v| NetAdapterInfo {
-            interface_index: j_u32(v, "InterfaceIndex").unwrap_or(0),
-            name: j_str(v, "Name"),
-            interface_description: j_str(v, "InterfaceDescription"),
-            status: j_str(v, "Status"),
-            virtual_adapter: j_bool(v, "Virtual"),
-            hardware_interface: j_bool(v, "HardwareInterface"),
-            media_connection_state: match j_tok(v, "MediaConnectionState").as_deref() {
+        .flatten()
+        .map(|a| NetAdapterInfo {
+            interface_index: a.interface_index.unwrap_or(0),
+            name: a.name.unwrap_or_default(),
+            interface_description: a.interface_description.unwrap_or_default(),
+            status: a.status.unwrap_or_default(),
+            virtual_adapter: a.virtual_adapter,
+            hardware_interface: a.hardware_interface,
+            media_connection_state: match a
+                .media_connection_state
+                .as_ref()
+                .and_then(StrOrU64::lower_token)
+                .as_deref()
+            {
                 Some("0" | "unknown") => Some(MediaState::Unknown),
                 Some("1" | "connected") => Some(MediaState::Connected),
                 Some("2" | "disconnected") => Some(MediaState::Disconnected),
                 _ => None,
             },
-            interface_guid: v
-                .get("InterfaceGuid")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            interface_guid: a.interface_guid,
         })
         .collect();
-    let interfaces = j_items(&root, "Interfaces")?
+    let interfaces = raw
+        .interfaces
         .into_iter()
-        .map(|v| NetIpInterfaceInfo {
-            interface_index: j_u32(v, "InterfaceIndex").unwrap_or(0),
-            interface_alias: j_str(v, "InterfaceAlias"),
-            connection_state: match j_tok(v, "ConnectionState").as_deref() {
+        .flatten()
+        .map(|i| NetIpInterfaceInfo {
+            interface_index: i.interface_index.unwrap_or(0),
+            interface_alias: i.interface_alias.unwrap_or_default(),
+            connection_state: match i
+                .connection_state
+                .as_ref()
+                .and_then(StrOrU64::lower_token)
+                .as_deref()
+            {
                 Some("0" | "disconnected") => Some(IpConnectionState::Disconnected),
                 Some("1" | "connected") => Some(IpConnectionState::Connected),
                 _ => None,
             },
-            interface_metric: j_u32(v, "InterfaceMetric"),
+            interface_metric: i.interface_metric,
         })
         .collect();
-    let routes = j_items(&root, "Routes")?
+    let routes = raw
+        .routes
         .into_iter()
-        .map(|v| NetRouteInfo {
-            destination_prefix: j_str(v, "DestinationPrefix"),
-            next_hop: j_str(v, "NextHop"),
-            interface_index: j_u32(v, "InterfaceIndex").unwrap_or(0),
-            interface_alias: j_str(v, "InterfaceAlias"),
-            route_metric: j_u32(v, "RouteMetric").unwrap_or(0),
-            interface_metric: j_u32(v, "InterfaceMetric"),
-            store: j_opt_str(v, "Store"),
+        .flatten()
+        .map(|r| NetRouteInfo {
+            destination_prefix: r.destination_prefix.unwrap_or_default(),
+            next_hop: r.next_hop.unwrap_or_default(),
+            interface_index: r.interface_index.unwrap_or(0),
+            interface_alias: r.interface_alias.unwrap_or_default(),
+            route_metric: r.route_metric.unwrap_or(0),
+            interface_metric: r.interface_metric,
+            store: r.store.and_then(StrOrU64::into_string),
         })
         .collect();
     Ok(RouteSnapshot {
