@@ -201,7 +201,7 @@ impl OfflineModule {
             let _ = std::fs::remove_file(path);
             return Err(format!(
                 "Aborted: backup export produced no data for Winlogon\\{name}: {}",
-                super::cmd_detail(&out)
+                out.error_detail()
             ));
         }
         let hive = self.target.software_hive().display().to_string();

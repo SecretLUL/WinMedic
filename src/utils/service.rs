@@ -179,11 +179,7 @@ async fn run_sc_query(
         if out.exit_code == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
             return Ok(None);
         }
-        let detail = [out.stdout.trim(), out.stderr.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let detail = out.error_detail();
         return Err(if detail.is_empty() {
             format!(
                 "sc {subcommand} '{service}' failed (exit code {:?})",
@@ -533,12 +529,9 @@ pub async fn enable_service(
         .await
         .map_err(|e| EnableError::ConfigFailed(e.into()))?;
     if !config.success {
-        let detail = [config.stdout.trim(), config.stderr.trim()]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
         return Err(EnableError::ConfigFailed(format!(
-            "sc config {service} failed: {detail}"
+            "sc config {service} failed: {}",
+            config.error_detail()
         )));
     }
     let verified_start_type = match start_type(runner, service).await {
@@ -622,18 +615,13 @@ pub fn format_start_output_detail(start_output: &CmdOutput) -> String {
     if start_output.success {
         return String::new();
     }
-    let msg = [start_output.stderr.trim(), start_output.stdout.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if msg.is_empty() {
+    let line = start_output.error_line();
+    if line.is_empty() {
         format!(" (net start exit code {:?})", start_output.exit_code)
     } else {
         format!(
-            " (net start exit code {:?}: {})",
-            start_output.exit_code,
-            msg.lines().next().unwrap_or("")
+            " (net start exit code {:?}: {line})",
+            start_output.exit_code
         )
     }
 }

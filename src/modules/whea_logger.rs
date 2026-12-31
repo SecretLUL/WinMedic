@@ -628,7 +628,7 @@ impl WheaLoggerModule {
                     "powercfg {} failed (exit code {:?}): {}",
                     args.join(" "),
                     out.exit_code,
-                    [out.stdout.trim(), out.stderr.trim()].join(" ").trim()
+                    out.error_detail()
                 ));
             }
         }

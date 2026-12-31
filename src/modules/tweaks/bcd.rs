@@ -307,10 +307,7 @@ impl BitLockerSuspension {
                 format!("{err} BitLocker protection on {drive} was re-enabled.")
             }
             Ok(out) => {
-                let d = [out.stderr.trim(), out.stdout.trim()]
-                    .join(" ")
-                    .trim()
-                    .to_string();
+                let d = out.error_detail();
                 warn(if d.is_empty() {
                     format!("exit code {:?}", out.exit_code)
                 } else {
@@ -345,7 +342,11 @@ pub(crate) async fn suspend_bitlocker_for_bcd_change(
                 .await
                 .map_err(|e| format!("Aborted: BitLocker protection is active on {drive} and could not be suspended for one reboot ({e}). Suspend BitLocker or have your 48-digit recovery key ready before {action}. Nothing was changed."))?;
             if !out.success {
-                return Err(format!("Aborted: BitLocker protection is active on {drive} and could not be suspended for one reboot (exit code {:?}): {}. Suspend BitLocker or have your 48-digit recovery key ready before {action}. Nothing was changed.", out.exit_code, [out.stderr.trim(), out.stdout.trim()].join(" ").trim()));
+                return Err(format!(
+                    "Aborted: BitLocker protection is active on {drive} and could not be suspended for one reboot (exit code {:?}): {}. Suspend BitLocker or have your 48-digit recovery key ready before {action}. Nothing was changed.",
+                    out.exit_code,
+                    out.error_detail()
+                ));
             }
             Ok(BitLockerSuspension {
                 note: format!(" BitLocker protection on {drive} was suspended for one reboot."),
@@ -379,7 +380,7 @@ pub(crate) async fn export_bcd_backup(
         return Err(format!(
             "Aborted: bcdedit /export failed (exit code {:?}): {}. Nothing was changed.",
             out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
+            out.error_detail()
         ));
     }
     Ok(reserved.into_path())
@@ -410,7 +411,7 @@ where
             "bcdedit {} failed (exit code {:?}): {}",
             bcdedit_args.join(" "),
             out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
+            out.error_detail()
         )),
         Err(e) => Err(e.into()),
     };

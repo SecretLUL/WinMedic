@@ -225,7 +225,7 @@ impl PageFileModule {
             .query_powershell(script, Duration::from_secs(20))
             .await?;
         if !out.success {
-            let detail = out.stderr.trim();
+            let detail = out.error_detail();
             return Err(if detail.is_empty() { NO_DETAIL } else { detail }.to_string());
         }
         Ok(out.stdout)
@@ -243,7 +243,7 @@ impl PageFileModule {
             .await?;
         let drive = drive.to_ascii_uppercase();
         if !out.success {
-            let detail = out.stderr.trim();
+            let detail = out.error_detail();
             return Err(format!(
                 "Could not reset the page file on {drive}: {}",
                 if detail.is_empty() { NO_DETAIL } else { detail }
@@ -286,7 +286,7 @@ impl PageFileModule {
             .run_powershell(script, Duration::from_secs(30))
             .await?;
         if !out.success {
-            let detail = out.stderr.trim();
+            let detail = out.error_detail();
             let detail = if detail.is_empty() {
                 "PowerShell reported no detail — this change requires Administrator rights"
             } else {
