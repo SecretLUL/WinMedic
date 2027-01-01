@@ -1,5 +1,5 @@
 use crate::engine::issue::{
-    Issue, RepairBenefit, RepairPace, RiskScore, Severity, hashed_issue_id,
+    Issue, RepairBenefit, RepairPace, RiskScore, Severity, hashed_issue_id, slug_ascii,
 };
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
@@ -31,18 +31,8 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
 
 /// Stable hashed finding ID so `"My Tool"` and `"My_Tool"` stay distinct.
 fn issue_id(prefix: &str, name: &str) -> String {
-    let slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
     let hash = fnv1a_32(name.to_lowercase().as_bytes());
-    hashed_issue_id(prefix, &slug, &format!("{hash:08x}"))
+    hashed_issue_id(prefix, &slug_ascii(name), &format!("{hash:08x}"))
 }
 
 pub use crate::utils::system_info::{DRIVE_FIXED, DriveTypeSource};
@@ -218,9 +208,11 @@ impl RegistryStartupModule {
     }
 
     fn safe_registry(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.config.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.config.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
 
     async fn run_values(&self, key: &str) -> Result<Vec<RegValue>, String> {

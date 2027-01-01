@@ -142,8 +142,7 @@ fn policy_issue(hit: PolicyHit, av_unknown: bool, cfg: &ModuleConfig) -> Issue {
     let mut i = super::tweak_issue(
         hit.id,
         hit.title,
-        severity,
-        RiskScore::Medium,
+        (severity, RiskScore::Medium),
         format!("{desc} If this PC belongs to an organisation, ask its IT before changing it."),
         evidence,
         if cfg.auto_backup_registry {
@@ -152,11 +151,11 @@ fn policy_issue(hit: PolicyHit, av_unknown: bool, cfg: &ModuleConfig) -> Issue {
             "Remove the policy values"
         },
         steps,
-    );
+    )
+    .with_selected(false);
     if let Some(b) = policy_benefit(hit.id) {
         i = i.with_benefit(b);
     }
-    i.is_selected = false;
     i
 }
 

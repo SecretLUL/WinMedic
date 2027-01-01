@@ -1,7 +1,7 @@
 //! Critical Windows system folder ownership and ACL checks & non-recursive repair (never passes `/T`).
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
-use crate::modules::{ModuleConfig, Unchecked};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
+use crate::modules::Unchecked;
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::acl::{
     self, ADMINISTRATORS_SID, Account, DirSecurity, Part, SYSTEM_SID, TRUSTED_INSTALLER_SID,
@@ -190,7 +190,6 @@ pub struct RepairPlan {
     pub dacl_commands: Vec<IcaclsCommand>,
     pub restore_owner: Option<IcaclsCommand>,
     pub expected_owner_sid: Option<String>,
-    pub expected_owner_name: Option<String>,
 }
 impl RepairPlan {
     pub fn is_empty(&self) -> bool {
@@ -316,41 +315,38 @@ pub fn build_repair_plan(t: &SystemDirTarget, f: &SystemAclFinding) -> Result<Re
             format!("Temp owner Administrators on {p}"),
         )
     });
-    let (restore_owner, expected_owner_sid, expected_owner_name) =
-        if need_temp || f.untrusted_owner.is_some() {
-            let keep = f.untrusted_owner.is_none()
-                && matches!(
-                    f.current_owner.sid.as_str(),
-                    TRUSTED_INSTALLER_SID | SYSTEM_SID
-                );
-            let (sid, name) = if keep {
-                let n = if f.current_owner.name.trim().is_empty() {
-                    &f.current_owner.sid
-                } else {
-                    &f.current_owner.name
-                };
-                (f.current_owner.sid.as_str(), n.as_str())
+    let (restore_owner, expected_owner_sid) = if need_temp || f.untrusted_owner.is_some() {
+        let keep = f.untrusted_owner.is_none()
+            && matches!(
+                f.current_owner.sid.as_str(),
+                TRUSTED_INSTALLER_SID | SYSTEM_SID
+            );
+        let (sid, name) = if keep {
+            let n = if f.current_owner.name.trim().is_empty() {
+                &f.current_owner.sid
             } else {
-                (t.default_owner_sid, t.default_owner_name)
+                &f.current_owner.name
             };
-            (
-                Some(cmd(
-                    &p,
-                    &["/setowner", &format!("*{sid}")],
-                    format!("Restore owner {name} on {p}"),
-                )),
-                Some(sid.into()),
-                Some(name.into()),
-            )
+            (f.current_owner.sid.as_str(), n.as_str())
         } else {
-            (None, None, None)
+            (t.default_owner_sid, t.default_owner_name)
         };
+        (
+            Some(cmd(
+                &p,
+                &["/setowner", &format!("*{sid}")],
+                format!("Restore owner {name} on {p}"),
+            )),
+            Some(sid.into()),
+        )
+    } else {
+        (None, None)
+    };
     Ok(RepairPlan {
         take_owner,
         dacl_commands,
         restore_owner,
         expected_owner_sid,
-        expected_owner_name,
     })
 }
 
@@ -378,13 +374,11 @@ fn build_issue(t: &SystemDirTarget, f: &SystemAclFinding) -> Issue {
         steps.extend(cmds.into_iter().map(|c| c.summary));
     }
     steps.push(format!("Re-read {p} permissions to verify"));
-    let mut i = super::tweak_issue(
-        t.issue_id, format!("{} permissions allow non-admin modification", t.label), Severity::Warning, RiskScore::High,
+    super::tweak_issue(
+        t.issue_id, format!("{} permissions allow non-admin modification", t.label), (Severity::Warning, RiskScore::High),
         format!("{p} allows non-admin modification, risking privilege escalation and broken Windows updates."),
         det.join("\n"), format!("Back up ACL and restore standard permissions on {p} (non-recursive)"), steps,
-    ).with_repair_phase(RepairPhase::PoliciesAndServices).with_benefit(RepairBenefit::WindowsParts);
-    i.is_selected = false;
-    i
+    ).with_benefit(RepairBenefit::WindowsParts)
 }
 
 pub(crate) fn handles_issue(id: &str) -> bool {
@@ -435,7 +429,6 @@ async fn run_icacls(r: &dyn CommandRunner, c: &IcaclsCommand) -> Result<(), Stri
 pub(crate) async fn fix(
     id: &str,
     r: &dyn CommandRunner,
-    _cfg: &ModuleConfig,
     bak_dir: &Path,
     win: &Path,
     insp: &Arc<dyn AclInspector>,
@@ -610,7 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn scan_plan_and_fix_invariants() {
-        let (win, cfg) = (Path::new(r"C:\Windows"), ModuleConfig::default());
+        let win = Path::new(r"C:\Windows");
         let all = |ov: Option<(&str, Result<DirSecurity, String>)>| -> Arc<dyn AclInspector> {
             let ok_r = ok_sec(TRUSTED_INSTALLER_SID, FULL);
             let ok_p = ok_sec(TRUSTED_INSTALLER_SID, MOD);
@@ -689,7 +682,6 @@ mod tests {
         fix(
             SYSTEM_ACL_ROOT_ID,
             &rr,
-            &cfg,
             &bak,
             win,
             &seq_one(
@@ -721,7 +713,7 @@ mod tests {
         ] {
             let m = MockCommandRunner::with_default_success();
             assert!(
-                fix(SYSTEM_ACL_ROOT_ID, &m, &cfg, &bd, win, &seq_one(r"c:\", s))
+                fix(SYSTEM_ACL_ROOT_ID, &m, &bd, win, &seq_one(r"c:\", s))
                     .await
                     .is_err()
                     && !m.executed().is_empty() == exp_c
@@ -740,7 +732,6 @@ mod tests {
                 fix(
                     SYSTEM_ACL_PROGRAM_FILES_ID,
                     &m,
-                    &cfg,
                     &tmp.path().join("rb"),
                     win,
                     &seq_one(r"c:\program files", vec![Ok(bpf.clone())])
@@ -771,7 +762,6 @@ mod tests {
         let double_err = fix(
             SYSTEM_ACL_PROGRAM_FILES_ID,
             &m2,
-            &cfg,
             &tmp.path().join("rb2"),
             win,
             &seq_one(r"c:\program files", vec![Ok(bpf)]),

@@ -171,33 +171,29 @@ pub struct CrashAnalysisModule {
     not_checked: crate::modules::Unchecked,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stability_issue(
     id: &str,
     module_id: &str,
     title: impl Into<String>,
-    severity: Severity,
-    risk: RiskScore,
+    level: (Severity, RiskScore),
     description: impl Into<String>,
     details: impl Into<String>,
-    recommended_fix: impl Into<String>,
-    steps: &[&str],
+    fix: (impl Into<String>, impl IntoIterator<Item = impl AsRef<str>>),
 ) -> Issue {
-    let issue = Issue::new(
+    let steps = fix.1.into_iter().map(|s| s.as_ref().to_string()).collect();
+    Issue::new(
         id,
         module_id,
         title,
         HW_CATEGORY,
-        severity,
-        risk,
+        level.0,
+        level.1,
         description,
         details,
-        recommended_fix,
-        steps.iter().map(|s| (*s).to_string()).collect(),
-    );
-    let phase = crate::engine::issue::RepairPhase::classify(&issue);
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue.with_repair_phase(phase).with_fix_kind(kind)
+        fix.0,
+        steps,
+    )
+    .with_classified_metadata()
 }
 
 fn cmd_err(prefix: &str, out: &crate::utils::cmd::CmdOutput) -> String {
@@ -247,9 +243,11 @@ impl CrashAnalysisModule {
     }
 
     fn safe_registry(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.config.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.config.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
 
     fn lookback_ms(&self) -> u64 {
@@ -595,8 +593,7 @@ impl CrashAnalysisModule {
             .with_reclaimable_bytes(stale.bytes)
             .with_pace(RepairPace::Quick)
             .with_deletes_files(true)
-            .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
-            .with_fix_kind("crash_stale_dumps")
+            .with_classified_metadata()
         })
     }
 
@@ -606,20 +603,21 @@ impl CrashAnalysisModule {
             "crash_video_tdr",
             self.id(),
             format!("GPU driver timeout / TDR crash(es) ({count} events)"),
-            Severity::Critical,
-            RiskScore::Medium,
+            (Severity::Critical, RiskScore::Medium),
             "Display driver / GPU stop codes indicate the graphics driver stopped responding or hit a power/thread fault. Typical causes are an unstable GPU driver, aggressive factory overclock, overheating or an undersized PSU under load spikes.",
             format!(
                 "Stop code(s):\n{}\nCrashes: {count}\nDump files: {}",
                 format_stop_codes(video_crashes, ": "),
                 dump_files_summary(video_crashes),
             ),
-            "Clean-reinstall the GPU driver and check GPU thermals",
-            &[
-                "Clean-reinstall the GPU driver (DDU, then latest stable vendor package)",
-                "Check GPU temperatures under load and improve case airflow if needed",
-                "If crashes persist, test with a known-stable driver branch or reduce core clock offsets",
-            ],
+            (
+                "Clean-reinstall the GPU driver and check GPU thermals",
+                [
+                    "Clean-reinstall the GPU driver (DDU, then latest stable vendor package)",
+                    "Check GPU temperatures under load and improve case airflow if needed",
+                    "If crashes persist, test with a known-stable driver branch or reduce core clock offsets",
+                ],
+            ),
         )
         .with_advice_only()
     }
@@ -632,20 +630,21 @@ impl CrashAnalysisModule {
                 "crash_memory_bugcheck",
                 self.id(),
                 format!("Memory-related BSOD stop code(s) ({count} crashes)"),
-                Severity::Critical,
-                RiskScore::Medium,
+                (Severity::Critical, RiskScore::Medium),
                 "MEMORY_MANAGEMENT / PAGE_FAULT_IN_NONPAGED_AREA class stop codes point to defective or unstable RAM (XMP/EXPO timing instability, failing DIMM) or corrupted page tables.",
                 format!(
                     "Stop code(s):\n{}\nCrashes: {count}\nDump files: {}",
                     format_stop_codes(memory_crashes, ": "),
                     dump_files_summary(memory_crashes),
                 ),
-                "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
-                &[
-                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot",
-                    "Lower XMP/EXPO memory frequency or increase DRAM voltage in BIOS",
-                    "If errors persist, test DIMMs individually to isolate the failing module",
-                ],
+                (
+                    "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
+                    [
+                        "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot",
+                        "Lower XMP/EXPO memory frequency or increase DRAM voltage in BIOS",
+                        "If errors persist, test DIMMs individually to isolate the failing module",
+                    ],
+                ),
             ),
             memory_test,
             memory_crashes.iter().map(|c| c.logged),
@@ -674,20 +673,21 @@ impl CrashAnalysisModule {
             "crash_bugcheck_history",
             self.id(),
             title,
-            severity,
-            RiskScore::Low,
+            (severity, RiskScore::Low),
             "Windows stopped with a blue screen. A stop code says what kind of fault it was, not which driver caused it; a debugger can tell that from the dump.",
             format!(
                 "Stop code distribution:\n{}\nMost recent: {latest}\nDump files: {}",
                 format_stop_codes(generic_crashes, "\n  "),
                 dump_files_summary(generic_crashes),
             ),
-            "Find the module the crash happened in and review recent driver updates",
-            &[
-                "Open the dump in WinDbg and run !analyze -v: it names the module the crash happened in",
-                "Review drivers updated shortly before the first crash and roll suspect updates back",
-                "Run 'sfc /scannow' and 'DISM /Online /Cleanup-Image /RestoreHealth'",
-            ],
+            (
+                "Find the module the crash happened in and review recent driver updates",
+                [
+                    "Open the dump in WinDbg and run !analyze -v: it names the module the crash happened in",
+                    "Review drivers updated shortly before the first crash and roll suspect updates back",
+                    "Run 'sfc /scannow' and 'DISM /Online /Cleanup-Image /RestoreHealth'",
+                ],
+            ),
         )
         .with_advice_only()
     }
@@ -712,16 +712,17 @@ impl CrashAnalysisModule {
             "crash_unexpected_shutdown",
             self.id(),
             format!("{count} unexpected shutdown(s) without a bugcheck"),
-            Severity::Warning,
-            RiskScore::Low,
+            (Severity::Warning, RiskScore::Low),
             "Kernel-Power event 41 was logged with bugcheck code 0: Windows went down without a clean shutdown and without a blue screen. The PC lost power, froze hard or was switched off at the power button; this points to PSU instability or overheating.",
             format!("Kernel-Power 41 with BugcheckCode 0 in the last {window_hours} h: {count}\nWhen: {when}"),
-            "Check PSU capacity/cabling, CPU & GPU thermals and Windows reliability history",
-            &[
-                "Check CPU/GPU temperatures under load and clean dust from fans/radiators",
-                "Verify the PSU is sized for peak system load and cables are fully seated",
-                "Review Event Viewer reliability history around the shutdown timestamps",
-            ],
+            (
+                "Check PSU capacity/cabling, CPU & GPU thermals and Windows reliability history",
+                [
+                    "Check CPU/GPU temperatures under load and clean dust from fans/radiators",
+                    "Verify the PSU is sized for peak system load and cables are fully seated",
+                    "Review Event Viewer reliability history around the shutdown timestamps",
+                ],
+            ),
         )
         .with_advice_only()
     }
@@ -1287,22 +1288,14 @@ pub fn gpu_tdr_resets_finding(
             None => "Changes in the 7 days before the first TDR reset:".to_string(),
         };
         details.push(header);
-        if let Some(rp) = point {
-            let when = rp.time_in(&Local);
-            details.push(format!(
-                "  Restore point before it: {when}  {}",
-                rp.description
-            ));
-            steps.push(format!(
-                "Consider System Restore (rstrui.exe) to {when}, \"{}\"",
-                rp.description
-            ));
-        }
-        details.extend(changes.iter().map(|c| format!("  {}", c.line())));
-        let mut kinds: Vec<_> = changes.iter().map(|c| c.kind).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        steps.extend(kinds.into_iter().map(|k| k.undo().to_string()));
+        crash_timeline::append_change_context(
+            &mut details,
+            &mut steps,
+            changes,
+            point,
+            "  ",
+            |when, desc| format!("Consider System Restore (rstrui.exe) to {when}, \"{desc}\""),
+        );
     }
     let rec = if changes.is_empty() {
         "Clean-reinstall the GPU driver and check GPU temperatures and power delivery"
@@ -1310,21 +1303,16 @@ pub fn gpu_tdr_resets_finding(
         "Review the recent driver/update changes before the resets, clean-reinstall the GPU driver, and check GPU thermals"
     };
     Some(
-        Issue::new(
+        stability_issue(
             "crash_gpu_tdr_resets",
             module_id,
             format!("GPU driver reset without a BSOD ({count_label} times in the last {GPU_TDR_DAYS} days)"),
-            HW_CATEGORY,
-            Severity::Warning,
-            RiskScore::Low,
+            (Severity::Warning, RiskScore::Low),
             description,
             details.join("\n"),
-            rec,
-            steps,
+            (rec, steps),
         )
-        .with_advice_only()
-        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-        .with_fix_kind("crash_gpu_tdr_resets"),
+        .with_advice_only(),
     )
 }
 
@@ -1377,17 +1365,18 @@ pub fn cpu_firmware_throttling_finding(module_id: &str, events: &[EventRecord]) 
             "crash_cpu_firmware_throttling",
             module_id,
             format!("CPU speed was repeatedly limited by firmware ({ep} episodes in the last {CPU_THROTTLE_DAYS} days)"),
-            Severity::Warning,
-            RiskScore::Low,
+            (Severity::Warning, RiskScore::Low),
             "Windows logged recurring Kernel-Processor-Power Event 37 warnings: system firmware capped processor speed due to high temperatures, power-adapter or PSU limits, or BIOS power management. Reinstalling Windows will not solve firmware or thermal throttling; inspect cooling, dust, power delivery, and BIOS/UEFI firmware first.",
             details.join("\n"),
-            "Check CPU cooling, fans/dust, power adapter or PSU, and BIOS/UEFI firmware updates",
-            &[
-                "Monitor CPU temperatures under load and clean dust from fans, heatsinks, and vents",
-                "Check the laptop charger wattage and connector, or verify desktop PSU and motherboard VRM cooling",
-                "Update BIOS/UEFI and chipset firmware from the system or motherboard vendor",
-                "Inspect cooler mounting and thermal paste if temperatures remain high",
-            ],
+            (
+                "Check CPU cooling, fans/dust, power adapter or PSU, and BIOS/UEFI firmware updates",
+                [
+                    "Monitor CPU temperatures under load and clean dust from fans, heatsinks, and vents",
+                    "Check the laptop charger wattage and connector, or verify desktop PSU and motherboard VRM cooling",
+                    "Update BIOS/UEFI and chipset firmware from the system or motherboard vendor",
+                    "Inspect cooler mounting and thermal paste if temperatures remain high",
+                ],
+            ),
         )
         .with_advice_only(),
     )
@@ -1431,24 +1420,26 @@ pub fn cpu_ac_throttle_limit_finding(module_id: &str, limit: ProcThrottleMax) ->
     }
     let (ac, dc) = (limit.ac_percent, limit.dc_percent);
     // Starts unselected because some laptop users intentionally cap AC CPU state for noise/thermals.
-    let mut issue = stability_issue(
-        "crash_cpu_ac_throttle_limit",
-        module_id,
-        format!("Active AC power plan limits maximum CPU state to {ac}%"),
-        Severity::Warning,
-        RiskScore::Medium,
-        format!("The active Windows power plan caps maximum processor state (PROCTHROTTLEMAX) on AC power to {ac}% instead of 100%, which reduces CPU speed and disables turbo boost while plugged in. This repair starts unticked because some laptop users set a lower cap intentionally to reduce temperatures or fan noise."),
-        format!("Setting: SUB_PROCESSOR / PROCTHROTTLEMAX ({PROCTHROTTLEMAX_GUID})\nCurrent AC limit: {ac}% (0x{ac:08X})\nCurrent DC (battery) limit: {dc}% (0x{dc:08X})\nExpected AC limit: 100% (0x00000064)"),
-        format!("Raise the active AC power plan's maximum processor state from {ac}% back to 100%"),
-        &[
-            "Run 'powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100'",
-            "Activate the updated plan with 'powercfg /setactive SCHEME_CURRENT'",
-            "Verify that the AC maximum processor state reads back as 100%",
-        ],
+    Some(
+        stability_issue(
+            "crash_cpu_ac_throttle_limit",
+            module_id,
+            format!("Active AC power plan limits maximum CPU state to {ac}%"),
+            (Severity::Warning, RiskScore::Medium),
+            format!("The active Windows power plan caps maximum processor state (PROCTHROTTLEMAX) on AC power to {ac}% instead of 100%, which reduces CPU speed and disables turbo boost while plugged in. This repair starts unticked because some laptop users set a lower cap intentionally to reduce temperatures or fan noise."),
+            format!("Setting: SUB_PROCESSOR / PROCTHROTTLEMAX ({PROCTHROTTLEMAX_GUID})\nCurrent AC limit: {ac}% (0x{ac:08X})\nCurrent DC (battery) limit: {dc}% (0x{dc:08X})\nExpected AC limit: 100% (0x00000064)"),
+            (
+                format!("Raise the active AC power plan's maximum processor state from {ac}% back to 100%"),
+                [
+                    "Run 'powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100'",
+                    "Activate the updated plan with 'powercfg /setactive SCHEME_CURRENT'",
+                    "Verify that the AC maximum processor state reads back as 100%",
+                ],
+            ),
+        )
+        .with_pace(RepairPace::Quick)
+        .with_selected(false),
     )
-    .with_pace(RepairPace::Quick);
-    issue.is_selected = false;
-    Some(issue)
 }
 
 #[cfg(test)]

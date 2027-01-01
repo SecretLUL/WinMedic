@@ -1,6 +1,6 @@
 //! `.lnk` `UserChoice`, `exefile\shell\open\command`, `Winlogon\Userinit`, and dead `AppInit_DLLs` checks & repairs.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::windows_rules::expand_system_root;
 pub use crate::modules::windows_rules::winlogon::WINLOGON_KEY;
 use crate::modules::windows_rules::winlogon::{
@@ -42,26 +42,6 @@ async fn read_str(reg: &SafeRegistry, key: &str, name: &str) -> Result<Option<Re
     reg.read_value(key, name, RegView::Default)
         .await
         .map_err(|e| e.to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn opt_in_issue(
-    id: &'static str,
-    title: impl Into<String>,
-    sev: Severity,
-    desc: impl Into<String>,
-    details: impl Into<String>,
-    rec: impl Into<String>,
-    steps: Vec<String>,
-    reboot: bool,
-    benefit: RepairBenefit,
-) -> Issue {
-    let mut i = super::tweak_issue(id, title, sev, RiskScore::High, desc, details, rec, steps)
-        .with_requires_reboot(reboot)
-        .with_repair_phase(RepairPhase::PoliciesAndServices)
-        .with_benefit(benefit);
-    i.is_selected = false;
-    i
 }
 
 pub fn broken_lnk_userchoice(keys: Option<&[registry::RegKeyValues]>) -> Option<String> {
@@ -222,11 +202,7 @@ pub fn partition_appinit_entries(
 }
 
 fn bak_suffix(on: bool) -> &'static str {
-    if on {
-        " A registry backup was taken first."
-    } else {
-        ""
-    }
+    super::backup_note(on, " A registry backup was taken first.")
 }
 
 pub(crate) async fn scan(
@@ -253,17 +229,20 @@ pub(crate) async fn scan(
                     format!(r#"reg delete "{LNK_USERCHOICE_KEY}" /f"#),
                     "Read the .lnk UserChoice key back and confirm it is gone".into(),
                 ]);
-                issues.push(opt_in_issue(
-                    LNK_USERCHOICE_ID,
-                    "Shortcut (.lnk) file association is overridden by UserChoice",
-                    Severity::Critical,
-                    format!("A per-user UserChoice override redirects .lnk shortcuts to '{pid}'."),
-                    format!("{LNK_USERCHOICE_KEY}\\ProgId = {pid}"),
-                    "Back up and delete the .lnk UserChoice override key",
-                    steps,
-                    false,
-                    RepairBenefit::WindowsParts,
-                ));
+                issues.push(
+                    super::tweak_issue(
+                        LNK_USERCHOICE_ID,
+                        "Shortcut (.lnk) file association is overridden by UserChoice",
+                        (Severity::Critical, RiskScore::High),
+                        format!(
+                            "A per-user UserChoice override redirects .lnk shortcuts to '{pid}'."
+                        ),
+                        format!("{LNK_USERCHOICE_KEY}\\ProgId = {pid}"),
+                        "Back up and delete the .lnk UserChoice override key",
+                        steps,
+                    )
+                    .with_benefit(RepairBenefit::WindowsParts),
+                );
             }
         }
         Err(_) => err = true,
@@ -300,7 +279,7 @@ pub(crate) async fn scan(
             steps.push(format!(
                 "Read exefile\\shell\\open\\command back and confirm it is {EXEFILE_DEFAULT_CMD}"
             ));
-            issues.push(opt_in_issue(EXEFILE_OPEN_ID, "Executable (.exe) open command association is broken", Severity::Critical, format!("exefile\\shell\\open\\command does not match Windows' default {EXEFILE_DEFAULT_CMD}."), det.join("\n"), format!("Back up the key and restore exefile\\shell\\open\\command to {EXEFILE_DEFAULT_CMD}"), steps, false, RepairBenefit::WindowsParts));
+            issues.push(super::tweak_issue(EXEFILE_OPEN_ID, "Executable (.exe) open command association is broken", (Severity::Critical, RiskScore::High), format!("exefile\\shell\\open\\command does not match Windows' default {EXEFILE_DEFAULT_CMD}."), det.join("\n"), format!("Back up the key and restore exefile\\shell\\open\\command to {EXEFILE_DEFAULT_CMD}"), steps).with_benefit(RepairBenefit::WindowsParts));
         }
         Ok(_) => {}
         Err(_) => err = true,
@@ -328,7 +307,7 @@ pub(crate) async fn scan(
                 "Read Winlogon\\Userinit back and confirm it includes userinit.exe".into(),
                 "Restart Windows".into(),
             ]);
-            issues.push(opt_in_issue(WINLOGON_USERINIT_ID, "Windows logon initializer (Winlogon\\Userinit) is missing userinit.exe", Severity::Critical, format!("Winlogon\\Userinit is {shown} and does not reference userinit.exe, causing sign-in loops."), format!("{WINLOGON_KEY}\\Userinit = {shown}\nExpected default: {def}"), format!("Back up and restore Winlogon\\Userinit to {def}, then restart Windows"), steps, true, RepairBenefit::WindowsParts));
+            issues.push(super::tweak_issue(WINLOGON_USERINIT_ID, "Windows logon initializer (Winlogon\\Userinit) is missing userinit.exe", (Severity::Critical, RiskScore::High), format!("Winlogon\\Userinit is {shown} and does not reference userinit.exe, causing sign-in loops."), format!("{WINLOGON_KEY}\\Userinit = {shown}\nExpected default: {def}"), format!("Back up and restore Winlogon\\Userinit to {def}, then restart Windows"), steps).with_requires_reboot(true).with_benefit(RepairBenefit::WindowsParts));
         }
         Ok(_) => {}
         Err(_) => err = true,
@@ -361,7 +340,7 @@ pub(crate) async fn scan(
                         "Read AppInit_DLLs back and confirm dead entries are removed".into(),
                         "Restart Windows".into(),
                     ]);
-                    issues.push(opt_in_issue(id, format!("Dead AppInit_DLLs entry ({label}) references {} missing DLL(s)", part.dead.len()), Severity::Warning, format!("AppInit_DLLs under {label} Windows loads {} missing fixed-drive DLL(s).", part.dead.len()), format!("{key}\\AppInit_DLLs\nMissing fixed-drive DLL(s): {dead_s}"), "Back up AppInit_DLLs, remove only the missing fixed-drive entries, and restart Windows", steps, true, RepairBenefit::Leftovers));
+                    issues.push(super::tweak_issue(id, format!("Dead AppInit_DLLs entry ({label}) references {} missing DLL(s)", part.dead.len()), (Severity::Warning, RiskScore::High), format!("AppInit_DLLs under {label} Windows loads {} missing fixed-drive DLL(s).", part.dead.len()), format!("{key}\\AppInit_DLLs\nMissing fixed-drive DLL(s): {dead_s}"), "Back up AppInit_DLLs, remove only the missing fixed-drive entries, and restart Windows", steps).with_requires_reboot(true).with_benefit(RepairBenefit::Leftovers));
                 }
             }
             Ok(_) => {}

@@ -221,9 +221,11 @@ impl DevicesModule {
         self
     }
     fn safe_reg(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.backup_registry,
+            &self.backup_dir,
+        )
     }
 
     async fn print_queue_finding(&self) -> Option<Issue> {
@@ -550,38 +552,20 @@ impl DevicesModule {
         .with_fix_kind("dev_wu_drivers_excluded")
     }
 
-    async fn dispatch(&self, id: &str, status: bool) -> Result<Repaired, String> {
+    async fn dispatch(&self, id: &str) -> Result<Repaired, String> {
         let (r, reg, b) = (
             &*self.runner,
             self.safe_reg(),
             self.backup_registry.then_some(self.backup_dir.as_path()),
         );
         if id.starts_with(opengl_driver::ID_PREFIX) {
-            return if status {
-                opengl_driver::repair_status(r, &reg, &self.driver_store, id, b).await
-            } else {
-                opengl_driver::repair(r, &reg, &self.driver_store, id, b)
-                    .await
-                    .map(Repaired::Changed)
-            };
+            return opengl_driver::repair_status(r, &reg, &self.driver_store, id, b).await;
         }
         if id.starts_with(audio_health::AUDIO_SVC_ID_PREFIX) {
-            return if status {
-                audio_health::repair_service_status(r, id, self.restart_services).await
-            } else {
-                audio_health::repair_service(r, id, self.restart_services)
-                    .await
-                    .map(Repaired::Changed)
-            };
+            return audio_health::repair_service_status(r, id, self.restart_services).await;
         }
         if id.starts_with(vulkan_driver::ORPHAN_ID_PREFIX) {
-            return if status {
-                vulkan_driver::repair_status(r, &reg, &self.vulkan_env, id, b).await
-            } else {
-                vulkan_driver::repair(r, &reg, &self.vulkan_env, id, b)
-                    .await
-                    .map(Repaired::Changed)
-            };
+            return vulkan_driver::repair_status(r, &reg, &self.vulkan_env, id, b).await;
         }
         match id {
             i if i.starts_with(FAILED_ID) => self.restart(i).await,
@@ -694,7 +678,7 @@ impl DiagnosticModule for DevicesModule {
     }
 
     async fn fix(&self, id: &str, _tx: Option<Sender<FixProgress>>) -> Result<String, String> {
-        match self.dispatch(id, false).await? {
+        match self.dispatch(id).await? {
             Repaired::Changed(m) | Repaired::NothingToRemove(m) => Ok(m),
         }
     }
@@ -703,7 +687,7 @@ impl DiagnosticModule for DevicesModule {
         id: &str,
         _tx: Option<Sender<FixProgress>>,
     ) -> Result<Repaired, crate::utils::error::OpError> {
-        self.dispatch(id, true)
+        self.dispatch(id)
             .await
             .map_err(crate::utils::error::OpError::from_message)
     }

@@ -5,36 +5,56 @@ use crate::modules::Repaired;
 use crate::utils::cmd::{CommandRunner, windows_root};
 use crate::utils::pnp::{PnpDevice, slug};
 use crate::utils::registry::{
-    self, BackupSpec, RegData, RegKeyValues, RegValue, RegView, RegistryError, SafeRegistry,
-    SetValueOp,
+    BackupSpec, RegData, RegKeyValues, RegValue, RegView, RegistryError, SafeRegistry, SetValueOp,
 };
 use std::path::{Path, PathBuf};
 
 pub const ID_PREFIX: &str = "dev_opengl_";
-const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
-const CLASS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
+pub(crate) const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+pub(crate) const CLASS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
 const ENTRIES: [(&str, &str); 2] = [
     ("OpenGLDriverName", "UserModeDriverName"),
     ("OpenGLDriverNameWow", "UserModeDriverNameWow"),
 ];
 
-pub fn graphics_cards(devices: &[PnpDevice]) -> impl Iterator<Item = &PnpDevice> {
-    devices.iter().filter(|d| {
-        d.problem == 0
-            && d.driver.split_once('\\').is_some_and(|(class, num)| {
-                class.eq_ignore_ascii_case(DISPLAY_CLASS)
-                    && num.len() == 4
-                    && num.bytes().all(|b| b.is_ascii_digit())
-            })
+pub(crate) fn is_display_driver_key(driver: &str) -> bool {
+    driver.split_once('\\').is_some_and(|(class, num)| {
+        class.eq_ignore_ascii_case(DISPLAY_CLASS)
+            && num.len() == 4
+            && num.bytes().all(|b| b.is_ascii_digit())
     })
+}
+
+pub(crate) fn display_driver_key(card: &PnpDevice) -> String {
+    format!(r"{CLASS_KEY}\{}", card.driver)
+}
+
+pub(crate) fn gpu_metadata_header(
+    card: &PnpDevice,
+    driver_key: &str,
+    provider: &str,
+    version: &str,
+    inf_path: &str,
+) -> String {
+    let name = if card.name.is_empty() {
+        "(no name)"
+    } else {
+        &card.name
+    };
+    format!(
+        "Graphics card: {name}\nInstance ID: {}\nDriver: {provider} {version} ({inf_path})\nDriver key: {driver_key}",
+        card.instance_id
+    )
+}
+
+pub fn graphics_cards(devices: &[PnpDevice]) -> impl Iterator<Item = &PnpDevice> {
+    devices
+        .iter()
+        .filter(|d| d.problem == 0 && is_display_driver_key(&d.driver))
 }
 
 pub fn issue_id(card: &PnpDevice) -> String {
     format!("{ID_PREFIX}{}", slug(&card.instance_id))
-}
-
-fn driver_key(card: &PnpDevice) -> String {
-    format!(r"{CLASS_KEY}\{}", card.driver)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,14 +113,9 @@ struct Broken {
 }
 
 async fn read_key(reg: &SafeRegistry, key: &str) -> Result<RegKeyValues, String> {
-    let wanted = registry::expand_hive(key);
-    reg.query_key(key, RegView::Default, false)
+    reg.query_key_exact(key, RegView::Default)
         .await
         .map_err(|e| e.to_string())?
-        .and_then(|keys| {
-            keys.into_iter()
-                .find(|f| f.key.eq_ignore_ascii_case(&wanted))
-        })
         .ok_or_else(|| format!("{key} could not be read"))
 }
 
@@ -167,24 +182,19 @@ pub async fn finding(
     module_id: &str,
     backing_up: bool,
 ) -> Result<Option<Issue>, String> {
-    let key = driver_key(card);
+    let key = display_driver_key(card);
     let values = read_key(reg, &key).await?;
     let broken = broken_entries(store, &values);
     if broken.is_empty() {
         return Ok(None);
     }
     let val = |n| values.value(n).map_or("?", |v| v.data.as_str());
-    let mut details = format!(
-        "Graphics card: {}\nInstance ID: {}\nDriver: {} {} ({})\nDriver key: {key}",
-        if card.name.is_empty() {
-            "(no name)"
-        } else {
-            &card.name
-        },
-        card.instance_id,
+    let mut details = gpu_metadata_header(
+        card,
+        &key,
         val("ProviderName"),
         val("DriverVersion"),
-        val("InfPath")
+        val("InfPath"),
     );
     for entry in &broken {
         let note = match &entry.replacement {
@@ -250,17 +260,17 @@ pub async fn finding(
     }));
     steps.push("Read the entries back and check that the files are there".to_string());
     steps.push(format!("{BY_HAND}Restart Windows"));
-    let mut issue = make_issue(
-        "Point the OpenGL entries back at the card's own driver files, then restart Windows"
-            .to_string(),
-        steps,
-    )
-    .with_requires_reboot(true)
-    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-    .with_benefit(RepairBenefit::OpenGl)
-    .with_pace(RepairPace::Quick);
-    issue.is_selected = false;
-    Ok(Some(issue))
+    Ok(Some(
+        make_issue(
+            "Point the OpenGL entries back at the card's own driver files, then restart Windows"
+                .to_string(),
+            steps,
+        )
+        .with_requires_reboot(true)
+        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+        .with_benefit(RepairBenefit::OpenGl)
+        .with_pace(RepairPace::Quick),
+    ))
 }
 
 pub async fn repair(
@@ -291,7 +301,7 @@ pub async fn repair_status(
             "The graphics card is no longer connected, or Device Manager reports a problem for it now - nothing was changed.".to_string(),
         ));
     };
-    let (label, key) = (card.label(), driver_key(card));
+    let (label, key) = (card.label(), display_driver_key(card));
     let values = read_key(reg, &key)
         .await
         .map_err(|e| format!("{e}. Nothing was changed."))?;

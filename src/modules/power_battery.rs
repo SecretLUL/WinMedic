@@ -337,36 +337,6 @@ fn summarize_wake_loops<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn advice(
-    id: &str,
-    module_id: &str,
-    title: String,
-    sev: Severity,
-    desc: String,
-    details: String,
-    rec: String,
-    steps: Vec<String>,
-) -> Issue {
-    let issue = Issue::new(
-        id,
-        module_id,
-        title,
-        "Power & Battery",
-        sev,
-        RiskScore::Low,
-        desc,
-        details,
-        rec,
-        steps,
-    )
-    .with_advice_only();
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue
-        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-        .with_fix_kind(kind)
-}
-
 pub fn modern_standby_wake_loop_finding(
     module_id: &str,
     sessions: &[ModernStandbySession],
@@ -421,16 +391,22 @@ pub fn modern_standby_wake_loop_finding(
     let desc = format!(
         "Windows repeatedly exited sleep or Modern Standby (S0ix) after seconds to minutes (most frequent trigger: {cause}). Wake loops drain battery while closed and prevent deep sleep."
     );
-    Some(advice(
-        MODERN_STANDBY_WAKE_LOOP_ID,
-        module_id,
-        title,
-        Severity::Warning,
-        desc,
-        details.join("\n"),
-        format!("Investigate wake source ({cause}) with powercfg /sleepstudy"),
-        steps,
-    ))
+    Some(
+        Issue::new(
+            MODERN_STANDBY_WAKE_LOOP_ID,
+            module_id,
+            title,
+            "Power & Battery",
+            Severity::Warning,
+            RiskScore::Low,
+            desc,
+            details.join("\n"),
+            format!("Investigate wake source ({cause}) with powercfg /sleepstudy"),
+            steps,
+        )
+        .with_advice_only()
+        .with_classified_metadata(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,22 +566,24 @@ pub fn sleep_requests_finding(module_id: &str, entries: &[PowerRequestEntry]) ->
             "{BY_HAND}If a driver or service stays stuck, update it or add a targeted 'powercfg /requestsoverride' rule"
         ),
     ];
-    Some(advice(
-        SLEEP_REQUESTS_ACTIVE_ID,
-        module_id,
-        format!("Active sleep blocker detected: [{k}] {c}"),
-        if warn {
-            Severity::Warning
-        } else {
-            Severity::Info
-        },
-        format!(
-            "Windows has {n} active power request(s) blocking idle sleep or display off, led by [{k}] {c} in {sec}."
-        ),
-        details,
-        format!("Check [{k}] {c} with 'powercfg /requests'"),
-        steps,
-    ))
+    Some(
+        Issue::new(
+            SLEEP_REQUESTS_ACTIVE_ID,
+            module_id,
+            format!("Active sleep blocker detected: [{k}] {c}"),
+            "Power & Battery",
+            if warn { Severity::Warning } else { Severity::Info },
+            RiskScore::Low,
+            format!(
+                "Windows has {n} active power request(s) blocking idle sleep or display off, led by [{k}] {c} in {sec}."
+            ),
+            details,
+            format!("Check [{k}] {c} with 'powercfg /requests'"),
+            steps,
+        )
+        .with_advice_only()
+        .with_classified_metadata(),
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -792,16 +770,22 @@ pub fn evaluate_battery_health(
     } else {
         Severity::Warning
     };
-    BatteryHealthVerdict::Finding(Box::new(advice(
-        BATTERY_WEAR_ID,
-        module_id,
-        title,
-        sev,
-        desc,
-        details.join("\n"),
-        "Run 'powercfg /batteryreport' and inspect battery health".into(),
-        steps,
-    )))
+    BatteryHealthVerdict::Finding(Box::new(
+        Issue::new(
+            BATTERY_WEAR_ID,
+            module_id,
+            title,
+            "Power & Battery",
+            sev,
+            RiskScore::Low,
+            desc,
+            details.join("\n"),
+            "Run 'powercfg /batteryreport' and inspect battery health",
+            steps,
+        )
+        .with_advice_only()
+        .with_classified_metadata(),
+    ))
 }
 
 pub struct PowerBatteryModule {

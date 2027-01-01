@@ -504,14 +504,7 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        format!(
-            "{}...",
-            text.chars().take(max.saturating_sub(3)).collect::<String>()
-        )
-    }
+    crate::utils::truncate_chars(text, max, "...")
 }
 
 #[cfg(test)]

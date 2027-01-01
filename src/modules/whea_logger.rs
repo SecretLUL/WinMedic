@@ -246,35 +246,6 @@ pub fn powercfg_indices(output: &str) -> Option<(u32, u32)> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn whea_issue(
-    id: &str,
-    mod_id: &str,
-    title: String,
-    sev: Severity,
-    risk: RiskScore,
-    desc: impl Into<String>,
-    details: String,
-    rec: &str,
-    steps: &[&str],
-) -> Issue {
-    let issue = Issue::new(
-        id,
-        mod_id,
-        title,
-        CAT,
-        sev,
-        risk,
-        desc,
-        details,
-        rec,
-        steps.iter().map(|s| (*s).to_string()).collect(),
-    );
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue
-        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-        .with_fix_kind(kind)
-}
 fn snippets(ev: &[&WheaEventRecord]) -> String {
     ev.iter()
         .take(2)
@@ -386,16 +357,18 @@ impl WheaLoggerModule {
         let desc = format!(
             "Windows Hardware Error Architecture (WHEA) logged {count} CPU machine check / cache hierarchy warning(s). Typical root causes include unstable CPU undervolt/overclock (Curve Optimizer), degraded CPU silicon, memory controller strain, or outdated motherboard BIOS."
         );
-        let steps = [
-            "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot",
-            "Update motherboard BIOS/UEFI to latest AGESA/Microcode firmware",
-            "Relax aggressive CPU undervolts (Curve Optimizer) or reset overclocking to defaults",
+        let steps = vec![
+            "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot".into(),
+            "Update motherboard BIOS/UEFI to latest AGESA/Microcode firmware".into(),
+            "Relax aggressive CPU undervolts (Curve Optimizer) or reset overclocking to defaults"
+                .into(),
         ];
         Some(memory_test_finding(
-            whea_issue(
+            Issue::new(
                 "whea_cpu_cache_error",
                 self.id(),
                 format!("WHEA CPU & Cache Hierarchy error(s) on {apic_str}"),
+                CAT,
                 sev,
                 RiskScore::Medium,
                 desc,
@@ -405,8 +378,9 @@ impl WheaLoggerModule {
                     snippets(&cpu)
                 ),
                 "Schedule Windows Memory Diagnostic (mdsched.exe) and review BIOS voltage / XMP / Curve Optimizer settings",
-                &steps,
-            ),
+                steps,
+            )
+            .with_classified_metadata(),
             mt,
             cpu.iter().map(|e| e.logged),
         ))
@@ -450,17 +424,13 @@ impl WheaLoggerModule {
         let desc = format!(
             "{counted} corrected PCIe hardware error(s) logged by WHEA. This typically points to aggressive PCIe Active State Power Management (ASPM) link transitions, GPU/NVMe riser cable issues, or PCIe signal degradation."
         );
-        let s2 =
-            format!("{BY_HAND}Check GPU / NVMe physical seating and PCIe riser cable integrity");
-        let s3 = format!("{BY_HAND}Update motherboard chipset and NVMe / GPU driver firmware");
-        let steps = [
-            "Switch PCIe Link State Power Management (ASPM) off on mains and battery (powercfg /setacvalueindex and /setdcvalueindex ... ASPM 0)",
-            s2.as_str(),
-            s3.as_str(),
+        let steps = vec![
+            "Switch PCIe Link State Power Management (ASPM) off on mains and battery (powercfg /setacvalueindex and /setdcvalueindex ... ASPM 0)".into(),
+            format!("{BY_HAND}Check GPU / NVMe physical seating and PCIe riser cable integrity"),
+            format!("{BY_HAND}Update motherboard chipset and NVMe / GPU driver firmware"),
         ];
-        let mut issue = whea_issue("whea_pcie_bus_error", self.id(), format!("WHEA PCI Express Root Port error(s) on {bdf_str}"), sev, RiskScore::Medium, desc, format!("Bus:Device:Function: {bdf_str}\nDevice ID: {dev_str}\nTotal Occurrences: {counted}\n\nEvent Log Excerpt:\n{}", snippets(&pcie)), "Disable aggressive PCIe Link State Power Management (ASPM) via powercfg and check PCIe riser/seating", &steps).with_pace(RepairPace::Quick);
         // Opt-in because disabling ASPM on DC reduces laptop battery runtime.
-        issue.is_selected = false;
+        let mut issue = Issue::new("whea_pcie_bus_error", self.id(), format!("WHEA PCI Express Root Port error(s) on {bdf_str}"), CAT, sev, RiskScore::Medium, desc, format!("Bus:Device:Function: {bdf_str}\nDevice ID: {dev_str}\nTotal Occurrences: {counted}\n\nEvent Log Excerpt:\n{}", snippets(&pcie)), "Disable aggressive PCIe Link State Power Management (ASPM) via powercfg and check PCIe riser/seating", steps).with_classified_metadata().with_pace(RepairPace::Quick).with_selected(false);
         match self.aspm_indices().await {
             Ok((0, 0)) => {
                 issue = to_advice(
@@ -511,15 +481,17 @@ impl WheaLoggerModule {
         } else {
             "Windows Hardware Error Architecture logged physical memory parity or corrected ECC/RAM errors. This indicates RAM timing/voltage instability (XMP/EXPO) or a failing DIMM module."
         };
-        let steps = [
-            "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot",
-            "Lower XMP/EXPO memory frequency by 200-400 MT/s in BIOS or increase DRAM/SOC voltage",
+        let steps = vec![
+            "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot".into(),
+            "Lower XMP/EXPO memory frequency by 200-400 MT/s in BIOS or increase DRAM/SOC voltage"
+                .into(),
         ];
         Some(memory_test_finding(
-            whea_issue(
+            Issue::new(
                 "whea_memory_error",
                 self.id(),
                 format!("WHEA Memory parity & controller error(s) ({count} events)"),
+                CAT,
                 Severity::Critical,
                 RiskScore::Low,
                 desc,
@@ -528,8 +500,9 @@ impl WheaLoggerModule {
                     snippets(&mem)
                 ),
                 "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
-                &steps,
-            ),
+                steps,
+            )
+            .with_classified_metadata(),
             mt,
             mem.iter().map(|e| e.logged),
         ))
@@ -574,18 +547,20 @@ impl WheaLoggerModule {
             ("Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.".into(), format!("Total Events: {count}\n\nEvent Log Excerpt:\n{snip}"), &["Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults", "Update the motherboard BIOS/UEFI", "Check CPU temperatures and the power supply under load"])
         };
         Some(
-            whea_issue(
+            Issue::new(
                 "whea_storage_platform_error",
                 self.id(),
                 format!("WHEA fatal hardware error(s) ({count} events)"),
+                CAT,
                 Severity::Critical,
                 RiskScore::Medium,
                 desc,
                 details,
                 "Run the PC at BIOS defaults and see whether the error comes back",
-                steps,
+                steps.iter().map(|s| (*s).to_string()).collect(),
             )
-            .with_advice_only(),
+            .with_advice_only()
+            .with_classified_metadata(),
         )
     }
 
@@ -689,11 +664,7 @@ pub fn whea_records(events: Vec<EventRecord>) -> Vec<WheaEventRecord> {
         .collect()
 }
 fn parse_number(v: &str) -> Option<u32> {
-    let v = v.trim();
-    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-        Some(h) => u32::from_str_radix(h, 16).ok(),
-        None => v.parse().ok(),
-    }
+    crate::utils::parse_u64_hex_or_dec(v).and_then(|n| u32::try_from(n).ok())
 }
 
 #[cfg(test)]

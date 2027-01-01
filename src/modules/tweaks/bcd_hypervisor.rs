@@ -1,6 +1,6 @@
 //! BCD `hypervisorlaunchtype = Off` trap when Hyper-V, WSL2, or Windows Sandbox features are enabled.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 pub use crate::modules::windows_rules::bcd::{
     BCD_TYPE_HYPERVISOR_LAUNCH_TYPE, BcdState, HypervisorLaunchType,
 };
@@ -142,15 +142,19 @@ pub(crate) async fn scan_state(
         "Read {current} back and confirm hypervisorlaunchtype is set to Auto".into(),
         "Restart Windows for the hypervisor boot setting to take effect".into(),
     ]);
-    let mut i = super::tweak_issue(
-        HYPERVISOR_LAUNCH_OFF_ID, "Windows Hypervisor is disabled in BCD while virtualization features are enabled",
-        Severity::Warning, RiskScore::High,
-        format!("'hypervisorlaunchtype = Off' while virtualization features ({}) are enabled. Changing it affects BitLocker PCR 11, so WinMedic suspends BitLocker for one reboot if active.", feats.join(", ")),
-        format!("BCD {{current}} element 0x{BCD_TYPE_HYPERVISOR_LAUNCH_TYPE:08X} (hypervisorlaunchtype) = Off (0)\nEnabled virtualization features: {}", feats.join(", ")),
-        "Set hypervisorlaunchtype back to Auto on {current} and restart Windows", steps,
-    ).with_requires_reboot(true).with_repair_phase(RepairPhase::PoliciesAndServices).with_benefit(RepairBenefit::WindowsParts);
-    i.is_selected = false;
-    vec![i]
+    vec![
+        super::tweak_issue(
+            HYPERVISOR_LAUNCH_OFF_ID,
+            "Windows Hypervisor is disabled in BCD while virtualization features are enabled",
+            (Severity::Warning, RiskScore::High),
+            format!("'hypervisorlaunchtype = Off' while virtualization features ({}) are enabled. Changing it affects BitLocker PCR 11, so WinMedic suspends BitLocker for one reboot if active.", feats.join(", ")),
+            format!("BCD {{current}} element 0x{BCD_TYPE_HYPERVISOR_LAUNCH_TYPE:08X} (hypervisorlaunchtype) = Off (0)\nEnabled virtualization features: {}", feats.join(", ")),
+            "Set hypervisorlaunchtype back to Auto on {current} and restart Windows",
+            steps,
+        )
+        .with_requires_reboot(true)
+        .with_benefit(RepairBenefit::WindowsParts),
+    ]
 }
 
 pub(crate) async fn fix(

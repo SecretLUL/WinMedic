@@ -1,8 +1,10 @@
 //! Windows Defender Firewall disabled-profile and outbound-lockout diagnostics.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+pub use super::{DEFENDER_GUID, SecurityCenterProductState, decode_product_state};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
+use crate::utils::parse_u64_hex_or_dec;
 use crate::utils::registry::{self, BackupSpec, RegKeyValues, RegView, SafeRegistry};
 #[cfg(test)]
 use crate::utils::service::SERVICE_RUNNING;
@@ -22,7 +24,6 @@ const DOMAIN_KEY: &str =
 const PRIVATE_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile";
 const PUBLIC_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile";
-const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 
 pub const FIREWALL_STATUS_SCRIPT: &str = r#"$fwOk = $false; $fwProfiles = @(); $activeCats = @(); $scOk = $false; $scProducts = @()
 try {
@@ -84,14 +85,6 @@ pub struct FirewallProfileState {
     pub enabled: Option<bool>,
     pub default_outbound: OutboundAction,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecurityCenterProductState {
-    Off,
-    On,
-    Snoozed,
-    Expired,
-    Unknown(u8),
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityCenterFirewall {
     pub name: String,
@@ -104,14 +97,6 @@ pub struct FirewallSnapshot {
     pub active_profiles: Vec<FirewallProfileName>,
     pub security_center_ok: bool,
     pub third_party_firewalls: Vec<SecurityCenterFirewall>,
-}
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FirewallQueryParsed {
-    pub fw_ok: bool,
-    pub profiles: Vec<FirewallProfileState>,
-    pub active_profiles: Vec<FirewallProfileName>,
-    pub sc_ok: bool,
-    pub products: Vec<SecurityCenterFirewall>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -140,12 +125,7 @@ impl FlexScalar {
     fn as_u32(&self) -> Option<u32> {
         match self {
             Self::U64(n) => u32::try_from(*n).ok(),
-            Self::Str(s) => {
-                let t = s.trim();
-                t.strip_prefix("0x")
-                    .or_else(|| t.strip_prefix("0X"))
-                    .map_or_else(|| t.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
-            }
+            Self::Str(s) => parse_u64_hex_or_dec(s).and_then(|n| u32::try_from(n).ok()),
             _ => None,
         }
     }
@@ -196,32 +176,25 @@ struct RawFw {
     products: Vec<RawProduct>,
 }
 
-pub fn decode_product_state(s: u32) -> SecurityCenterProductState {
-    match ((s >> 12) & 0xF) as u8 {
-        0 => SecurityCenterProductState::Off,
-        1 => SecurityCenterProductState::On,
-        2 => SecurityCenterProductState::Snoozed,
-        3 => SecurityCenterProductState::Expired,
-        x => SecurityCenterProductState::Unknown(x),
-    }
-}
-
-pub fn parse_firewall_status_json(stdout: &str) -> Result<FirewallQueryParsed, String> {
+pub fn parse_firewall_status_json(stdout: &str) -> Result<FirewallSnapshot, String> {
     let raw: RawFw = parse_ps_json(stdout)?;
-    let mut profiles: Vec<_> = raw
-        .profiles
-        .into_iter()
-        .filter_map(|p| {
-            Some(FirewallProfileState {
-                profile: FirewallProfileName::parse(p.name.as_deref()?)?,
-                enabled: p.enabled.as_ref().and_then(FlexScalar::as_bool),
-                default_outbound: p
-                    .default_outbound
-                    .as_ref()
-                    .map_or(OutboundAction::Unknown, FlexScalar::as_outbound),
+    let mut profiles: Vec<_> = if raw.fw_ok {
+        raw.profiles
+            .into_iter()
+            .filter_map(|p| {
+                Some(FirewallProfileState {
+                    profile: FirewallProfileName::parse(p.name.as_deref()?)?,
+                    enabled: p.enabled.as_ref().and_then(FlexScalar::as_bool),
+                    default_outbound: p
+                        .default_outbound
+                        .as_ref()
+                        .map_or(OutboundAction::Unknown, FlexScalar::as_outbound),
+                })
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
     profiles.sort_by_key(|p| p.profile);
     profiles.dedup_by_key(|p| p.profile);
     let mut active_profiles: Vec<_> = raw
@@ -231,7 +204,7 @@ pub fn parse_firewall_status_json(stdout: &str) -> Result<FirewallQueryParsed, S
         .collect();
     active_profiles.sort();
     active_profiles.dedup();
-    let products = raw
+    let third_party_firewalls = raw
         .products
         .into_iter()
         .filter_map(|p| {
@@ -242,12 +215,11 @@ pub fn parse_firewall_status_json(stdout: &str) -> Result<FirewallQueryParsed, S
             })
         })
         .collect();
-    Ok(FirewallQueryParsed {
-        fw_ok: raw.fw_ok,
+    Ok(FirewallSnapshot {
         profiles,
         active_profiles,
-        sc_ok: raw.sc_ok,
-        products,
+        security_center_ok: raw.sc_ok,
+        third_party_firewalls,
     })
 }
 
@@ -355,16 +327,8 @@ pub async fn read_firewall_snapshot(
         Ok(o) if o.success => parse_firewall_status_json(&o.stdout).ok(),
         _ => None,
     };
-    if let Some(p) = &parsed
-        && p.fw_ok
-        && !p.profiles.is_empty()
-    {
-        return Ok(FirewallSnapshot {
-            profiles: p.profiles.clone(),
-            active_profiles: p.active_profiles.clone(),
-            security_center_ok: p.sc_ok,
-            third_party_firewalls: p.products.clone(),
-        });
+    if let Some(snap) = parsed.as_ref().filter(|p| !p.profiles.is_empty()) {
+        return Ok(snap.clone());
     }
     let rp = reg
         .query_key(FIREWALL_POLICY_KEY, RegView::Default, true)
@@ -375,33 +339,26 @@ pub async fn read_firewall_snapshot(
     if rp.is_empty() {
         return Err("No firewall profiles could be read.".into());
     }
-    let (ap, sc, pr) = parsed.map_or((vec![], false, vec![]), |p| {
-        (p.active_profiles, p.sc_ok, p.products)
-    });
     Ok(FirewallSnapshot {
         profiles: rp,
-        active_profiles: ap,
-        security_center_ok: sc,
-        third_party_firewalls: pr,
+        ..parsed.unwrap_or_default()
     })
 }
 
 fn names(ps: &[FirewallProfileName]) -> String {
     ps.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ")
 }
-#[allow(clippy::too_many_arguments)]
 fn fw_issue(
     id: &'static str,
     title: String,
     sev: Severity,
-    desc: String,
-    rec: String,
+    desc_rec: (String, String),
     ps: &[FirewallProfileName],
-    snap: &FirewallSnapshot,
-    cfg: &ModuleConfig,
-    flag: &str,
-    benefit: RepairBenefit,
+    snap_cfg: (&FirewallSnapshot, &ModuleConfig),
+    flag_benefit: (&str, RepairBenefit),
 ) -> Issue {
+    let (snap, cfg) = snap_cfg;
+    let (flag, benefit) = flag_benefit;
     let det = snap
         .profiles
         .iter()
@@ -429,11 +386,16 @@ fn fw_issue(
         ),
         "Read profile states back to verify".into(),
     ]);
-    let mut i = super::tweak_issue(id, title, sev, RiskScore::High, desc, det, rec, steps)
-        .with_repair_phase(RepairPhase::PoliciesAndServices)
-        .with_benefit(benefit);
-    i.is_selected = false;
-    i
+    super::tweak_issue(
+        id,
+        title,
+        (sev, RiskScore::High),
+        desc_rec.0,
+        det,
+        desc_rec.1,
+        steps,
+    )
+    .with_benefit(benefit)
 }
 
 pub(crate) async fn scan(
@@ -472,13 +434,13 @@ pub(crate) async fn scan(
                     FIREWALL_PROFILES_DISABLED_ID,
                     title,
                     sev,
-                    format!("Firewall off for {n} with no active third-party firewall."),
-                    format!("Re-enable Windows Defender Firewall for {n}"),
+                    (
+                        format!("Firewall off for {n} with no active third-party firewall."),
+                        format!("Re-enable Windows Defender Firewall for {n}"),
+                    ),
                     &dis,
-                    &snap,
-                    cfg,
-                    "-Enabled True",
-                    RepairBenefit::WindowsParts,
+                    (&snap, cfg),
+                    ("-Enabled True", RepairBenefit::WindowsParts),
                 ));
             }
         }
@@ -490,13 +452,13 @@ pub(crate) async fn scan(
             FIREWALL_BLOCK_OUTBOUND_ID,
             format!("Windows Firewall blocks all outbound traffic ({n})"),
             Severity::Warning,
-            format!("DefaultOutboundAction = Block on {n}."),
-            format!("Restore DefaultOutboundAction to Allow on {n}"),
+            (
+                format!("DefaultOutboundAction = Block on {n}."),
+                format!("Restore DefaultOutboundAction to Allow on {n}"),
+            ),
             &lk,
-            &snap,
-            cfg,
-            "-DefaultOutboundAction Allow",
-            RepairBenefit::Internet,
+            (&snap, cfg),
+            ("-DefaultOutboundAction Allow", RepairBenefit::Internet),
         ));
     }
     out

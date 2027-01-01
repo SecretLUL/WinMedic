@@ -91,35 +91,63 @@ use tokio::sync::mpsc::Sender;
 
 const MODULE_ID: &str = "tweaks";
 const CATEGORY: &str = "Tweaks & Policies";
+pub const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 const TLS_NOT_CHECKED: &str =
     "TLS 1.2 client settings were not checked: SCHANNEL registry keys could not be read.";
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityCenterProductState {
+    Off,
+    On,
+    Snoozed,
+    Expired,
+    Unknown(u8),
+}
+
+impl SecurityCenterProductState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::On => "On",
+            Self::Snoozed => "Snoozed",
+            Self::Expired => "Expired",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
+}
+
+pub fn decode_product_state(s: u32) -> SecurityCenterProductState {
+    match ((s >> 12) & 0xF) as u8 {
+        0 => SecurityCenterProductState::Off,
+        1 => SecurityCenterProductState::On,
+        2 => SecurityCenterProductState::Snoozed,
+        3 => SecurityCenterProductState::Expired,
+        x => SecurityCenterProductState::Unknown(x),
+    }
+}
+
 pub(super) fn tweak_issue(
     id: impl Into<String>,
     title: impl Into<String>,
-    severity: Severity,
-    risk: RiskScore,
+    level: (Severity, RiskScore),
     description: impl Into<String>,
     details: impl Into<String>,
     recommendation: impl Into<String>,
     steps: Vec<String>,
 ) -> Issue {
-    let issue = Issue::new(
+    Issue::new(
         id,
         MODULE_ID,
         title,
         CATEGORY,
-        severity,
-        risk,
+        level.0,
+        level.1,
         description,
         details,
         recommendation,
         steps,
-    );
-    let phase = crate::engine::issue::RepairPhase::classify(&issue);
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue.with_repair_phase(phase).with_fix_kind(kind)
+    )
+    .with_classified_metadata()
 }
 
 pub(super) fn backup_note(enabled: bool, msg: &str) -> &str {
@@ -132,11 +160,7 @@ pub(super) fn test_reg(
     auto_backup: bool,
     dir: Option<&std::path::Path>,
 ) -> SafeRegistry {
-    let mut r = SafeRegistry::new(Arc::new(s.clone())).with_auto_backup(auto_backup);
-    if let Some(p) = dir {
-        r = r.with_backup_dir(p.to_path_buf());
-    }
-    r
+    SafeRegistry::for_test(s, auto_backup, dir)
 }
 
 pub struct TweaksModule {
@@ -248,9 +272,11 @@ impl TweaksModule {
     }
 
     fn safe_registry(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.config.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.config.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
 
     fn uac_pol_paths(&self) -> uac_pol::UacPolPaths {
@@ -433,7 +459,7 @@ impl DiagnosticModule for TweaksModule {
                 .acl_inspector
                 .as_ref()
                 .ok_or("System folder ACL inspector is not configured.")?;
-            return system_acls::fix(id, r, cfg, &self.backup_dir, win, insp).await;
+            return system_acls::fix(id, r, &self.backup_dir, win, insp).await;
         }
         if uac_pol::handles_issue(id) {
             return uac_pol::fix(id, r, cfg, &self.uac_pol_paths(), &self.uac_pol_seams).await;

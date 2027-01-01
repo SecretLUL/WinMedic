@@ -113,21 +113,7 @@ impl OfflineTarget {
     }
 }
 
-pub(super) fn strip_verbatim_prefix(raw: &str) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{unc}");
-    }
-    if let Some(r) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-    {
-        let b = r.as_bytes();
-        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-            return r.to_string();
-        }
-    }
-    raw.to_string()
-}
+pub(super) use crate::utils::strip_verbatim_prefix;
 
 pub(super) fn trim_trailing_separator(path: &Path) -> PathBuf {
     let raw = strip_verbatim_prefix(&path.to_string_lossy());

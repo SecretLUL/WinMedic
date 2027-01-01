@@ -1,7 +1,6 @@
 //! Advice-only NVMe/SSD reliability counter and BitLocker diagnostics (CIM JSON).
 
-use crate::engine::issue::{BY_HAND, Issue, Severity};
-use crate::modules::storage::storage_advice;
+use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity, slug_ascii};
 use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::debug_log::DebugTrace;
 use serde::Deserialize;
@@ -400,18 +399,20 @@ fn build_reliability_issue(
         idx,
         used,
     );
-    Some(storage_advice(
+    Some(Issue::new(
         id,
         module_id,
         format!("SSD/NVMe reliability warning for '{name}': {joined}"),
+        "Storage & File System",
         sev,
+        RiskScore::Low,
         format!(
             "Storage reliability counters for '{name}' report {joined}.{note} Back up important data and check cooling or plan a drive replacement as needed."
         ),
         details,
         "Back up important data and inspect the drive with its vendor tool",
         steps,
-    ))
+    ).with_advice_only().with_classified_metadata())
 }
 
 const BL_CASES: [&str; 5] = [
@@ -497,16 +498,22 @@ fn build_bitlocker_issue(
         format!("{BY_HAND}{}", fill(s2)),
     ];
     let id = unique_id(&format!("{BITLOCKER_ISSUE_PREFIX}{kind}"), &slug, idx, used);
-    Some(storage_advice(
-        id,
-        module_id,
-        fill(title),
-        Severity::Warning,
-        fill(desc),
-        details,
-        fill(rec),
-        steps,
-    ))
+    Some(
+        Issue::new(
+            id,
+            module_id,
+            fill(title),
+            "Storage & File System",
+            Severity::Warning,
+            RiskScore::Low,
+            fill(desc),
+            details,
+            fill(rec),
+            steps,
+        )
+        .with_advice_only()
+        .with_classified_metadata(),
+    )
 }
 
 fn is_counter_unsupported(code: &str, hr: &str) -> bool {
@@ -524,16 +531,7 @@ fn push_unique(list: &mut Vec<String>, note: &str) {
     }
 }
 fn sanitize_slug(raw: &str, fallback: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let s = slug_ascii(raw);
     let t = s.trim_matches('_');
     if t.is_empty() {
         fallback.to_string()

@@ -317,7 +317,7 @@ pub fn dead_shell_folder_issue(mod_id: &str, dead: &DeadShellFolder, auto_backup
         let desc = format!(
             "The '{name}' shell folder ({val}) points to '{exp}', which does not exist on this local drive. Broken shell folder paths cause File Explorer errors, failed downloads or installs, and apps failing to save settings."
         );
-        let mut issue = mk(
+        return mk(
             format!("User Shell Folder '{name}' points to a missing folder"),
             RiskScore::High,
             desc,
@@ -328,8 +328,6 @@ pub fn dead_shell_folder_issue(mod_id: &str, dead: &DeadShellFolder, auto_backup
         .with_repair_phase(RepairPhase::PoliciesAndServices)
         .with_pace(RepairPace::Quick)
         .with_benefit(RepairBenefit::WindowsParts);
-        issue.is_selected = false;
-        return issue;
     }
     let (title, desc, rec, steps) = match &dead.eligibility {
         RestoreEligibility::AlreadyAtDefault => (
@@ -437,9 +435,11 @@ impl ShellFoldersModule {
         self
     }
     fn safe_reg(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.config.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.config.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
     async fn read_values(&self) -> Result<Vec<RegValue>, String> {
         self.safe_reg()

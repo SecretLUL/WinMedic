@@ -4,7 +4,7 @@ use super::OfflineModule;
 use super::bcd::is_winre_ramdisk_path;
 use super::hive::flush_pending_unloads;
 use super::target::{OfflineTarget, strip_verbatim_prefix};
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 pub use crate::modules::windows_rules::winlogon::{
     DEFAULT_WINLOGON_SHELL, DEFAULT_WINLOGON_USERINIT,
 };
@@ -28,13 +28,16 @@ pub fn is_valid_winlogon_userinit(v: &str) -> bool {
     shared_valid_userinit(v, WinlogonTarget::Offline)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_issue(
+struct WinlogonIssueSpec {
     id: &'static str,
     val_name: &'static str,
     default_val: &'static str,
     title: &'static str,
     desc: &'static str,
+}
+
+fn build_issue(
+    s: WinlogonIssueSpec,
     module_id: &str,
     target: &OfflineTarget,
     raw: &str,
@@ -48,31 +51,40 @@ fn build_issue(
         steps.push("Export offline Winlogon key to a manual-restore .reg backup".into());
     }
     steps.push(format!(
-        r"Set {WINLOGON_SUBKEY}\{val_name} (REG_SZ) to '{default_val}'"
+        r"Set {WINLOGON_SUBKEY}\{} (REG_SZ) to '{}'",
+        s.val_name, s.default_val
     ));
     steps.push(format!(
-        "Read Winlogon\\{val_name} back to verify and unload the hive"
+        "Read Winlogon\\{} back to verify and unload the hive",
+        s.val_name
     ));
-    let mut issue = Issue::new(
-        id, module_id, title, "Offline Shell", Severity::Critical, RiskScore::High, desc,
-        format!(r"HKLM\SOFTWARE\{WINLOGON_SUBKEY}\{val_name} = '{raw}'"),
-        format!("Back up and restore Winlogon\\{val_name} to '{default_val}' in the offline SOFTWARE hive"),
-        steps,
+    super::offline_issue(
+        s.id,
+        module_id,
+        ("Offline Shell", s.title),
+        (Severity::Critical, RiskScore::High),
+        s.desc,
+        format!(r"HKLM\SOFTWARE\{WINLOGON_SUBKEY}\{} = '{raw}'", s.val_name),
+        (
+            format!(
+                "Back up and restore Winlogon\\{} to '{}' in the offline SOFTWARE hive",
+                s.val_name, s.default_val
+            ),
+            steps,
+        ),
     )
     .with_benefit(RepairBenefit::WindowsParts)
-    .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_fix_kind("other");
-    issue.is_selected = false;
-    issue
 }
 
 pub fn offline_winlogon_shell_issue(mid: &str, t: &OfflineTarget, raw: &str, bkp: bool) -> Issue {
     build_issue(
-        OFFLINE_WINLOGON_SHELL_ID,
-        "Shell",
-        DEFAULT_WINLOGON_SHELL,
-        "Offline Winlogon Shell is corrupted or modified (desktop may not load)",
-        "Winlogon\\Shell in the offline SOFTWARE hive is empty or does not point to explorer.exe.",
+        WinlogonIssueSpec {
+            id: OFFLINE_WINLOGON_SHELL_ID,
+            val_name: "Shell",
+            default_val: DEFAULT_WINLOGON_SHELL,
+            title: "Offline Winlogon Shell is corrupted or modified (desktop may not load)",
+            desc: "Winlogon\\Shell in the offline SOFTWARE hive is empty or does not point to explorer.exe.",
+        },
         mid,
         t,
         raw,
@@ -87,11 +99,13 @@ pub fn offline_winlogon_userinit_issue(
     bkp: bool,
 ) -> Issue {
     build_issue(
-        OFFLINE_WINLOGON_USERINIT_ID,
-        "Userinit",
-        DEFAULT_WINLOGON_USERINIT,
-        "Offline Winlogon Userinit is missing userinit.exe (sign-in loop risk)",
-        "Winlogon\\Userinit in the offline SOFTWARE hive is empty or missing userinit.exe (sign-out loop risk).",
+        WinlogonIssueSpec {
+            id: OFFLINE_WINLOGON_USERINIT_ID,
+            val_name: "Userinit",
+            default_val: DEFAULT_WINLOGON_USERINIT,
+            title: "Offline Winlogon Userinit is missing userinit.exe (sign-in loop risk)",
+            desc: "Winlogon\\Userinit in the offline SOFTWARE hive is empty or missing userinit.exe (sign-out loop risk).",
+        },
         mid,
         t,
         raw,

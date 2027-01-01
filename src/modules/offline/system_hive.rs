@@ -143,11 +143,6 @@ fn extract_driver_root_and_rel(win_dir: &Path, raw: &str) -> Option<(PathBuf, St
     None
 }
 
-fn expand_hklm(key: &str) -> String {
-    key.strip_prefix(r"HKLM\")
-        .map_or_else(|| key.to_string(), |r| format!(r"HKEY_LOCAL_MACHINE\{r}"))
-}
-
 /// Find non-inbox `Start = 0` kernel/FS drivers modified within [`BOOT_DRIVER_RECENT_WINDOW`].
 pub fn find_recent_boot_drivers(
     keys: &[RegKeyValues],
@@ -156,10 +151,13 @@ pub fn find_recent_boot_drivers(
     now: SystemTime,
     mtime_fn: &dyn Fn(&Path) -> Option<SystemTime>,
 ) -> Vec<RecentBootDriver> {
-    let pfx = format!(r"{}\", expand_hklm(services_key).to_ascii_lowercase());
+    let pfx = format!(
+        r"{}\",
+        registry::expand_hive(services_key).to_ascii_lowercase()
+    );
     let mut hits = Vec::new();
     for e in keys {
-        let k = expand_hklm(&e.key);
+        let k = registry::expand_hive(&e.key);
         if !k.to_ascii_lowercase().starts_with(&pfx) {
             continue;
         }
@@ -256,19 +254,16 @@ pub fn recent_boot_drivers_issue(
     let first = drivers
         .first()
         .map_or("<ServiceName>", |d| d.service_name.as_str());
-    Issue::new(
-        OFFLINE_RECENT_BOOT_DRIVERS_ID, module_id, title, "Offline Drivers", Severity::Critical, RiskScore::High,
+    super::offline_issue(
+        OFFLINE_RECENT_BOOT_DRIVERS_ID, module_id, ("Offline Drivers", title), (Severity::Critical, RiskScore::High),
         format!("Found {} non-inbox boot-start (Start = 0) driver(s) modified in the last 7 days ({}). WinMedic never disables boot-start drivers automatically.", drivers.len(), names.join(", ")),
         details.join("\n"),
-        "Identify and roll back the culprit driver in Safe Mode or disable only the confirmed culprit in WinRE",
-        vec![
+        ("Identify and roll back the culprit driver in Safe Mode or disable only the confirmed culprit in WinRE", vec![
             format!("{BY_HAND}Review driver filenames, services, paths, and timestamps for a recent third-party install."),
             format!("{BY_HAND}Boot Safe Mode or restore a System Restore point to uninstall the culprit cleanly."),
             format!("{BY_HAND}If unbootable: back up {}, load into HKLM\\OfflineSys, set ONLY culprit HKLM\\OfflineSys\\{cs}\\Services\\{first}\\Start to 4, unload; never disable core storage drivers.", target.system_hive().display()),
-        ],
+        ]),
     ).with_advice_only()
-    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-    .with_fix_kind("other")
 }
 
 impl OfflineModule {
@@ -302,20 +297,17 @@ impl OfflineModule {
             match evaluate_service_rule(&st, svc).await {
                 Ok(true) => {
                     let def = format!("{} ({})", svc.restore.start_value(), svc.restore.label());
-                    issues.push(Issue::new(
+                    issues.push(super::offline_issue(
                         format!("offline_svc_disabled_{}", svc.name.to_ascii_lowercase()), self.id(),
-                        format!("Offline service '{}' ({}) is disabled", svc.display, svc.name),
-                        "Offline Services", svc.severity, RiskScore::Medium,
+                        ("Offline Services", format!("Offline service '{}' ({}) is disabled", svc.display, svc.name)),
+                        (svc.severity, RiskScore::Medium),
                         format!("Offline SYSTEM hive ({cs}) sets '{}' Start = 4 (Disabled). {}", svc.name, svc.impact),
                         format!(r"HKLM\SYSTEM\{cs}\Services\{}\Start = 0x4 (Disabled)", svc.name),
-                        format!("Restore Start to {def} in offline SYSTEM hive or Safe Mode"),
-                        vec![
+                        (format!("Restore Start to {def} in offline SYSTEM hive or Safe Mode"), vec![
                             format!("Load {} into HKLM\\OfflineSys in WinRE", self.target.system_hive().display()),
                             format!(r"Set HKLM\OfflineSys\{cs}\Services\{}\Start to {def} and unload", svc.name),
-                        ],
-                    ).with_advice_only()
-                    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-                    .with_fix_kind("other"));
+                        ]),
+                    ).with_advice_only());
                 }
                 Ok(false) => {}
                 Err(_) => self

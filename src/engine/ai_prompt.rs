@@ -18,11 +18,7 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(max_chars.saturating_sub(3)).collect();
-    format!("{cut}...")
+    crate::utils::truncate_chars(text, max_chars, "...")
 }
 
 fn truncate_multiline(text: &str, max_lines: usize, max_chars: usize) -> String {

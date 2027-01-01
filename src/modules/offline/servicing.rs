@@ -2,7 +2,7 @@
 
 use super::OfflineModule;
 use super::target::{OfflineTarget, strip_verbatim_prefix};
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
 use crate::modules::system_integrity::{
     ComponentStoreHealth, SfcOutcome, cbs_unrepaired_corruption, last_sfc_run, scannow_finished,
     sfc_message, sfc_outcome,
@@ -163,21 +163,16 @@ pub fn pending_updates_issue(
                 .map(|p| format!("  - {} [{}]", p.identity, p.state)),
         );
     }
-    let mut issue = Issue::new(
+    super::offline_issue(
         OFFLINE_PENDING_UPDATES_ID, module_id,
-        "Offline Windows image has stuck pending updates (boot-loop risk)",
-        "Offline Updates", Severity::Critical, RiskScore::High,
+        ("Offline Updates", "Offline Windows image has stuck pending updates (boot-loop risk)"),
+        (Severity::Critical, RiskScore::High),
         "The offline Windows image has unfinished update transactions in WinSxS (pending.xml / pending packages).",
         details.join("\n"),
-        format!("Revert pending servicing actions offline via {cmd}"),
-        vec![cmd, "Verify WinSxS\\pending.xml is gone and no pending packages remain".into()],
+        (format!("Revert pending servicing actions offline via {cmd}"), vec![cmd, "Verify WinSxS\\pending.xml is gone and no pending packages remain".into()]),
     )
     .with_benefit(RepairBenefit::Updates)
     .with_pace(RepairPace::Minutes)
-    .with_repair_phase(RepairPhase::ComponentStore)
-    .with_fix_kind("other");
-    issue.is_selected = false;
-    issue
 }
 
 pub(super) fn default_offline_sfc_log_dir() -> PathBuf {
@@ -321,6 +316,17 @@ impl OfflineModule {
         a
     }
 
+    async fn query_pending_packages(&self) -> Result<Vec<PendingPackage>, String> {
+        let args = dism_get_packages_args(&self.target);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.runner.run("dism.exe", &refs, DISM_CHECK_TIMEOUT).await {
+            Ok(o) if dism_finished(&o) => parse_dism_pending_packages(&o.stdout)
+                .map_err(|r| format!("could not parse DISM /Get-Packages ({r})")),
+            Ok(o) => Err(format!("DISM failed (exit code {:?})", o.exit_code)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub(super) async fn check_pending_updates(
         &self,
         progress_tx: &Option<Sender<ModuleProgress>>,
@@ -338,7 +344,6 @@ impl OfflineModule {
             )),
         }
         let args = dism_get_packages_args(&self.target);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         send_progress(
             progress_tx,
             self.id(),
@@ -347,20 +352,11 @@ impl OfflineModule {
             Some(&format!("dism.exe {}", args.join(" "))),
         )
         .await;
-        match self.runner.run("dism.exe", &refs, DISM_CHECK_TIMEOUT).await {
-            Ok(o) if dism_finished(&o) => match parse_dism_pending_packages(&o.stdout) {
-                Ok(p) => state.pending_packages = p,
-                Err(r) => self
-                    .not_checked
-                    .push(format!("Offline pending packages not checked: {r}.")),
-            },
-            Ok(o) => self.not_checked.push(format!(
-                "Offline pending packages not checked: DISM failed (exit code {:?}).",
-                o.exit_code
-            )),
-            Err(e) => self
+        match self.query_pending_packages().await {
+            Ok(p) => state.pending_packages = p,
+            Err(r) => self
                 .not_checked
-                .push(format!("Offline pending packages not checked: {e}.")),
+                .push(format!("Offline pending packages not checked: {r}.")),
         }
         state
             .has_pending()
@@ -392,9 +388,9 @@ impl OfflineModule {
         match ComponentStoreHealth::from_dism(&out) {
             ComponentStoreHealth::Repairable => {
                 let cmd = format!("dism.exe {}", self.dism_restore_args().join(" "));
-                Some(Issue::new("offline_dism_corrupt", self.id(), "Offline Windows component store is corrupted", "Offline Integrity", Severity::Critical, RiskScore::Low, "DISM reports the offline WinSxS component store is repairable.", out.stdout, format!("Repair via {cmd}"), vec![cmd]).with_benefit(RepairBenefit::SystemFiles).with_pace(RepairPace::Long).with_repair_phase(RepairPhase::ComponentStore).with_fix_kind("other"))
+                Some(super::offline_issue("offline_dism_corrupt", self.id(), ("Offline Integrity", "Offline Windows component store is corrupted"), (Severity::Critical, RiskScore::Low), "DISM reports the offline WinSxS component store is repairable.", out.stdout, (format!("Repair via {cmd}"), vec![cmd])).with_benefit(RepairBenefit::SystemFiles).with_pace(RepairPace::Long))
             }
-            ComponentStoreHealth::NotRepairable => Some(Issue::new("offline_dism_unrepairable", self.id(), "Offline Windows component store cannot be repaired", "Offline Integrity", Severity::Critical, RiskScore::High, "DISM reports damage beyond automatic repair; back up data and reinstall Windows.", out.stdout, "Back up user data and reinstall Windows", vec!["Back up personal files first".into(), "Reinstall Windows from installation media".into()]).with_advice_only().with_repair_phase(RepairPhase::ComponentStore).with_fix_kind("other")),
+            ComponentStoreHealth::NotRepairable => Some(super::offline_issue("offline_dism_unrepairable", self.id(), ("Offline Integrity", "Offline Windows component store cannot be repaired"), (Severity::Critical, RiskScore::High), "DISM reports damage beyond automatic repair; back up data and reinstall Windows.", out.stdout, ("Back up user data and reinstall Windows", vec!["Back up personal files first".into(), "Reinstall Windows from installation media".into()])).with_advice_only()),
             ComponentStoreHealth::Healthy => None,
             ComponentStoreHealth::Unknown(r) => { self.not_checked.push(format!("Offline component store not checked: DISM gave no verdict ({r}).")); None }
         }
@@ -405,22 +401,17 @@ impl OfflineModule {
         let cmd = format!("sfc.exe {}", self.sfc_scannow_args().join(" "));
         let cbs = self.target.cbs_log();
         let mk = |title, desc, ev| {
-            Issue::new(
+            super::offline_issue(
                 "offline_sfc_corrupt",
                 self.id(),
-                title,
-                "Offline Integrity",
-                Severity::Warning,
-                RiskScore::Low,
+                ("Offline Integrity", title),
+                (Severity::Warning, RiskScore::Low),
                 desc,
                 ev,
-                format!("Run offline SFC: {cmd}"),
-                vec![cmd.clone()],
+                (format!("Run offline SFC: {cmd}"), vec![cmd.clone()]),
             )
             .with_benefit(RepairBenefit::SystemFiles)
             .with_pace(RepairPace::Long)
-            .with_repair_phase(RepairPhase::SystemFiles)
-            .with_fix_kind("other")
         };
         let tail = std::fs::File::open(&cbs).and_then(|mut f| {
             let len = f.metadata()?.len();
@@ -569,21 +560,7 @@ impl OfflineModule {
                 ));
             }
         };
-        let vargs = dism_get_packages_args(&self.target);
-        let vrefs: Vec<&str> = vargs.iter().map(String::as_str).collect();
-        let rem = match self
-            .runner
-            .run("dism.exe", &vrefs, DISM_CHECK_TIMEOUT)
-            .await
-        {
-            Ok(vo) if dism_finished(&vo) => parse_dism_pending_packages(&vo.stdout)
-                .map_err(|r| format!("could not parse DISM /Get-Packages ({r})")),
-            Ok(vo) => Err(format!(
-                "DISM /Get-Packages failed (exit code {:?})",
-                vo.exit_code
-            )),
-            Err(e) => Err(format!("DISM /Get-Packages failed ({e})")),
-        };
+        let rem = self.query_pending_packages().await;
         match (xml_present, rem) {
             (false, Ok(p)) if p.is_empty() => Ok(format!(
                 "Reverted pending updates on {root} and verified clean."

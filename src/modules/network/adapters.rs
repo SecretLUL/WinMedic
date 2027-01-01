@@ -34,21 +34,11 @@ pub fn parse_adapters(output: &str) -> Vec<AdapterIpv4> {
         .collect()
 }
 
+pub(super) use crate::engine::issue::slug_ascii as slug;
+
 /// Keyed on `InterfaceGuid` so similar/non-ASCII display names never collide.
 pub(super) fn guid_slug(guid: &str) -> String {
     slug(guid.trim_matches(['{', '}']))
-}
-
-pub(super) fn slug(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 pub(super) fn no_dhcp_issue_id(a: &PhysicalAdapter) -> String {

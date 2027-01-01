@@ -1,11 +1,33 @@
 use crate::modules::Repaired;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Prefix for manual user steps that repairs do not execute automatically.
 pub const BY_HAND: &str = "By hand: ";
 /// Maximum finding ID length accepted by the CLI (`--show`, `--fix`, `--archive`, `--unarchive`).
 pub const MAX_ISSUE_ID_LEN: usize = 256;
+
+/// Lowercase ASCII identifier slug replacing non-alphanumeric chars with `_`.
+pub fn slug_ascii(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 8-hex-char lowercase prefix of SHA-256 over `bytes` (for stable collision-resistant IDs).
+pub fn sha256_short_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// Format `{prefix}{slug}_{hash}`, truncating `slug` to stay within [`MAX_ISSUE_ID_LEN`].
 pub fn hashed_issue_id(prefix: &str, slug: &str, hash: &str) -> String {
@@ -171,6 +193,10 @@ impl RepairPhase {
         if let Some(explicit) = issue.repair_phase {
             return explicit;
         }
+        Self::classify_default(issue)
+    }
+
+    fn classify_default(issue: &Issue) -> Self {
         let id = issue.id.to_ascii_lowercase();
         let module = issue.module_id.as_str();
 
@@ -377,10 +403,23 @@ impl Issue {
     }
 
     pub fn with_requires_reboot(mut self, requires_reboot: bool) -> Self {
+        let auto_phase = self.repair_phase == Some(RepairPhase::classify_default(&self));
         self.requires_reboot = requires_reboot;
         if requires_reboot {
             self.is_selected = false;
         }
+        if auto_phase {
+            self.repair_phase = Some(RepairPhase::classify_default(&self));
+        }
+        self
+    }
+
+    /// Populate `repair_phase` and `fix_kind` via [`RepairPhase::classify`] and `usage_data::fix_kind`.
+    pub fn with_classified_metadata(mut self) -> Self {
+        let phase = RepairPhase::classify(&self);
+        let kind = crate::utils::usage_data::fix_kind(&self.id);
+        self.repair_phase = Some(phase);
+        self.fix_kind = Some(kind.to_string());
         self
     }
 
@@ -571,6 +610,27 @@ mod tests {
                 .effective_repair_phase(),
             P::NetworkAndTime
         );
+        // Auto-classified phase updates on `with_requires_reboot(true)` without clobbering overrides.
+        for (id, want) in [
+            ("tweak_svchost_split_threshold", P::RebootAndRemaining),
+            ("tweak_svc_dhcp", P::PoliciesAndServices),
+        ] {
+            assert_eq!(
+                mk(id, "tweaks", RiskScore::High, false)
+                    .with_classified_metadata()
+                    .with_requires_reboot(true)
+                    .repair_phase,
+                Some(want),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            mk("x", "u", RiskScore::Low, false)
+                .with_repair_phase(P::NetworkAndTime)
+                .with_requires_reboot(true)
+                .repair_phase,
+            Some(P::NetworkAndTime)
+        );
         assert_eq!(
             mk("clock_offset", "clock_restart", RiskScore::Low, false).effective_fix_kind(),
             "clock_offset"
@@ -581,5 +641,7 @@ mod tests {
                 .effective_fix_kind(),
             "explicit_kind"
         );
+        assert_eq!(slug_ascii("PCI\\VEN_1002&DEV-1"), "pci_ven_1002_dev_1");
+        assert_eq!(sha256_short_hex(b"abc"), "ba7816bf");
     }
 }

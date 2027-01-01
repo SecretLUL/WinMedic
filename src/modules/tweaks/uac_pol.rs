@@ -1,6 +1,10 @@
 //! UAC (`EnableLUA`), local Group Policy (`Registry.pol`), and orphaned third-party AV checks.
 
-use crate::engine::issue::{BY_HAND, Issue, RepairPhase, RiskScore, Severity};
+pub use super::{
+    DEFENDER_GUID, SecurityCenterProductState as AvProductState,
+    decode_product_state as decode_av_product_state,
+};
+use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::registry_startup::{
     CandidateParseConfig, all_candidates_missing, parse_command_candidates,
 };
@@ -23,7 +27,6 @@ use std::time::Duration;
 pub const POL_MACHINE_CORRUPT_ID: &str = "tweak_pol_machine_corrupt";
 pub const POL_USER_CORRUPT_ID: &str = "tweak_pol_user_corrupt";
 pub const ORPHANED_AV_ID: &str = "tweak_orphaned_av_registration";
-pub const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 pub const MAX_POL_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 pub const UAC_NOT_CHECKED: &str = "User Account Control (UAC) status was not checked: EnableLUA could not be read from the registry.";
 pub const POL_NOT_CHECKED: &str =
@@ -203,35 +206,6 @@ impl KnownRoots {
             program_files_x86: r.join("Program Files (x86)"),
             program_data: r.join("ProgramData"),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AvProductState {
-    Off,
-    On,
-    Snoozed,
-    Expired,
-    Unknown(u8),
-}
-impl AvProductState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::On => "On",
-            Self::Snoozed => "Snoozed",
-            Self::Expired => "Expired",
-            Self::Unknown(_) => "Unknown",
-        }
-    }
-}
-pub fn decode_av_product_state(s: u32) -> AvProductState {
-    match ((s >> 12) & 0xF) as u8 {
-        0 => AvProductState::Off,
-        1 => AvProductState::On,
-        2 => AvProductState::Snoozed,
-        3 => AvProductState::Expired,
-        x => AvProductState::Unknown(x),
     }
 }
 
@@ -475,9 +449,7 @@ pub(crate) async fn scan(
                             PolCorruption::Empty => "is empty (0 bytes)",
                             PolCorruption::InvalidHeader { .. } => "has a corrupt header",
                         };
-                        let mut i = super::tweak_issue(id, format!("Local {label} Group Policy file (Registry.pol) {kind}"), Severity::Warning, RiskScore::High, format!("{pd} {kind}, breaking Group Policy processing."), format!("Path: {pd}\n{c:?}"), format!("Quarantine corrupt {label} Registry.pol, remove it, and run gpupdate /force"), vec![format!("Quarantine {pd} into {}", paths.backup_dir.display()), format!("Remove {pd}"), "Run gpupdate.exe /force".into(), format!("Verify {pd} is absent or valid")]).with_repair_phase(RepairPhase::PoliciesAndServices);
-                        i.is_selected = false;
-                        issues.push(i);
+                        issues.push(super::tweak_issue(id, format!("Local {label} Group Policy file (Registry.pol) {kind}"), (Severity::Warning, RiskScore::High), format!("{pd} {kind}, breaking Group Policy processing."), format!("Path: {pd}\n{c:?}"), format!("Quarantine corrupt {label} Registry.pol, remove it, and run gpupdate /force"), vec![format!("Quarantine {pd} into {}", paths.backup_dir.display()), format!("Remove {pd}"), "Run gpupdate.exe /force".into(), format!("Verify {pd} is absent or valid")]));
                     }
                 }
                 Err(_) => gap = true,
@@ -534,7 +506,7 @@ pub(crate) async fn scan(
                                 ));
                             }
                         }
-                        issues.push(super::tweak_issue(ORPHANED_AV_ID, format!("{} orphaned third-party antivirus registration(s)", orph.len()), if warn { Severity::Warning } else { Severity::Info }, RiskScore::Low, "Windows Security Center lists third-party AV products whose fixed-drive executables are missing.", det.join("\n\n"), "Manually finish uninstalling or remove stale SecurityCenter2 entries", steps).with_advice_only());
+                        issues.push(super::tweak_issue(ORPHANED_AV_ID, format!("{} orphaned third-party antivirus registration(s)", orph.len()), (if warn { Severity::Warning } else { Severity::Info }, RiskScore::Low), "Windows Security Center lists third-party AV products whose fixed-drive executables are missing.", det.join("\n\n"), "Manually finish uninstalling or remove stale SecurityCenter2 entries", steps).with_advice_only());
                     }
                 }
                 Err(_) => nc.push(ORPHANED_AV_NOT_CHECKED),
@@ -558,9 +530,11 @@ pub(crate) async fn fix(
                 .uac_registry
                 .as_ref()
                 .ok_or("UAC registry backend not configured.")?;
-            let safe = SafeRegistry::new(Arc::clone(reg))
-                .with_backup_dir(paths.backup_dir.clone())
-                .with_auto_backup(cfg.auto_backup_registry);
+            let safe = SafeRegistry::configured(
+                Arc::clone(reg),
+                cfg.auto_backup_registry,
+                &paths.backup_dir,
+            );
             let changed = fix_reg_rule(
                 &RuleTarget::Online(&safe),
                 &UAC_DISABLED_RULE,

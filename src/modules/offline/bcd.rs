@@ -2,7 +2,7 @@
 
 use super::OfflineModule;
 use super::target::{OfflineTarget, strip_verbatim_prefix};
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::windows_rules::bcd::{
     BcdElement, BcdEvalMode, BcdTrap, evaluate_bcd, parse_bcdedit_enum,
 };
@@ -21,12 +21,6 @@ pub const OFFLINE_BCD_TRUNCATE_MEMORY_ID: &str = "offline_bcd_truncatememory";
 pub const OFFLINE_BCD_REMOVE_MEMORY_ID: &str = "offline_bcd_removememory";
 
 const BCD_TIMEOUT: Duration = Duration::from_secs(15);
-const BCD_MAP: &[(&str, BcdElement)] = &[
-    (OFFLINE_BCD_SAFEBOOT_ID, BcdElement::SafeBoot),
-    (OFFLINE_BCD_NUMPROC_ID, BcdElement::NumProc),
-    (OFFLINE_BCD_TRUNCATE_MEMORY_ID, BcdElement::TruncateMemory),
-    (OFFLINE_BCD_REMOVE_MEMORY_ID, BcdElement::RemoveMemory),
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BcdStoreDiscovery {
@@ -36,11 +30,7 @@ pub enum BcdStoreDiscovery {
 }
 
 fn drive_letter_of(path: &Path) -> Option<u8> {
-    let raw = path.to_string_lossy();
-    let p = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-        .unwrap_or(&raw);
+    let p = strip_verbatim_prefix(&path.to_string_lossy());
     let b = p.as_bytes();
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| b[0].to_ascii_uppercase())
 }
@@ -126,7 +116,17 @@ pub fn parse_offline_bcd_enum(stdout: &str) -> Result<OfflineBcdState, String> {
     parse_bcdedit_enum(stdout, 0)
 }
 fn bcd_el(id: &str) -> Option<BcdElement> {
-    BCD_MAP.iter().find_map(|(k, e)| (*k == id).then_some(*e))
+    id.strip_prefix(OFFLINE_BCD_ID_PREFIX)
+        .and_then(BcdElement::from_name)
+        .filter(|e| {
+            matches!(
+                e,
+                BcdElement::SafeBoot
+                    | BcdElement::NumProc
+                    | BcdElement::TruncateMemory
+                    | BcdElement::RemoveMemory
+            )
+        })
 }
 pub fn offline_bcd_element_for_issue(id: &str) -> Option<&'static str> {
     bcd_el(id).map(BcdElement::name)
@@ -161,13 +161,18 @@ pub fn offline_bcd_issues(
             if backup { steps.push(format!("Back up offline BCD store ({bcd})")); }
             steps.push(format!("bcdedit.exe /store \"{bcd}\" /deletevalue {{default}} {n}"));
             steps.push(format!("Re-query bcdedit.exe /store \"{bcd}\" /enum {{default}} to verify '{n}' is removed"));
-            let mut issue = Issue::new(id, module_id, title, "Offline Boot", sev, RiskScore::High, desc, format!("Offline BCD store: {bcd}\n{{default}} {ev}"), format!("Back up the offline BCD store and remove '{n}' from {{default}}"), steps)
-                .with_benefit(benefit)
-                .with_repair_phase(RepairPhase::PoliciesAndServices);
-            let kind = crate::utils::usage_data::fix_kind(&issue.id);
-            issue = issue.with_fix_kind(kind);
-            issue.is_selected = false;
-            Some(issue)
+            Some(
+                super::offline_issue(
+                    id,
+                    module_id,
+                    ("Offline Boot", title),
+                    (sev, RiskScore::High),
+                    desc,
+                    format!("Offline BCD store: {bcd}\n{{default}} {ev}"),
+                    (format!("Back up the offline BCD store and remove '{n}' from {{default}}"), steps),
+                )
+                .with_benefit(benefit),
+            )
         })
         .collect()
 }

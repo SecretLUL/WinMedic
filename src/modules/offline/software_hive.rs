@@ -68,21 +68,18 @@ impl OfflineModule {
             Ok(Some(keys)) => {
                 if let Some(f) = find_temp_profile_under(&keys, &pkey) {
                     issues.push(
-                        Issue::new(
+                        super::offline_issue(
                             "offline_profile_bak_temp", self.id(),
-                            "Offline Windows has a temporary user profile (.bak bug)",
-                            "Offline Profiles", Severity::Warning, RiskScore::High,
+                            ("Offline Profiles", "Offline Windows has a temporary user profile (.bak bug)"),
+                            (Severity::Warning, RiskScore::High),
                             "ProfileList in the offline SOFTWARE hive contains a .bak entry or TEMP redirect; files remain under Users\\.",
                             f.format_offline_evidence(),
-                            "Back up the user folder first, then repair ProfileList (.bak) in Registry Editor",
-                            vec![
+                            ("Back up the user folder first, then repair ProfileList (.bak) in Registry Editor", vec![
                                 "Back up <Drive>\\Users\\<Username>".into(),
                                 "Under ProfileList, remove the TEMP SID key and rename the .bak SID key back (State/RefCount = 0)".into(),
-                            ],
+                            ]),
                         )
-                        .with_advice_only()
-                        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-                        .with_fix_kind("other"),
+                        .with_advice_only(),
                     );
                 }
             }

@@ -70,7 +70,6 @@ pub fn memory_test_finding(
         .with_requires_reboot(true)
         .with_pace(RepairPace::Quick);
     issue.risk_score = RiskScore::High;
-    issue.is_selected = false;
     // Mark manual BIOS/DIMM steps with BY_HAND so previews only claim the bcdedit step.
     for step in &mut issue.fix_steps {
         *step = if step.contains("Windows Memory Diagnostic") {

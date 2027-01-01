@@ -1,6 +1,6 @@
 //! Default IPv4 route hygiene check and opt-in cleanup for stale VPN/virtual `0.0.0.0/0` routes.
 
-use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::modules::network::adapters::{guid_slug, slug};
 use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_single_quoted, ps_vec_or_one};
@@ -545,7 +545,7 @@ fn finding_to_issue(f: StaleRouteFinding) -> Issue {
             ],
         )
     };
-    let mut i = Issue::new(
+    let i = Issue::new(
         f.issue_id,
         "network",
         title,
@@ -557,15 +557,9 @@ fn finding_to_issue(f: StaleRouteFinding) -> Issue {
         fix,
         steps,
     )
-    .with_repair_phase(RepairPhase::NetworkAndTime)
-    .with_fix_kind("net_stale_route")
+    .with_classified_metadata()
     .with_benefit(RepairBenefit::Internet);
-    if f.ambiguous {
-        i = i.with_advice_only();
-    } else {
-        i.is_selected = false;
-    }
-    i
+    if f.ambiguous { i.with_advice_only() } else { i }
 }
 
 fn is_loopback(r: &NetRouteInfo, a: Option<&NetAdapterInfo>) -> bool {
@@ -591,6 +585,7 @@ fn looks_virtual(desc: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::issue::RepairPhase;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
 

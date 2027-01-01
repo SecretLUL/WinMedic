@@ -3,7 +3,6 @@ use super::*;
 use crate::safety::reg_backup::RegBackupManager;
 use crate::safety::reg_backup::test_support::{hex7_lines, text_of};
 use crate::utils::registry::{InMemoryRegistryStore, RegView};
-use std::sync::Arc;
 
 fn store_for(missing: &[&str]) -> InMemoryRegistryStore {
     let reg = InMemoryRegistryStore::new();
@@ -11,11 +10,7 @@ fn store_for(missing: &[&str]) -> InMemoryRegistryStore {
     reg
 }
 fn reg_for(store: &InMemoryRegistryStore, bdir: Option<&std::path::Path>) -> SafeRegistry {
-    let mut reg = SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(bdir.is_some());
-    if let Some(dir) = bdir {
-        reg = reg.with_backup_dir(dir.to_path_buf());
-    }
-    reg
+    SafeRegistry::for_test(store, bdir.is_some(), bdir)
 }
 async fn found(missing: &[&str], store: &Store, backup: bool) -> Option<Issue> {
     let mem = store_for(missing);

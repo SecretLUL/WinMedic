@@ -1,4 +1,4 @@
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity, slug_ascii};
 use crate::modules::storage_reliability::DiskReliability;
 use crate::modules::system_cleaner::safe_fs::{self, OpenDirError};
 use crate::modules::system_cleaner::{
@@ -69,36 +69,6 @@ const DATA_LOSS_ERRORS: &str = "((Provider[@Name='disk'] and (EventID=7 or Event
 const STORAGE_ERROR_DAYS: u64 = 30;
 const STORAGE_ERROR_LIMIT: usize = 20;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn storage_advice(
-    id: impl Into<String>,
-    module_id: &str,
-    title: impl Into<String>,
-    sev: Severity,
-    desc: impl Into<String>,
-    details: impl Into<String>,
-    rec: impl Into<String>,
-    steps: Vec<String>,
-) -> Issue {
-    let issue = Issue::new(
-        id,
-        module_id,
-        title,
-        "Storage & File System",
-        sev,
-        RiskScore::Low,
-        desc,
-        details,
-        rec,
-        steps,
-    )
-    .with_advice_only();
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue
-        .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
-        .with_fix_kind(kind)
-}
-
 fn is_icon_cache_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("iconcache_") && lower.ends_with(".db")
@@ -148,17 +118,10 @@ impl PhysicalDisk {
             .into_iter()
             .find(|p| p.chars().any(|c| c.is_ascii_alphanumeric()))
             .map_or("", String::as_str);
-        let slug: String = key
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!("storage_smart_warning_{}", slug.trim_matches('_'))
+        format!(
+            "storage_smart_warning_{}",
+            slug_ascii(key).trim_matches('_')
+        )
     }
     fn finding(&self, module_id: &str) -> Issue {
         let s = self.summary();
@@ -245,16 +208,18 @@ pub fn storage_errors_finding(
         "Check the cable and connector (SATA) or reseat the SSD (M.2)".into(),
         "Test the disk with its maker's tool (Samsung Magician, WD Dashboard, SeaTools)".into(),
     ];
-    Some(storage_advice(
+    Some(Issue::new(
         "storage_disk_errors",
         mid,
         format!("Windows logged {count} storage error(s) in the last {STORAGE_ERROR_DAYS} days"),
+        "Storage & File System",
         sev,
+        RiskScore::Low,
         "A disk, its cable or its controller reported errors. Reinstalling Windows does not help; back up important files first.",
         details,
         "Back up your files now, then check the disk and its cable",
         steps,
-    ))
+    ).with_advice_only().with_classified_metadata())
 }
 
 fn distinct_folders(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -585,17 +550,7 @@ impl DiagnosticModule for StorageModule {
     }
 
     async fn fix(&self, issue_id: &str, tx: Option<Sender<FixProgress>>) -> Result<String, String> {
-        let dbg = DebugTrace::fix(issue_id, tx, self.config.verbose_logging);
-        match issue_id {
-            "storage_dirty_bit" => self.fix_dirty_bit(&dbg).await,
-            "storage_temp_bloat" => self.fix_temp_bloat(&dbg).await,
-            "storage_icon_cache_bloated" => self.fix_icon_cache(&dbg).await,
-            "storage_ssd_trim_disabled" => self.fix_ssd_trim(&dbg).await,
-            crate::modules::storage_vss::ISSUE_ID => {
-                self.fix_vss_shadow_storage(&dbg).await.map(|r| r.message())
-            }
-            _ => Err(format!("Unknown issue ID: {issue_id}")),
-        }
+        self.repair_inner(issue_id, tx).await.map(|r| r.message())
     }
 
     async fn repair(
@@ -603,20 +558,31 @@ impl DiagnosticModule for StorageModule {
         issue_id: &str,
         tx: Option<Sender<FixProgress>>,
     ) -> Result<crate::modules::Repaired, crate::utils::error::OpError> {
-        if issue_id == crate::modules::storage_vss::ISSUE_ID {
-            self.fix_vss_shadow_storage(&DebugTrace::fix(issue_id, tx, self.config.verbose_logging))
-                .await
-                .map_err(crate::utils::error::OpError::from_message)
-        } else {
-            self.fix(issue_id, tx)
-                .await
-                .map(crate::modules::Repaired::Changed)
-                .map_err(crate::utils::error::OpError::from_message)
-        }
+        self.repair_inner(issue_id, tx)
+            .await
+            .map_err(crate::utils::error::OpError::from_message)
     }
 }
 
 impl StorageModule {
+    async fn repair_inner(
+        &self,
+        issue_id: &str,
+        tx: Option<Sender<FixProgress>>,
+    ) -> Result<crate::modules::Repaired, String> {
+        let dbg = DebugTrace::fix(issue_id, tx, self.config.verbose_logging);
+        if issue_id == crate::modules::storage_vss::ISSUE_ID {
+            return self.fix_vss_shadow_storage(&dbg).await;
+        }
+        match issue_id {
+            "storage_dirty_bit" => self.fix_dirty_bit(&dbg).await,
+            "storage_temp_bloat" => self.fix_temp_bloat(&dbg).await,
+            "storage_icon_cache_bloated" => self.fix_icon_cache(&dbg).await,
+            "storage_ssd_trim_disabled" => self.fix_ssd_trim(&dbg).await,
+            _ => Err(format!("Unknown issue ID: {issue_id}")),
+        }
+        .map(crate::modules::Repaired::Changed)
+    }
     async fn fix_dirty_bit(&self, dbg: &DebugTrace) -> Result<String, String> {
         for c in chkdsk_candidates() {
             dbg.path("chkdsk image", &c).await;
@@ -899,22 +865,20 @@ pub fn system_drive_space_finding(module_id: &str, space: &SystemDriveSpace) -> 
         format_bytes(SYSTEM_DRIVE_CRITICAL_FREE_BYTES)
     );
     let steps = vec!["Run WinMedic's cleanup repairs (Temporary Files, Windows Update Cache, Recycle Bin, Component Store Cleanup)".into(), "Move large personal files to another drive".into(), "Open Settings -> System -> Storage to find large folders".into()];
-    Some(storage_advice(
+    Some(Issue::new(
         "storage_system_drive_low_space",
         module_id,
         title,
-        if crit {
-            Severity::Critical
-        } else {
-            Severity::Warning
-        },
+        "Storage & File System",
+        if crit { Severity::Critical } else { Severity::Warning },
+        RiskScore::Low,
         format!(
             "Windows needs free space on {d} for updates, servicing, crash dumps, and temporary files."
         ),
         details,
         "Free up space on the system drive using WinMedic's cleanup repairs",
         steps,
-    ))
+    ).with_advice_only().with_classified_metadata())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1293,7 +1257,7 @@ pub fn special_partition_findings_with_layout(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        issues.push(storage_advice("storage_esp_low_space", module_id, format!("EFI System Partition is low on free space ({} free)", format_bytes(min)), if min < ESP_CRITICAL_FREE_BYTES { Severity::Critical } else { Severity::Warning }, "Low ESP free space (<15 MB) can cause boot and feature update failures.", format!("{det}\nThreshold: warning < {}, critical < {}", format_bytes(ESP_WARNING_FREE_BYTES), format_bytes(ESP_CRITICAL_FREE_BYTES)), "Free unused files from the ESP or resize it after backup", vec!["Back up important data first".into(), "Inspect ESP (mountvol S: /S) for OEM leftovers; never delete \\EFI\\Microsoft\\Boot".into(), "Resize with a trusted partition tool if genuinely too small".into()]));
+        issues.push(Issue::new("storage_esp_low_space", module_id, format!("EFI System Partition is low on free space ({} free)", format_bytes(min)), "Storage & File System", if min < ESP_CRITICAL_FREE_BYTES { Severity::Critical } else { Severity::Warning }, RiskScore::Low, "Low ESP free space (<15 MB) can cause boot and feature update failures.", format!("{det}\nThreshold: warning < {}, critical < {}", format_bytes(ESP_WARNING_FREE_BYTES), format_bytes(ESP_CRITICAL_FREE_BYTES)), "Free unused files from the ESP or resize it after backup", vec!["Back up important data first".into(), "Inspect ESP (mountvol S: /S) for OEM leftovers; never delete \\EFI\\Microsoft\\Boot".into(), "Resize with a trusted partition tool if genuinely too small".into()]).with_advice_only().with_classified_metadata());
     }
     let low_wr: Vec<_> = layout
         .special
@@ -1350,7 +1314,7 @@ pub fn special_partition_findings_with_layout(
         } else {
             (format!("{det}\nMinimum required free space: {}", format_bytes(WINRE_MIN_FREE_BYTES)), "Expand the WinRE partition to at least 250 MB free".into(), vec!["Back up important data first".into(), "Follow Microsoft's WinRE resize steps (reagentc /disable, shrink OS partition, recreate recovery partition, reagentc /enable)".into()])
         };
-        issues.push(storage_advice("storage_winre_low_space", module_id, title, Severity::Warning, "Microsoft requires at least 250 MB free in WinRE for security updates (avoids 0x80070643 / 0xc1900104 / 0x800f0922).", details, rec, steps));
+        issues.push(Issue::new("storage_winre_low_space", module_id, title, "Storage & File System", Severity::Warning, RiskScore::Low, "Microsoft requires at least 250 MB free in WinRE for security updates (avoids 0x80070643 / 0xc1900104 / 0x800f0922).", details, rec, steps).with_advice_only().with_classified_metadata());
     }
     issues
 }

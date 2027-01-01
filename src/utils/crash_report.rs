@@ -646,11 +646,7 @@ fn label(field: &str) -> &str {
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(max_chars - 1).collect();
-    format!("{cut}…")
+    crate::utils::truncate_chars(text, max_chars, "…")
 }
 
 fn encode(value: &str) -> String {

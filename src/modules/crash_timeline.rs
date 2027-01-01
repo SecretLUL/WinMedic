@@ -184,15 +184,36 @@ pub fn point_before(
         .max_by_key(|p| (p.created, p.sequence))
 }
 
+/// Appends restore-point, change lines, and deduplicated undo steps to `details` and `steps`.
+pub fn append_change_context(
+    details: &mut Vec<String>,
+    steps: &mut Vec<String>,
+    changes: &[Change],
+    point: Option<&RestorePoint>,
+    indent: &str,
+    restore_step: impl FnOnce(&str, &str) -> String,
+) {
+    let mut kinds: Vec<ChangeKind> = changes.iter().map(|c| c.kind).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    if let Some(rp) = point {
+        let when = rp.time_in(&Local);
+        details.push(format!(
+            "{indent}Restore point before it: {when}  {}",
+            rp.description
+        ));
+        steps.push(restore_step(&when, &rp.description));
+    }
+    details.extend(changes.iter().map(|c| format!("{indent}{}", c.line())));
+    steps.extend(kinds.into_iter().map(|k| k.undo().to_string()));
+}
+
 pub fn finding(
     module_id: &str,
     first_crash: DateTime<Utc>,
     changes: &[Change],
     point: Option<&RestorePoint>,
 ) -> Issue {
-    let mut kinds: Vec<ChangeKind> = changes.iter().map(|c| c.kind).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
     let first = first_crash.with_timezone(&Local).format("%d %b %Y, %H:%M");
     let (title, mut description, fix) = if changes.is_empty() {
         (
@@ -214,23 +235,25 @@ pub fn finding(
             "Undo the change that fits best and see whether the crashes stop",
         )
     };
-    let mut details = vec![format!("First crash: {first}")];
-    let mut steps: Vec<String> = kinds.into_iter().map(|k| k.undo().to_string()).collect();
     if let Some(point) = point {
-        let when = point.time_in(&Local);
         description.push_str(&format!(
-            " A restore point from {when} is older than the first crash. System Restore to it removes the programs, drivers and updates installed since, listed or not, and keeps personal files."
-        ));
-        details.push(format!(
-            "Restore point before it: {when}  {}",
-            point.description
-        ));
-        steps.push(format!(
-            "Go back to before the crashes: System Restore (rstrui.exe) -> choose the point of {when}, \"{}\"",
-            point.description
+            " A restore point from {} is older than the first crash. System Restore to it removes the programs, drivers and updates installed since, listed or not, and keeps personal files.",
+            point.time_in(&Local)
         ));
     }
-    details.extend(changes.iter().map(Change::line));
+    let (mut details, mut steps) = (vec![format!("First crash: {first}")], Vec::new());
+    append_change_context(
+        &mut details,
+        &mut steps,
+        changes,
+        point,
+        "",
+        |when, desc| {
+            format!(
+                "Go back to before the crashes: System Restore (rstrui.exe) -> choose the point of {when}, \"{desc}\""
+            )
+        },
+    );
     Issue::new(
         "crash_what_changed",
         module_id,
@@ -244,8 +267,7 @@ pub fn finding(
         steps,
     )
     .with_advice_only()
-    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-    .with_fix_kind("crash_what_changed")
+    .with_classified_metadata()
 }
 
 /// Changes in the week before `first_crash`, oldest first (capped to `MAX_CHANGES`).

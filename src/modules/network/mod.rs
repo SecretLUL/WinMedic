@@ -150,9 +150,11 @@ impl NetworkModule {
     }
 
     fn reg(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
 
     async fn reg_q(&self, key: &str, rec: bool) -> Result<Vec<RegKeyValues>, String> {
@@ -164,22 +166,19 @@ impl NetworkModule {
         send_progress(tx, "network", p, msg, (!det.is_empty()).then_some(det)).await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn issue(
         id: impl Into<String>,
         title: impl Into<String>,
-        sev: Severity,
-        risk: RiskScore,
+        level: (Severity, RiskScore),
         desc: impl Into<String>,
         det: impl Into<String>,
         fix: impl Into<String>,
         steps: Vec<String>,
     ) -> Issue {
-        let issue = Issue::new(id, "network", title, CAT, sev, risk, desc, det, fix, steps);
-        let kind = crate::utils::usage_data::fix_kind(&issue.id);
-        issue
-            .with_repair_phase(crate::engine::issue::RepairPhase::NetworkAndTime)
-            .with_fix_kind(kind)
+        Issue::new(
+            id, "network", title, CAT, level.0, level.1, desc, det, fix, steps,
+        )
+        .with_classified_metadata()
     }
 
     fn bkp_steps(&self, bkp: String, act: &[&str]) -> Vec<String> {
@@ -218,10 +217,11 @@ impl NetworkModule {
         };
         let fix = self.bkp_fix(fix_bkp, act);
         let steps = self.bkp_steps(format!("Back up {bkp_key}"), &[act, "Verify"]);
-        let mut i = Self::issue(id, title, Severity::Warning, risk, desc, det, fix, steps)
-            .with_benefit(benefit);
-        i.is_selected = local;
-        out.push(i);
+        out.push(
+            Self::issue(id, title, (Severity::Warning, risk), desc, det, fix, steps)
+                .with_benefit(benefit)
+                .with_selected(local),
+        );
     }
 
     async fn winhttp_proxy(&self) -> Result<Option<WinHttpProxy>, String> {
@@ -379,19 +379,19 @@ impl NetworkModule {
                 None
             };
             if let Some((id, title, desc, det, fix, cmd)) = item {
-                let mut i = Self::issue(
-                    id,
-                    title,
-                    sev,
-                    RiskScore::Low,
-                    desc,
-                    det,
-                    fix,
-                    vec![cmd, "Verify".into()],
-                )
-                .with_benefit(RepairBenefit::Internet);
-                i.is_selected = sel;
-                out.push(i);
+                out.push(
+                    Self::issue(
+                        id,
+                        title,
+                        (sev, RiskScore::Low),
+                        desc,
+                        det,
+                        fix,
+                        vec![cmd, "Verify".into()],
+                    )
+                    .with_benefit(RepairBenefit::Internet)
+                    .with_selected(sel),
+                );
             }
         }
         !connected && physical.iter().any(|a| a.dhcp_failed() || a.switched_off())
@@ -433,20 +433,19 @@ impl NetworkModule {
                     a.guid,
                     log.join("\n")
                 );
-                let mut i = Self::issue(
-                    dead_dns_issue_id(a),
-                    format!("'{}' uses static DNS servers that do not answer", a.name),
-                    Severity::Warning,
-                    RiskScore::Medium,
-                    "Static DNS servers do not answer and DHCP is disabled.",
-                    det,
-                    "Update static DNS servers manually",
-                    vec![format!("Check DNS ({joined}) on '{}'", a.name)],
-                )
-                .with_advice_only()
-                .with_benefit(RepairBenefit::Internet);
-                i.is_selected = false;
-                out.push(i);
+                out.push(
+                    Self::issue(
+                        dead_dns_issue_id(a),
+                        format!("'{}' uses static DNS servers that do not answer", a.name),
+                        (Severity::Warning, RiskScore::Medium),
+                        "Static DNS servers do not answer and DHCP is disabled.",
+                        det,
+                        "Update static DNS servers manually",
+                        vec![format!("Check DNS ({joined}) on '{}'", a.name)],
+                    )
+                    .with_advice_only()
+                    .with_benefit(RepairBenefit::Internet),
+                );
             } else {
                 let det = format!(
                     "{TCPIP_INTERFACES_KEY}\\{}\nNameServer: {joined}\n{}\nping 1.1.1.1 succeeded",
@@ -462,8 +461,7 @@ impl NetworkModule {
                     Self::issue(
                         dead_dns_issue_id(a),
                         format!("'{}' uses DNS servers that do not answer", a.name),
-                        Severity::Warning,
-                        RiskScore::Low,
+                        (Severity::Warning, RiskScore::Low),
                         "Static DNS servers do not answer; reset to DHCP DNS.",
                         det,
                         self.bkp_fix(
@@ -570,22 +568,24 @@ impl NetworkModule {
             } else {
                 Severity::Warning
             };
-            let mut i = Self::issue(
-                nrpt_issue_id(&rule),
-                format!("Blocking DNS policy rule (NRPT): {}", rule.subkey_name),
-                sev,
-                RiskScore::Medium,
-                format!("Catch-all NRPT rule sends lookups to a dead/blackhole address. {reason}"),
-                det.join("\n"),
-                self.bkp_fix(
-                    "Remove NRPT rule (backup first) and flush DNS",
-                    "Remove NRPT rule and flush DNS",
-                ),
-                steps,
-            )
-            .with_benefit(RepairBenefit::Internet);
-            i.is_selected = active;
-            out.push(i);
+            out.push(
+                Self::issue(
+                    nrpt_issue_id(&rule),
+                    format!("Blocking DNS policy rule (NRPT): {}", rule.subkey_name),
+                    (sev, RiskScore::Medium),
+                    format!(
+                        "Catch-all NRPT rule sends lookups to a dead/blackhole address. {reason}"
+                    ),
+                    det.join("\n"),
+                    self.bkp_fix(
+                        "Remove NRPT rule (backup first) and flush DNS",
+                        "Remove NRPT rule and flush DNS",
+                    ),
+                    steps,
+                )
+                .with_benefit(RepairBenefit::Internet)
+                .with_selected(active),
+            );
         }
         dead
     }
@@ -718,24 +718,22 @@ impl NetworkModule {
                 format!("Back up {WINSOCK_CATALOG}"),
                 &["netsh winsock reset", "Restart Windows"],
             );
-            let mut i = Self::issue(
-                "net_winsock_corrupt",
-                "The Winsock catalog is damaged",
-                Severity::Warning,
-                RiskScore::High,
-                "Missing provider DLLs in Winsock catalog; reset removes all added providers.",
-                ev,
-                self.bkp_fix(
-                    "Reset Winsock (backup first), then restart",
-                    "Reset Winsock, then restart",
-                ),
-                steps,
-            )
-            .with_requires_reboot(true)
-            .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-            .with_benefit(RepairBenefit::Internet);
-            i.is_selected = false;
-            out.push(i);
+            out.push(
+                Self::issue(
+                    "net_winsock_corrupt",
+                    "The Winsock catalog is damaged",
+                    (Severity::Warning, RiskScore::High),
+                    "Missing provider DLLs in Winsock catalog; reset removes all added providers.",
+                    ev,
+                    self.bkp_fix(
+                        "Reset Winsock (backup first), then restart",
+                        "Reset Winsock, then restart",
+                    ),
+                    steps,
+                )
+                .with_requires_reboot(true)
+                .with_benefit(RepairBenefit::Internet),
+            );
         }
     }
 
@@ -1059,8 +1057,7 @@ impl DiagnosticModule for NetworkModule {
                 Self::issue(
                     "net_dns_failure",
                     "DNS name resolution failed (IP reachable)",
-                    Severity::Critical,
-                    RiskScore::Low,
+                    (Severity::Critical, RiskScore::Low),
                     "Websites cannot be resolved by name even though IP works.",
                     format!("{}\nping 1.1.1.1 succeeded", conn.log.join("\n")),
                     "Flush DNS cache and refresh leases",
@@ -1077,8 +1074,7 @@ impl DiagnosticModule for NetworkModule {
                 Self::issue(
                     "net_offline_warning",
                     "No connection to the internet",
-                    Severity::Warning,
-                    RiskScore::Low,
+                    (Severity::Warning, RiskScore::Low),
                     "Neither the internet nor DNS answers. Usually router, cable, Wi-Fi, or VPN.",
                     format!("{}\nping 1.1.1.1 got no reply", conn.log.join("\n")),
                     "Restart the router and check cable or Wi-Fi",

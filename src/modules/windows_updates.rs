@@ -137,29 +137,12 @@ fn no_pending_reboot_log(s: &RebootSignals) -> String {
     log
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wu_issue(
-    id: impl Into<String>,
-    mod_id: &str,
-    title: impl Into<String>,
-    sev: Severity,
-    risk: RiskScore,
-    desc: impl Into<String>,
-    details: impl Into<String>,
-    rec: impl Into<String>,
-    steps: Vec<String>,
-) -> Issue {
-    let issue = Issue::new(id, mod_id, title, CAT, sev, risk, desc, details, rec, steps);
-    let phase = crate::engine::issue::RepairPhase::classify(&issue);
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue.with_repair_phase(phase).with_fix_kind(kind)
-}
-
 pub fn reboot_pending_finding(module_id: &str, evidence: &str) -> Issue {
-    wu_issue(
+    Issue::new(
         REBOOT_PENDING,
         module_id,
         "System reboot pending after updates",
+        CAT,
         Severity::Info,
         RiskScore::Low,
         "Windows reports a reboot pending from a previously installed update or driver package. Some updates cannot continue until the machine restarts.",
@@ -168,6 +151,7 @@ pub fn reboot_pending_finding(module_id: &str, evidence: &str) -> Issue {
         Vec::new(),
     )
     .with_advice_only()
+    .with_classified_metadata()
 }
 
 pub fn install_events_query() -> Vec<String> {
@@ -369,12 +353,10 @@ pub fn failed_update_findings(module_id: &str, failed: &[FailedUpdate]) -> Vec<I
         if cause == FailureCause::Other {
             let desc = "Windows Update tried again and again and failed each time. Resetting its components makes it start over with a fresh download folder and signature catalog. The update history in Settings is empty afterwards; the installed updates stay.";
             let steps = ["Stop wuauserv, bits and cryptsvc, after the running services that depend on them", r"Rename %SystemRoot%\SoftwareDistribution and %SystemRoot%\System32\catroot2", "Delete any earlier .winmedic-* backup copies of those folders after the rename succeeds", "Start the services again"].into_iter().map(String::from).collect();
-            let mut issue = wu_issue(UPDATE_RESET, module_id, title, Severity::Warning, RiskScore::Medium, desc, list, "Reset Windows Update's components", steps).with_benefit(RepairBenefit::Updates).with_deletes_files(true);
-            issue.is_selected = false;
-            return issue;
+            return Issue::new(UPDATE_RESET, module_id, title, CAT, Severity::Warning, RiskScore::Medium, desc, list, "Reset Windows Update's components", steps).with_classified_metadata().with_benefit(RepairBenefit::Updates).with_deletes_files(true).with_selected(false);
         }
         let (id, why, step) = cause.meta();
-        wu_issue(id, module_id, title, Severity::Warning, RiskScore::Low, format!("Windows Update tried again and again and failed each time. {why}"), list, step, vec![step.into(), "Run Windows Update again".into()]).with_advice_only()
+        Issue::new(id, module_id, title, CAT, Severity::Warning, RiskScore::Low, format!("Windows Update tried again and again and failed each time. {why}"), list, step, vec![step.into(), "Run Windows Update again".into()]).with_advice_only().with_classified_metadata()
     }).collect()
 }
 
@@ -578,10 +560,11 @@ impl DiagnosticModule for WindowsUpdatesModule {
                         steps.push(format!("net start {}", rule.name));
                     }
                     issues.push(
-                        wu_issue(
+                        Issue::new(
                             format!("wu_svc_disabled_{}", rule.name),
                             self.id(),
                             format!("Service '{}' is disabled", rule.display),
+                            CAT,
                             rule.severity,
                             RiskScore::Medium,
                             format!(
@@ -595,6 +578,7 @@ impl DiagnosticModule for WindowsUpdatesModule {
                             ),
                             steps,
                         )
+                        .with_classified_metadata()
                         .with_benefit(RepairBenefit::Updates),
                     );
                 }
@@ -636,7 +620,7 @@ impl DiagnosticModule for WindowsUpdatesModule {
             let (mb, count) = (stats.bytes / (1024 * 1024), stats.files);
             if mb > 5000 {
                 let steps = ["Temporarily stop the Windows Update services and the running services that depend on them", "Empty the temporary download cache", "Restart the services cleanly"].into_iter().map(String::from).collect();
-                issues.push(wu_issue("wu_cache_bloat", self.id(), format!("Windows Update download cache is oversized ({mb} MB)"), Severity::Warning, RiskScore::Low, format!("The 'SoftwareDistribution\\Download' folder holds {count} temporary update files totalling {mb} MB that are no longer needed or have been orphaned."), format!("Files: {count}, total size: {mb} MB"), "Safely clean the SoftwareDistribution download folder", steps).with_reclaimable_bytes(stats.bytes).with_deletes_files(true));
+                issues.push(Issue::new("wu_cache_bloat", self.id(), format!("Windows Update download cache is oversized ({mb} MB)"), CAT, Severity::Warning, RiskScore::Low, format!("The 'SoftwareDistribution\\Download' folder holds {count} temporary update files totalling {mb} MB that are no longer needed or have been orphaned."), format!("Files: {count}, total size: {mb} MB"), "Safely clean the SoftwareDistribution download folder", steps).with_classified_metadata().with_reclaimable_bytes(stats.bytes).with_deletes_files(true));
             } else {
                 prog(
                     75,

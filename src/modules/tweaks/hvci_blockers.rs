@@ -107,10 +107,7 @@ fn opt_bool(raw: Option<&str>) -> Option<bool> {
 }
 
 fn opt_u32(raw: Option<&str>) -> Option<u32> {
-    let s = raw?.trim();
-    s.strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .map_or_else(|| s.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
+    crate::utils::parse_u64_hex_or_dec(raw?).and_then(|n| u32::try_from(n).ok())
 }
 
 fn field(ev: &EventRecord, names: &[&str]) -> Option<String> {
@@ -565,7 +562,7 @@ pub fn hvci_blockers_issue(drivers: &[HvciBlockerDriver]) -> Issue {
         )
     };
     super::tweak_issue(
-        HVCI_BLOCKERS_ID, title, Severity::Warning, RiskScore::Low,
+        HVCI_BLOCKERS_ID, title, (Severity::Warning, RiskScore::Low),
         format!("Code Integrity logged {n} incompatible kernel driver(s) ({}) blocking Memory Integrity (HVCI).", list.join(", ")),
         drivers.iter().map(format_driver_detail).collect::<Vec<_>>().join("\n"),
         "Update or cleanly uninstall the incompatible driver package(s)",

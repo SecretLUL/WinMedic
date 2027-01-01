@@ -29,23 +29,23 @@ pub(super) async fn scan(hosts_path: &Path, not_checked: &Unchecked) -> Vec<Issu
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let mut i = super::tweak_issue(
-        "tweak_hosts_blocks_windows",
-        format!("The hosts file blocks {} Windows endpoint(s)", hosts.len()),
-        Severity::Warning,
-        RiskScore::Medium,
-        "Hosts entries block addresses Windows needs for updates, Store, activation, sign-in, connectivity probes, or CRL/OCSP checks. Telemetry entries are left alone.",
-        details,
-        "Comment out these entries after backing up the hosts file",
-        vec![
-            "Copy the hosts file to the WinMedic backup folder".into(),
-            format!("Comment out the entries for {}", hosts.join(", ")),
-            "ipconfig /flushdns".into(),
-        ],
-    )
-    .with_benefit(RepairBenefit::WindowsParts);
-    i.is_selected = false;
-    vec![i]
+    vec![
+        super::tweak_issue(
+            "tweak_hosts_blocks_windows",
+            format!("The hosts file blocks {} Windows endpoint(s)", hosts.len()),
+            (Severity::Warning, RiskScore::Medium),
+            "Hosts entries block addresses Windows needs for updates, Store, activation, sign-in, connectivity probes, or CRL/OCSP checks. Telemetry entries are left alone.",
+            details,
+            "Comment out these entries after backing up the hosts file",
+            vec![
+                "Copy the hosts file to the WinMedic backup folder".into(),
+                format!("Comment out the entries for {}", hosts.join(", ")),
+                "ipconfig /flushdns".into(),
+            ],
+        )
+        .with_benefit(RepairBenefit::WindowsParts)
+        .with_selected(false),
+    ]
 }
 
 /// Only endpoints Windows needs to work; telemetry blocking is left alone.

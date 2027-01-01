@@ -135,7 +135,6 @@ pub struct BcdHit {
     pub description: String,
     pub details: String,
     pub recommendation: String,
-    pub advisory_only_tone: bool,
 }
 
 pub(super) fn parse_bcd_wmi_fallback_cpus(stdout: &str) -> u64 {
@@ -143,29 +142,19 @@ pub(super) fn parse_bcd_wmi_fallback_cpus(stdout: &str) -> u64 {
 }
 
 fn bcd_element_enum(issue_id: &str) -> Option<BcdElement> {
-    use BcdElement::*;
-    [
-        (BCD_NUMPROC_ID, NumProc),
-        (BCD_TRUNCATE_MEMORY_ID, TruncateMemory),
-        (BCD_REMOVE_MEMORY_ID, RemoveMemory),
-        (BCD_USE_PLATFORM_CLOCK_ID, UsePlatformClock),
-        (BCD_SAFE_BOOT_ID, SafeBoot),
-        (BCD_TEST_SIGNING_ID, TestSigning),
-        (BCD_NO_INTEGRITY_CHECKS_ID, NoIntegrityChecks),
-    ]
-    .into_iter()
-    .find_map(|(id, el)| (id == issue_id).then_some(el))
+    issue_id
+        .strip_prefix(BCD_ID_PREFIX)
+        .and_then(BcdElement::from_name)
 }
 
 pub fn bcd_hits(state: &BcdState) -> Vec<BcdHit> {
-    let hit = |id, el: BcdElement, title, description, details, recommendation, adv| BcdHit {
+    let hit = |id, el: BcdElement, title, description, details, recommendation| BcdHit {
         id,
         element: el.name(),
         title,
         description,
         details,
         recommendation,
-        advisory_only_tone: adv,
     };
     evaluate_bcd(
         state,
@@ -182,7 +171,7 @@ pub fn bcd_hits(state: &BcdState) -> Vec<BcdHit> {
                 format!("Boot configuration caps CPU cores at {cap} of {cpus}"),
                 format!("The Windows boot entry sets 'numproc = {cap}' while this CPU has {cpus} logical processors. Checking 'Number of processors' in msconfig does not speed up booting; it locks Windows to fewer cores and hurts performance."),
                 format!("BCD {{current}} element 0x{BCD_TYPE_NUMPROC:08X} (numproc) = {cap}\nDetected logical processors: {cpus}"),
-                "Remove the numproc cap from the current boot entry and restart Windows".into(), false,
+                "Remove the numproc cap from the current boot entry and restart Windows".into(),
             )
         }
         BcdTrap::TruncateMemory { limit_bytes } => hit(
@@ -190,42 +179,42 @@ pub fn bcd_hits(state: &BcdState) -> Vec<BcdHit> {
             "Boot configuration restricts usable RAM (truncatememory)".into(),
             format!("The Windows boot entry sets 'truncatememory' ({} MiB / 0x{limit_bytes:X}), usually left behind by 'Maximum memory' in msconfig. Windows ignores physical RAM above that address, leaving installed memory unusable.", limit_bytes / (1024 * 1024)),
             format!("BCD {{current}} element 0x{BCD_TYPE_TRUNCATE_MEMORY:08X} (truncatememory) = 0x{limit_bytes:X} ({limit_bytes} bytes)"),
-            "Remove truncatememory from the current boot entry and restart Windows".into(), false,
+            "Remove truncatememory from the current boot entry and restart Windows".into(),
         ),
         BcdTrap::RemoveMemory { removed_mb } => hit(
             BCD_REMOVE_MEMORY_ID, BcdElement::RemoveMemory,
             format!("Boot configuration removes {removed_mb} MB of usable RAM (removememory)"),
             format!("The Windows boot entry sets 'removememory = {removed_mb}' MB, artificially hiding {removed_mb} MB of physical RAM from Windows."),
             format!("BCD {{current}} element 0x{BCD_TYPE_REMOVE_MEMORY:08X} (removememory) = {removed_mb} MB"),
-            "Remove removememory from the current boot entry and restart Windows".into(), false,
+            "Remove removememory from the current boot entry and restart Windows".into(),
         ),
         BcdTrap::UsePlatformClock => hit(
             BCD_USE_PLATFORM_CLOCK_ID, BcdElement::UsePlatformClock,
             "Boot configuration forces HPET platform clock (useplatformclock)".into(),
             "The Windows boot entry sets 'useplatformclock = Yes', forcing the slow High Precision Event Timer (HPET) instead of the modern CPU TSC timer. Old gaming tweak guides set this; it raises timer latency and can cause stuttering or lower frame rates.".into(),
             format!("BCD {{current}} element 0x{BCD_TYPE_USE_PLATFORM_CLOCK:08X} (useplatformclock) = true"),
-            "Remove useplatformclock so Windows chooses the optimal system timer after a restart".into(), false,
+            "Remove useplatformclock so Windows chooses the optimal system timer after a restart".into(),
         ),
         BcdTrap::SafeBoot { mode } => hit(
             BCD_SAFE_BOOT_ID, BcdElement::SafeBoot,
             format!("Boot configuration is locked to Safe Mode ({mode})"),
             "The Windows boot entry has 'safeboot' set, so Windows starts in Safe Mode on every restart until the flag is cleared. Leaving it set breaks drivers, audio, networking, and normal startup.".into(),
             format!("BCD {{current}} element 0x{BCD_TYPE_SAFE_BOOT:08X} (safeboot) = {mode}"),
-            "Clear the safeboot flag from the current boot entry and restart into normal Windows".into(), false,
+            "Clear the safeboot flag from the current boot entry and restart into normal Windows".into(),
         ),
         BcdTrap::TestSigning => hit(
             BCD_TEST_SIGNING_ID, BcdElement::TestSigning,
             "Driver test-signing mode is enabled (testsigning)".into(),
             "The Windows boot entry enables 'testsigning', allowing self-signed test kernel drivers to load. This weakens driver security and causes many anti-cheat systems and DRM apps to refuse to launch. Leave unticked if you deliberately develop or test unsigned drivers. If BitLocker or Windows Device Encryption is enabled, have your 48-digit recovery key ready before changing BCD boot settings (PCR 11).".into(),
             format!("BCD {{current}} element 0x{BCD_TYPE_TEST_SIGNING:08X} (testsigning) = true"),
-            "Back up the BCD store, suspend BitLocker for one reboot if enabled, remove testsigning from the current boot entry, and restart Windows (only if not needed for driver development)".into(), true,
+            "Back up the BCD store, suspend BitLocker for one reboot if enabled, remove testsigning from the current boot entry, and restart Windows (only if not needed for driver development)".into(),
         ),
         BcdTrap::NoIntegrityChecks => hit(
             BCD_NO_INTEGRITY_CHECKS_ID, BcdElement::NoIntegrityChecks,
             "Kernel driver integrity checks are disabled (nointegritychecks)".into(),
             "The Windows boot entry sets 'nointegritychecks = Yes', weakening boot/driver signature verification. This reduces kernel security and breaks anti-cheat or protected apps. Leave unticked only if you intentionally require unsigned kernel drivers. If BitLocker or Windows Device Encryption is enabled, have your 48-digit recovery key ready before changing BCD boot settings (PCR 11).".into(),
             format!("BCD {{current}} element 0x{BCD_TYPE_NO_INTEGRITY_CHECKS:08X} (nointegritychecks) = true"),
-            "Back up the BCD store, suspend BitLocker for one reboot if enabled, remove nointegritychecks from the current boot entry, and restart Windows".into(), true,
+            "Back up the BCD store, suspend BitLocker for one reboot if enabled, remove nointegritychecks from the current boot entry, and restart Windows".into(),
         ),
     })
     .collect()
@@ -484,8 +473,10 @@ pub(super) fn scan_state(
             let mut i = super::tweak_issue(
                 h.id,
                 h.title,
-                if h.id == BCD_TEST_SIGNING_ID { Severity::Info } else { Severity::Warning },
-                RiskScore::High,
+                (
+                    if h.id == BCD_TEST_SIGNING_ID { Severity::Info } else { Severity::Warning },
+                    RiskScore::High,
+                ),
                 h.description,
                 h.details,
                 h.recommendation,
@@ -500,7 +491,6 @@ pub(super) fn scan_state(
             } {
                 i = i.with_benefit(b);
             }
-            i.is_selected = false;
             i
         })
         .collect()

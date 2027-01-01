@@ -88,6 +88,8 @@ struct CacheScanSpec {
     steps: &'static [&'static str],
     discover: fn(&CleanerPaths) -> Vec<PathBuf>,
     scan_kind: CacheScanKind,
+    fix_section: &'static str,
+    fix_label: &'static str,
 }
 
 const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
@@ -110,6 +112,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         ],
         discover: |p| discover_delivery_optimization_dirs(&p.sys_root),
         scan_kind: CacheScanKind::Recursive,
+        fix_section: "Delivery Optimization cache",
+        fix_label: "Delivery Optimization (WUDO) cache cleaned",
     },
     CacheScanSpec {
         progress_pct: 3,
@@ -127,6 +131,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         steps: &["Empty the Chrome / Edge / Brave / Opera / Firefox cache directories"],
         discover: |p| discover_browser_cache_dirs(&p.local_app_data, &p.app_data),
         scan_kind: CacheScanKind::Recursive,
+        fix_section: "browser caches",
+        fix_label: "Browser caches cleaned",
     },
     CacheScanSpec {
         progress_pct: 4,
@@ -146,6 +152,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         ],
         discover: |p| discover_setup_log_dirs(&p.sys_root),
         scan_kind: CacheScanKind::LogFiles,
+        fix_section: "Windows setup & system logs",
+        fix_label: "Windows setup & system logs cleaned",
     },
     CacheScanSpec {
         progress_pct: 5,
@@ -163,6 +171,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         steps: &["Empty WER ReportArchive, ReportQueue and %LOCALAPPDATA%\\CrashDumps"],
         discover: |p| discover_wer_and_dump_dirs(&p.local_app_data, &p.prog_data),
         scan_kind: CacheScanKind::Recursive,
+        fix_section: "error reports & crash dumps",
+        fix_label: "Windows error reports & crash dumps cleaned",
     },
     CacheScanSpec {
         progress_pct: 6,
@@ -180,6 +190,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         steps: &["Empty D3DSCache, DirectX ShaderCache and CryptnetUrlCache"],
         discover: |p| discover_shader_and_cert_dirs(&p.local_app_data, &p.user_profile),
         scan_kind: CacheScanKind::Recursive,
+        fix_section: "DirectX shader & certificate caches",
+        fix_label: "DirectX shader & certificate caches cleaned",
     },
     CacheScanSpec {
         progress_pct: 7,
@@ -201,6 +213,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         ],
         discover: |p| p.recycle_bins.clone(),
         scan_kind: CacheScanKind::RecycleBin,
+        fix_section: "emptying the Recycle Bin",
+        fix_label: "Windows Recycle Bin emptied",
     },
     CacheScanSpec {
         progress_pct: 8,
@@ -218,6 +232,8 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         steps: &["Clean systemprofile\\AppData\\Local\\Temp and SystemTemp"],
         discover: |p| discover_system_temp_dirs(&p.sys_root),
         scan_kind: CacheScanKind::TempMinAge,
+        fix_section: "extended system temp directories",
+        fix_label: "Extended system temp directories cleaned",
     },
 ];
 
@@ -814,6 +830,113 @@ impl SystemCleanerModule {
             }),
         }))
     }
+
+    async fn repair_inner(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<Repaired, String> {
+        let dbg = DebugTrace::fix(issue_id, progress_tx.clone(), self.config.verbose_logging);
+        match issue_id {
+            "sys_clean_winsxs" => self.clean_component_store(issue_id, progress_tx).await,
+            "sys_clean_delivery_optimization" => {
+                // Flush via cmdlet first so the DO service releases its cache.
+                dbg.section("Delivery Optimization cache").await;
+                let ps = dbg
+                    .run_powershell(
+                        &self.runner,
+                        "Delete-DeliveryOptimizationCache -Force -ErrorAction Stop",
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                let cmdlet_ok = matches!(&ps, Ok(out) if out.success);
+                dbg.kv(
+                    "cmdlet",
+                    if cmdlet_ok {
+                        "flushed the cache"
+                    } else {
+                        "did not flush - sweeping the directories instead"
+                    },
+                )
+                .await;
+                let total = Self::clean_dirs_reporting(
+                    discover_delivery_optimization_dirs(&self.paths.sys_root),
+                    clean_path_contents,
+                    &dbg,
+                )
+                .await;
+                if !cmdlet_ok {
+                    return cleanup_result("Delivery Optimization (WUDO) cache cleaned", total)
+                        .map(Repaired::Changed);
+                }
+                Ok(Repaired::Changed(format!(
+                    "Delivery Optimization (WUDO) cache cleaned: cmdlet executed, {} further files deleted ({} freed, {} locked files skipped).",
+                    total.deleted_files,
+                    format_bytes(total.freed_bytes),
+                    total.skipped_locked
+                )))
+            }
+            "sys_clean_recycle_bin" => {
+                dbg.section("emptying the Recycle Bin").await;
+                dbg.hint("Clear-RecycleBin without -DriveLetter walks every drive PowerShell can see, mapped network drives included, and a single unusable drive fails the whole call").await;
+                let out = dbg
+                    .run_powershell(&self.runner, RECYCLE_BIN_SCRIPT, Duration::from_secs(60))
+                    .await?;
+                let report = RecycleBinReport::parse(&out.stdout);
+                for (drive, outcome) in &report.drives {
+                    match outcome {
+                        Ok(()) => dbg.kv(&format!("drive {drive}:"), "emptied").await,
+                        Err(msg) => dbg.warn(format!("drive {drive}: refused - {msg}")).await,
+                    }
+                }
+                dbg.section("leftover entries on disk").await;
+                dbg.kv(
+                    "scope",
+                    "this account's folder in $Recycle.Bin on each fixed drive",
+                )
+                .await;
+                let has_existing_bin = self.paths.recycle_bins.iter().any(|p| p.exists());
+                let leftovers = Self::clean_dirs_reporting(
+                    self.paths.recycle_bins.clone(),
+                    clean_recycle_bin_contents,
+                    &dbg,
+                )
+                .await;
+                report
+                    .into_result(leftovers, out.success, has_existing_bin, || {
+                        failure_reason(&out)
+                    })
+                    .map(Repaired::Changed)
+            }
+            driver_store::ISSUE_ID => {
+                driver_store::fix_driver_store(&self.runner, &self.paths.sys_root, &dbg).await
+            }
+            windows_old::ISSUE_ID => windows_old::fix_windows_old(&self.paths.sys_root, &dbg).await,
+            id => {
+                let Some(spec) = CACHE_SCAN_TARGETS.iter().find(|s| s.issue_id == id) else {
+                    return Err(format!("Unknown issue ID: {id}"));
+                };
+                dbg.section(spec.fix_section).await;
+                let dirs = (spec.discover)(&self.paths);
+                let total = match spec.scan_kind {
+                    CacheScanKind::LogFiles => {
+                        Self::clean_dirs_reporting(dirs, clean_log_dir_files, &dbg).await
+                    }
+                    CacheScanKind::TempMinAge => {
+                        let min_age = self.paths.temp_min_age;
+                        Self::clean_dirs_reporting(
+                            dirs,
+                            move |dir| clean_temp_dir(dir, min_age),
+                            &dbg,
+                        )
+                        .await
+                    }
+                    _ => Self::clean_dirs_reporting(dirs, clean_path_contents, &dbg).await,
+                };
+                cleanup_result(spec.fix_label, total).map(Repaired::Changed)
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -907,147 +1030,9 @@ impl DiagnosticModule for SystemCleanerModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
-        let dbg = DebugTrace::fix(issue_id, progress_tx.clone(), self.config.verbose_logging);
-        match issue_id {
-            "sys_clean_winsxs" => self
-                .clean_component_store(issue_id, progress_tx)
-                .await
-                .map(|r| r.message()),
-            "sys_clean_delivery_optimization" => {
-                // Flush via cmdlet first so the DO service releases its cache.
-                dbg.section("Delivery Optimization cache").await;
-                let ps = dbg
-                    .run_powershell(
-                        &self.runner,
-                        "Delete-DeliveryOptimizationCache -Force -ErrorAction Stop",
-                        Duration::from_secs(30),
-                    )
-                    .await;
-                let cmdlet_ok = matches!(&ps, Ok(out) if out.success);
-                dbg.kv(
-                    "cmdlet",
-                    if cmdlet_ok {
-                        "flushed the cache"
-                    } else {
-                        "did not flush - sweeping the directories instead"
-                    },
-                )
-                .await;
-                let total = Self::clean_dirs_reporting(
-                    discover_delivery_optimization_dirs(&self.paths.sys_root),
-                    clean_path_contents,
-                    &dbg,
-                )
-                .await;
-                if !cmdlet_ok {
-                    return cleanup_result("Delivery Optimization (WUDO) cache cleaned", total);
-                }
-                Ok(format!(
-                    "Delivery Optimization (WUDO) cache cleaned: cmdlet executed, {} further files deleted ({} freed, {} locked files skipped).",
-                    total.deleted_files,
-                    format_bytes(total.freed_bytes),
-                    total.skipped_locked
-                ))
-            }
-            "sys_clean_browser_cache"
-            | "sys_clean_setup_logs"
-            | "sys_clean_error_reporting"
-            | "sys_clean_shader_certs"
-            | "sys_clean_system_temp" => {
-                let (section, label, dirs) = match issue_id {
-                    "sys_clean_browser_cache" => (
-                        "browser caches",
-                        "Browser caches cleaned",
-                        discover_browser_cache_dirs(
-                            &self.paths.local_app_data,
-                            &self.paths.app_data,
-                        ),
-                    ),
-                    "sys_clean_setup_logs" => (
-                        "Windows setup & system logs",
-                        "Windows setup & system logs cleaned",
-                        discover_setup_log_dirs(&self.paths.sys_root),
-                    ),
-                    "sys_clean_error_reporting" => (
-                        "error reports & crash dumps",
-                        "Windows error reports & crash dumps cleaned",
-                        discover_wer_and_dump_dirs(
-                            &self.paths.local_app_data,
-                            &self.paths.prog_data,
-                        ),
-                    ),
-                    "sys_clean_shader_certs" => (
-                        "DirectX shader & certificate caches",
-                        "DirectX shader & certificate caches cleaned",
-                        discover_shader_and_cert_dirs(
-                            &self.paths.local_app_data,
-                            &self.paths.user_profile,
-                        ),
-                    ),
-                    _ => (
-                        "extended system temp directories",
-                        "Extended system temp directories cleaned",
-                        discover_system_temp_dirs(&self.paths.sys_root),
-                    ),
-                };
-                dbg.section(section).await;
-                let total = match issue_id {
-                    "sys_clean_setup_logs" => {
-                        Self::clean_dirs_reporting(dirs, clean_log_dir_files, &dbg).await
-                    }
-                    "sys_clean_system_temp" => {
-                        let min_age = self.paths.temp_min_age;
-                        Self::clean_dirs_reporting(
-                            dirs,
-                            move |dir| clean_temp_dir(dir, min_age),
-                            &dbg,
-                        )
-                        .await
-                    }
-                    _ => Self::clean_dirs_reporting(dirs, clean_path_contents, &dbg).await,
-                };
-                cleanup_result(label, total)
-            }
-            "sys_clean_recycle_bin" => {
-                dbg.section("emptying the Recycle Bin").await;
-                dbg.hint("Clear-RecycleBin without -DriveLetter walks every drive PowerShell can see, mapped network drives included, and a single unusable drive fails the whole call").await;
-                let out = dbg
-                    .run_powershell(&self.runner, RECYCLE_BIN_SCRIPT, Duration::from_secs(60))
-                    .await?;
-                let report = RecycleBinReport::parse(&out.stdout);
-                for (drive, outcome) in &report.drives {
-                    match outcome {
-                        Ok(()) => dbg.kv(&format!("drive {drive}:"), "emptied").await,
-                        Err(msg) => dbg.warn(format!("drive {drive}: refused - {msg}")).await,
-                    }
-                }
-                dbg.section("leftover entries on disk").await;
-                dbg.kv(
-                    "scope",
-                    "this account's folder in $Recycle.Bin on each fixed drive",
-                )
-                .await;
-                let has_existing_bin = self.paths.recycle_bins.iter().any(|p| p.exists());
-                let leftovers = Self::clean_dirs_reporting(
-                    self.paths.recycle_bins.clone(),
-                    clean_recycle_bin_contents,
-                    &dbg,
-                )
-                .await;
-                report.into_result(leftovers, out.success, has_existing_bin, || {
-                    failure_reason(&out)
-                })
-            }
-            driver_store::ISSUE_ID => {
-                driver_store::fix_driver_store(&self.runner, &self.paths.sys_root, &dbg)
-                    .await
-                    .map(|r| r.message())
-            }
-            windows_old::ISSUE_ID => windows_old::fix_windows_old(&self.paths.sys_root, &dbg)
-                .await
-                .map(|r| r.message()),
-            _ => Err(format!("Unknown issue ID: {issue_id}")),
-        }
+        self.repair_inner(issue_id, progress_tx)
+            .await
+            .map(|r| r.message())
     }
 
     async fn repair(
@@ -1055,26 +1040,9 @@ impl DiagnosticModule for SystemCleanerModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<Repaired, crate::utils::error::OpError> {
-        let res = match issue_id {
-            "sys_clean_winsxs" => self.clean_component_store(issue_id, progress_tx).await,
-            driver_store::ISSUE_ID => {
-                driver_store::fix_driver_store(
-                    &self.runner,
-                    &self.paths.sys_root,
-                    &DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging),
-                )
-                .await
-            }
-            windows_old::ISSUE_ID => {
-                windows_old::fix_windows_old(
-                    &self.paths.sys_root,
-                    &DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging),
-                )
-                .await
-            }
-            _ => self.fix(issue_id, progress_tx).await.map(Repaired::Changed),
-        };
-        res.map_err(crate::utils::error::OpError::from_message)
+        self.repair_inner(issue_id, progress_tx)
+            .await
+            .map_err(crate::utils::error::OpError::from_message)
     }
 
     async fn repair_cancellable(

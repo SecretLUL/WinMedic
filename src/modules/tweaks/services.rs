@@ -184,19 +184,17 @@ fn service_issue(svc: &CoreService, cfg: &ModuleConfig) -> Issue {
         if svc.restore != StartMode::Demand && cfg.auto_restart_services {
             steps.push(format!("net start {}", svc.name));
         }
-        let mut i = super::tweak_issue(
+        return super::tweak_issue(
             service_issue_id(svc.name),
             format!("Service '{}' is disabled", svc.display),
-            svc.severity,
-            RiskScore::Medium,
+            (svc.severity, RiskScore::Medium),
             desc,
             found,
             format!("Set '{}' back to {}", svc.display, svc.restore.label()),
             steps,
         )
-        .with_benefit(service_benefit(svc.name));
-        i.is_selected = !svc.often_deliberate;
-        return i;
+        .with_benefit(service_benefit(svc.name))
+        .with_selected(!svc.often_deliberate);
     }
     let key = service_key(svc);
     let mut steps = Vec::new();
@@ -211,11 +209,10 @@ fn service_issue(svc: &CoreService, cfg: &ModuleConfig) -> Issue {
         "Read Start back from the registry".into(),
         "Restart Windows: until then the service stays disabled".into(),
     ]);
-    let mut i = super::tweak_issue(
+    super::tweak_issue(
         service_issue_id(svc.name),
         format!("Service '{}' is disabled", svc.display),
-        svc.severity,
-        RiskScore::High,
+        (svc.severity, RiskScore::High),
         desc,
         format!("{found}\nWindows refuses sc config for Administrators; repair sets {key}\\Start"),
         format!(
@@ -227,9 +224,6 @@ fn service_issue(svc: &CoreService, cfg: &ModuleConfig) -> Issue {
     )
     .with_benefit(service_benefit(svc.name))
     .with_requires_reboot(true)
-    .with_repair_phase(crate::engine::issue::RepairPhase::PoliciesAndServices);
-    i.is_selected = false;
-    i
 }
 
 pub(super) async fn scan(

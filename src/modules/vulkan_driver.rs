@@ -1,16 +1,19 @@
 //! Khronos Vulkan ICD driver health and stale registry cleanup.
 
 use crate::engine::issue::{
-    BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
+    BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity, hashed_issue_id,
+    sha256_short_hex, slug_ascii,
 };
 use crate::modules::Repaired;
+use crate::modules::opengl_driver::{
+    display_driver_key, gpu_metadata_header, is_display_driver_key,
+};
 use crate::utils::cmd::{CommandRunner, windows_root};
 use crate::utils::pnp::{PnpDevice, slug};
 use crate::utils::registry::{
-    self, BackupSpec, RegKeyValues, RegValue, RegView, RegistryStore, SafeRegistry,
+    BackupSpec, RegKeyValues, RegValue, RegView, RegistryStore, SafeRegistry,
 };
 use crate::utils::system_info::{DriveTypeSource, on_fixed_drive, real_drive_type};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -20,8 +23,6 @@ pub const VULKAN_DRIVERS_KEY_X86: &str = r"HKLM\SOFTWARE\WOW6432Node\Khronos\Vul
 pub const ORPHAN_ID_PREFIX: &str = "dev_vulkan_orphan_";
 pub const ACTIVE_ID_PREFIX: &str = "dev_vulkan_driver_";
 pub const VULKAN_NOT_CHECKED: &str = "Vulkan ICD driver entries were not checked: the Khronos Vulkan or GPU driver registry keys could not be read.";
-const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
-const CLASS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
 const GPU_PATH_VALUES: &[&str] = &[
     "VulkanDriverName",
     "VulkanDriverNameWow",
@@ -110,11 +111,7 @@ impl VulkanEnv {
     fn safe_reg(&self, fb: &SafeRegistry) -> SafeRegistry {
         self.registry.as_ref().map_or_else(
             || fb.clone(),
-            |s| {
-                SafeRegistry::new(Arc::clone(s))
-                    .with_backup_dir(fb.backup_dir().into())
-                    .with_auto_backup(fb.auto_backup())
-            },
+            |s| SafeRegistry::configured(Arc::clone(s), fb.auto_backup(), fb.backup_dir()),
         )
     }
 }
@@ -147,21 +144,11 @@ impl BrokenVulkanIcd {
 
 pub fn orphan_issue_id(arch: VulkanArch, path: &str) -> String {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let slug: String = file
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let hash: String = Sha256::digest(path.to_lowercase().as_bytes())[..4]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("{ORPHAN_ID_PREFIX}{}_{slug}_{hash}", arch.id_tag())
+    hashed_issue_id(
+        &format!("{ORPHAN_ID_PREFIX}{}_", arch.id_tag()),
+        &slug_ascii(file),
+        &sha256_short_hex(path.to_lowercase().as_bytes()),
+    )
 }
 pub fn active_gpu_issue_id(card: &PnpDevice) -> String {
     format!("{ACTIVE_ID_PREFIX}{}", slug(&card.instance_id))
@@ -345,30 +332,15 @@ async fn read_vulkan_key_values(
     env: &VulkanEnv,
     arch: VulkanArch,
 ) -> Result<Vec<RegValue>, String> {
-    let key = arch.key();
-    let Some(keys) = env
+    Ok(env
         .safe_reg(reg)
-        .query_key(key, RegView::Wow64_64, false)
+        .query_key_exact(arch.key(), RegView::Wow64_64)
         .await
         .map_err(|e| e.to_string())?
-    else {
-        return Ok(Vec::new());
-    };
-    let want = registry::expand_hive(key);
-    Ok(keys
-        .into_iter()
-        .find(|k| registry::expand_hive(&k.key).eq_ignore_ascii_case(&want))
         .map(|k| k.values)
         .unwrap_or_default())
 }
 
-fn has_display_driver_key(d: &str) -> bool {
-    d.split_once('\\').is_some_and(|(c, n)| {
-        c.eq_ignore_ascii_case(DISPLAY_CLASS)
-            && n.len() == 4
-            && n.bytes().all(|b| b.is_ascii_digit())
-    })
-}
 fn ds_pkg(path: &str) -> Option<String> {
     let l = path.trim().replace('/', "\\").to_ascii_lowercase();
     let a = l.find(r"\driverstore\filerepository\")? + r"\driverstore\filerepository\".len();
@@ -463,19 +435,12 @@ async fn load_gpus(
     devices: &[PnpDevice],
 ) -> Result<Vec<ActiveGpuContext>, String> {
     let mut gpus = Vec::new();
-    for card in devices.iter().filter(|d| has_display_driver_key(&d.driver)) {
-        let key = format!(r"{CLASS_KEY}\{}", card.driver);
-        let want = registry::expand_hive(&key);
-        let Some(keys) = reg
-            .query_key(&key, RegView::Default, false)
+    for card in devices.iter().filter(|d| is_display_driver_key(&d.driver)) {
+        let key = display_driver_key(card);
+        if let Some(v) = reg
+            .query_key_exact(&key, RegView::Default)
             .await
             .map_err(|e| e.to_string())?
-        else {
-            continue;
-        };
-        if let Some(v) = keys
-            .into_iter()
-            .find(|f| registry::expand_hive(&f.key).eq_ignore_ascii_case(&want))
         {
             gpus.push(ActiveGpuContext::from_key(card, key, &v));
         }
@@ -499,14 +464,12 @@ fn describe_broken(b: &BrokenVulkanIcd) -> String {
 
 fn active_gpu_finding(mod_id: &str, gpu: &ActiveGpuContext, list: &[&BrokenVulkanIcd]) -> Issue {
     let label = gpu.card.label();
-    let name = if gpu.card.name.is_empty() {
-        "(no name)"
-    } else {
-        &gpu.card.name
-    };
-    let mut details = format!(
-        "Graphics card: {name}\nInstance ID: {}\nDriver: {} {} ({})\nDriver key: {}",
-        gpu.card.instance_id, gpu.provider, gpu.driver_version, gpu.inf_path, gpu.driver_key
+    let mut details = gpu_metadata_header(
+        &gpu.card,
+        &gpu.driver_key,
+        &gpu.provider,
+        &gpu.driver_version,
+        &gpu.inf_path,
     );
     for b in list {
         details.push('\n');
@@ -583,7 +546,7 @@ fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue 
         describe_broken(b),
         b.manifest_path
     );
-    let mut issue = Issue::new(
+    Issue::new(
         b.orphan_issue_id(),
         mod_id,
         format!("Dead Vulkan ICD registry entry ({label}): {file}"),
@@ -595,12 +558,9 @@ fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue 
         rec,
         steps,
     )
-    .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_fix_kind("dev_vulkan_orphan")
+    .with_classified_metadata()
     .with_benefit(RepairBenefit::Leftovers)
-    .with_pace(RepairPace::Quick);
-    issue.is_selected = false;
-    issue
+    .with_pace(RepairPace::Quick)
 }
 
 pub async fn findings(

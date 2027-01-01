@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::issue::RepairPhase;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::registry::{InMemoryRegistryStore, RegData, RegView};
 use crate::utils::system_info::DRIVE_FIXED;
