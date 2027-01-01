@@ -163,11 +163,10 @@ pub(crate) async fn fix(
     .map_err(|e| e.to_string())?;
     Ok(format!(
         "Removed the stuck Windows Installer InProgress lock key.{}",
-        if cfg.auto_backup_registry {
+        super::backup_note(
+            cfg.auto_backup_registry,
             " A registry backup was taken first."
-        } else {
-            ""
-        }
+        )
     ))
 }
 

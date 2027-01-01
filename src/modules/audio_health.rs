@@ -1,7 +1,8 @@
 //! Windows Audio APO crash diagnostics and core audio service health.
 
 use crate::engine::issue::{
-    BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
+    BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity, hashed_issue_id,
+    sha256_short_hex, slug_ascii,
 };
 use crate::modules::{Repaired, shell_extensions};
 use crate::utils::cmd::{CommandRunner, ps_single_quoted};
@@ -11,7 +12,6 @@ use crate::utils::service::{
     self, ERROR_SERVICE_NEVER_STARTED, EnsureRunningOptions, EnsureRunningOutcome, RestartPolicy,
     SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, ServiceStatus, StartPoll,
 };
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
@@ -151,22 +151,11 @@ impl AudioApoCrash {
             .find(|v| !v.is_empty() && *v != "0.0.0.0")
     }
     pub fn issue_id(&self) -> String {
-        let slug: String = self
-            .file_name()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let hash: String = Sha256::digest(self.module_path.to_lowercase().as_bytes())[..4]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        crate::engine::issue::hashed_issue_id(APO_ID_PREFIX, &slug, &hash)
+        hashed_issue_id(
+            APO_ID_PREFIX,
+            &slug_ascii(self.file_name()),
+            &sha256_short_hex(self.module_path.to_lowercase().as_bytes()),
+        )
     }
 }
 

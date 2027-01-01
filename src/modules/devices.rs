@@ -221,9 +221,11 @@ impl DevicesModule {
         self
     }
     fn safe_reg(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.backup_registry,
+            &self.backup_dir,
+        )
     }
 
     async fn print_queue_finding(&self) -> Option<Issue> {

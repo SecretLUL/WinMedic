@@ -143,11 +143,6 @@ fn extract_driver_root_and_rel(win_dir: &Path, raw: &str) -> Option<(PathBuf, St
     None
 }
 
-fn expand_hklm(key: &str) -> String {
-    key.strip_prefix(r"HKLM\")
-        .map_or_else(|| key.to_string(), |r| format!(r"HKEY_LOCAL_MACHINE\{r}"))
-}
-
 /// Find non-inbox `Start = 0` kernel/FS drivers modified within [`BOOT_DRIVER_RECENT_WINDOW`].
 pub fn find_recent_boot_drivers(
     keys: &[RegKeyValues],
@@ -156,10 +151,13 @@ pub fn find_recent_boot_drivers(
     now: SystemTime,
     mtime_fn: &dyn Fn(&Path) -> Option<SystemTime>,
 ) -> Vec<RecentBootDriver> {
-    let pfx = format!(r"{}\", expand_hklm(services_key).to_ascii_lowercase());
+    let pfx = format!(
+        r"{}\",
+        registry::expand_hive(services_key).to_ascii_lowercase()
+    );
     let mut hits = Vec::new();
     for e in keys {
-        let k = expand_hklm(&e.key);
+        let k = registry::expand_hive(&e.key);
         if !k.to_ascii_lowercase().starts_with(&pfx) {
             continue;
         }

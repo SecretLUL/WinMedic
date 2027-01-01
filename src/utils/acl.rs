@@ -153,14 +153,7 @@ pub fn is_admin_only_dir_security(owner: &Account, grants: Option<&[Grant]>) -> 
 
 /// Strip `\\?\` or `\\?\UNC\` verbatim prefixes added by `canonicalize`.
 pub(crate) fn plain(path: &Path) -> PathBuf {
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(local) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(local)
-    } else {
-        path.to_path_buf()
-    }
+    PathBuf::from(crate::utils::strip_verbatim_prefix(&path.to_string_lossy()))
 }
 
 /// True when `dir` is non-reparse and modifiable only by admins; fails closed on error.

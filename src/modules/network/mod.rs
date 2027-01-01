@@ -150,9 +150,11 @@ impl NetworkModule {
     }
 
     fn reg(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
 
     async fn reg_q(&self, key: &str, rec: bool) -> Result<Vec<RegKeyValues>, String> {

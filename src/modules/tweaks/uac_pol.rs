@@ -1,5 +1,9 @@
 //! UAC (`EnableLUA`), local Group Policy (`Registry.pol`), and orphaned third-party AV checks.
 
+pub use super::{
+    DEFENDER_GUID, SecurityCenterProductState as AvProductState,
+    decode_product_state as decode_av_product_state,
+};
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::registry_startup::{
     CandidateParseConfig, all_candidates_missing, parse_command_candidates,
@@ -23,7 +27,6 @@ use std::time::Duration;
 pub const POL_MACHINE_CORRUPT_ID: &str = "tweak_pol_machine_corrupt";
 pub const POL_USER_CORRUPT_ID: &str = "tweak_pol_user_corrupt";
 pub const ORPHANED_AV_ID: &str = "tweak_orphaned_av_registration";
-pub const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 pub const MAX_POL_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 pub const UAC_NOT_CHECKED: &str = "User Account Control (UAC) status was not checked: EnableLUA could not be read from the registry.";
 pub const POL_NOT_CHECKED: &str =
@@ -203,35 +206,6 @@ impl KnownRoots {
             program_files_x86: r.join("Program Files (x86)"),
             program_data: r.join("ProgramData"),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AvProductState {
-    Off,
-    On,
-    Snoozed,
-    Expired,
-    Unknown(u8),
-}
-impl AvProductState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::On => "On",
-            Self::Snoozed => "Snoozed",
-            Self::Expired => "Expired",
-            Self::Unknown(_) => "Unknown",
-        }
-    }
-}
-pub fn decode_av_product_state(s: u32) -> AvProductState {
-    match ((s >> 12) & 0xF) as u8 {
-        0 => AvProductState::Off,
-        1 => AvProductState::On,
-        2 => AvProductState::Snoozed,
-        3 => AvProductState::Expired,
-        x => AvProductState::Unknown(x),
     }
 }
 
@@ -556,9 +530,11 @@ pub(crate) async fn fix(
                 .uac_registry
                 .as_ref()
                 .ok_or("UAC registry backend not configured.")?;
-            let safe = SafeRegistry::new(Arc::clone(reg))
-                .with_backup_dir(paths.backup_dir.clone())
-                .with_auto_backup(cfg.auto_backup_registry);
+            let safe = SafeRegistry::configured(
+                Arc::clone(reg),
+                cfg.auto_backup_registry,
+                &paths.backup_dir,
+            );
             let changed = fix_reg_rule(
                 &RuleTarget::Online(&safe),
                 &UAC_DISABLED_RULE,

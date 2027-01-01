@@ -664,11 +664,7 @@ pub fn whea_records(events: Vec<EventRecord>) -> Vec<WheaEventRecord> {
         .collect()
 }
 fn parse_number(v: &str) -> Option<u32> {
-    let v = v.trim();
-    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-        Some(h) => u32::from_str_radix(h, 16).ok(),
-        None => v.parse().ok(),
-    }
+    crate::utils::parse_u64_hex_or_dec(v).and_then(|n| u32::try_from(n).ok())
 }
 
 #[cfg(test)]

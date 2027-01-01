@@ -34,20 +34,7 @@ pub fn canonicalize_path_entry(entry: &str, windows_root: &Path) -> String {
     if t.is_empty() {
         return String::new();
     }
-    let norm = t.replace('/', "\\");
-    let root = windows_root
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    let exp = ["%SystemRoot%", "%windir%"]
-        .iter()
-        .find_map(|v| {
-            let rest = norm.get(v.len()..)?;
-            (norm[..v.len()].eq_ignore_ascii_case(v) && (rest.is_empty() || rest.starts_with('\\')))
-                .then(|| format!("{root}{rest}"))
-        })
-        .unwrap_or(norm);
+    let exp = crate::modules::windows_rules::expand_system_root(t, windows_root);
     (if exp.len() > 3 {
         exp.trim_end_matches('\\')
     } else {
@@ -221,11 +208,10 @@ pub(crate) async fn fix(
     .map_err(|e| e.to_string())?;
     Ok(format!(
         "Repaired System PATH while preserving existing entries.{}",
-        if cfg.auto_backup_registry {
+        super::backup_note(
+            cfg.auto_backup_registry,
             " A registry backup was taken first."
-        } else {
-            ""
-        }
+        )
     ))
 }
 

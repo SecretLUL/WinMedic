@@ -60,18 +60,7 @@ pub fn meaning(problem: u32) -> &'static str {
 
 /// A device instance ID normalized for use inside a finding ID: lowercase,
 /// with every character other than an ASCII letter or digit turned into `_`.
-pub fn slug(instance_id: &str) -> String {
-    instance_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
+pub use crate::engine::issue::slug_ascii as slug;
 
 /// A device that is connected now.
 #[derive(Debug, Clone, PartialEq, Eq)]

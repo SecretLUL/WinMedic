@@ -202,11 +202,7 @@ pub fn partition_appinit_entries(
 }
 
 fn bak_suffix(on: bool) -> &'static str {
-    if on {
-        " A registry backup was taken first."
-    } else {
-        ""
-    }
+    super::backup_note(on, " A registry backup was taken first.")
 }
 
 pub(crate) async fn scan(

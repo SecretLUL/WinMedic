@@ -5,7 +5,6 @@ use crate::utils::decode::{CodePage, decode_output, decode_output_in};
 use crate::utils::event_xml::parse_events;
 use crate::utils::registry::{InMemoryRegistryStore, RegView};
 use crate::utils::test_tmp::TempDir;
-use std::sync::Arc;
 
 const APP_ERRORS: &[u8] = include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000.bin");
 const CLSID_Q: &[u8] =
@@ -21,11 +20,7 @@ const C2: &str = "{A394DCA9-3727-11D4-BD85-00C04F6B93A4}";
 const C3: &str = "{D66DC78C-4F61-447F-942B-3FB6980118CF}";
 
 fn reg_for(s: &InMemoryRegistryStore, dir: Option<&std::path::Path>) -> SafeRegistry {
-    let mut r = SafeRegistry::new(Arc::new(s.clone())).with_auto_backup(dir.is_some());
-    if let Some(d) = dir {
-        r = r.with_backup_dir(d.to_path_buf());
-    }
-    r
+    SafeRegistry::for_test(s, dir.is_some(), dir)
 }
 fn store_with(b: Option<&str>) -> InMemoryRegistryStore {
     let s = InMemoryRegistryStore::new();

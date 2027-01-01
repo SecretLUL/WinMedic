@@ -21,12 +21,6 @@ pub const OFFLINE_BCD_TRUNCATE_MEMORY_ID: &str = "offline_bcd_truncatememory";
 pub const OFFLINE_BCD_REMOVE_MEMORY_ID: &str = "offline_bcd_removememory";
 
 const BCD_TIMEOUT: Duration = Duration::from_secs(15);
-const BCD_MAP: &[(&str, BcdElement)] = &[
-    (OFFLINE_BCD_SAFEBOOT_ID, BcdElement::SafeBoot),
-    (OFFLINE_BCD_NUMPROC_ID, BcdElement::NumProc),
-    (OFFLINE_BCD_TRUNCATE_MEMORY_ID, BcdElement::TruncateMemory),
-    (OFFLINE_BCD_REMOVE_MEMORY_ID, BcdElement::RemoveMemory),
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BcdStoreDiscovery {
@@ -36,11 +30,7 @@ pub enum BcdStoreDiscovery {
 }
 
 fn drive_letter_of(path: &Path) -> Option<u8> {
-    let raw = path.to_string_lossy();
-    let p = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-        .unwrap_or(&raw);
+    let p = strip_verbatim_prefix(&path.to_string_lossy());
     let b = p.as_bytes();
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| b[0].to_ascii_uppercase())
 }
@@ -126,7 +116,17 @@ pub fn parse_offline_bcd_enum(stdout: &str) -> Result<OfflineBcdState, String> {
     parse_bcdedit_enum(stdout, 0)
 }
 fn bcd_el(id: &str) -> Option<BcdElement> {
-    BCD_MAP.iter().find_map(|(k, e)| (*k == id).then_some(*e))
+    id.strip_prefix(OFFLINE_BCD_ID_PREFIX)
+        .and_then(BcdElement::from_name)
+        .filter(|e| {
+            matches!(
+                e,
+                BcdElement::SafeBoot
+                    | BcdElement::NumProc
+                    | BcdElement::TruncateMemory
+                    | BcdElement::RemoveMemory
+            )
+        })
 }
 pub fn offline_bcd_element_for_issue(id: &str) -> Option<&'static str> {
     bcd_el(id).map(BcdElement::name)

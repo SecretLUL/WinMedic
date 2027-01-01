@@ -166,9 +166,11 @@ impl ClockRestartModule {
     }
 
     fn safe_registry(&self) -> SafeRegistry {
-        SafeRegistry::new(Arc::clone(&self.registry))
-            .with_backup_dir(self.backup_dir.clone())
-            .with_auto_backup(self.config.auto_backup_registry)
+        SafeRegistry::configured(
+            Arc::clone(&self.registry),
+            self.config.auto_backup_registry,
+            &self.backup_dir,
+        )
     }
 
     async fn clock_offset(&self) -> Result<Option<f64>, String> {

@@ -153,8 +153,6 @@ pub fn parse_entra_joined(dsregcmd_status: &str) -> Option<bool> {
     (saw_no && !saw_unknown).then_some(false)
 }
 
-const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefenderStatus {
     pub realtime_on: bool,
@@ -174,8 +172,10 @@ pub fn parse_defender_status(output: &str) -> DefenderStatus {
         } else if let Some(rest) = line.strip_prefix("AV|") {
             let mut f = rest.splitn(3, '|');
             if let (Some(state), Some(guid), Some(name)) = (f.next(), f.next(), f.next())
-                && state.parse::<u32>().is_ok_and(|s| (s >> 12) & 0xF == 1)
-                && !guid.eq_ignore_ascii_case(DEFENDER_GUID)
+                && state.parse::<u32>().is_ok_and(|s| {
+                    super::decode_product_state(s) == super::SecurityCenterProductState::On
+                })
+                && !guid.eq_ignore_ascii_case(super::DEFENDER_GUID)
             {
                 status.other_antivirus.push(name.to_string());
             }

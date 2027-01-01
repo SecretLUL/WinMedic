@@ -316,6 +316,17 @@ impl OfflineModule {
         a
     }
 
+    async fn query_pending_packages(&self) -> Result<Vec<PendingPackage>, String> {
+        let args = dism_get_packages_args(&self.target);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.runner.run("dism.exe", &refs, DISM_CHECK_TIMEOUT).await {
+            Ok(o) if dism_finished(&o) => parse_dism_pending_packages(&o.stdout)
+                .map_err(|r| format!("could not parse DISM /Get-Packages ({r})")),
+            Ok(o) => Err(format!("DISM failed (exit code {:?})", o.exit_code)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub(super) async fn check_pending_updates(
         &self,
         progress_tx: &Option<Sender<ModuleProgress>>,
@@ -333,7 +344,6 @@ impl OfflineModule {
             )),
         }
         let args = dism_get_packages_args(&self.target);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         send_progress(
             progress_tx,
             self.id(),
@@ -342,20 +352,11 @@ impl OfflineModule {
             Some(&format!("dism.exe {}", args.join(" "))),
         )
         .await;
-        match self.runner.run("dism.exe", &refs, DISM_CHECK_TIMEOUT).await {
-            Ok(o) if dism_finished(&o) => match parse_dism_pending_packages(&o.stdout) {
-                Ok(p) => state.pending_packages = p,
-                Err(r) => self
-                    .not_checked
-                    .push(format!("Offline pending packages not checked: {r}.")),
-            },
-            Ok(o) => self.not_checked.push(format!(
-                "Offline pending packages not checked: DISM failed (exit code {:?}).",
-                o.exit_code
-            )),
-            Err(e) => self
+        match self.query_pending_packages().await {
+            Ok(p) => state.pending_packages = p,
+            Err(r) => self
                 .not_checked
-                .push(format!("Offline pending packages not checked: {e}.")),
+                .push(format!("Offline pending packages not checked: {r}.")),
         }
         state
             .has_pending()
@@ -559,21 +560,7 @@ impl OfflineModule {
                 ));
             }
         };
-        let vargs = dism_get_packages_args(&self.target);
-        let vrefs: Vec<&str> = vargs.iter().map(String::as_str).collect();
-        let rem = match self
-            .runner
-            .run("dism.exe", &vrefs, DISM_CHECK_TIMEOUT)
-            .await
-        {
-            Ok(vo) if dism_finished(&vo) => parse_dism_pending_packages(&vo.stdout)
-                .map_err(|r| format!("could not parse DISM /Get-Packages ({r})")),
-            Ok(vo) => Err(format!(
-                "DISM /Get-Packages failed (exit code {:?})",
-                vo.exit_code
-            )),
-            Err(e) => Err(format!("DISM /Get-Packages failed ({e})")),
-        };
+        let rem = self.query_pending_packages().await;
         match (xml_present, rem) {
             (false, Ok(p)) if p.is_empty() => Ok(format!(
                 "Reverted pending updates on {root} and verified clean."

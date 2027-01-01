@@ -1,4 +1,4 @@
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity, slug_ascii};
 use crate::modules::storage_reliability::DiskReliability;
 use crate::modules::system_cleaner::safe_fs::{self, OpenDirError};
 use crate::modules::system_cleaner::{
@@ -118,17 +118,10 @@ impl PhysicalDisk {
             .into_iter()
             .find(|p| p.chars().any(|c| c.is_ascii_alphanumeric()))
             .map_or("", String::as_str);
-        let slug: String = key
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!("storage_smart_warning_{}", slug.trim_matches('_'))
+        format!(
+            "storage_smart_warning_{}",
+            slug_ascii(key).trim_matches('_')
+        )
     }
     fn finding(&self, module_id: &str) -> Issue {
         let s = self.summary();

@@ -1265,6 +1265,31 @@ impl SafeRegistry {
         }
     }
 
+    pub fn configured(
+        store: Arc<dyn RegistryStore>,
+        auto_backup: bool,
+        backup_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            store,
+            backup_dir: backup_dir.into(),
+            auto_backup,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_test(
+        store: &InMemoryRegistryStore,
+        auto_backup: bool,
+        backup_dir: Option<&Path>,
+    ) -> Self {
+        let mut r = Self::new(Arc::new(store.clone())).with_auto_backup(auto_backup);
+        if let Some(dir) = backup_dir {
+            r = r.with_backup_dir(dir.to_path_buf());
+        }
+        r
+    }
+
     pub fn live(runner: Arc<dyn CommandRunner>) -> Self {
         Self::new(Arc::new(WindowsRegistryStore::live(runner)))
     }
@@ -1304,6 +1329,19 @@ impl SafeRegistry {
                 target: key.to_string(),
                 reason,
             })
+    }
+
+    /// Query `key` non-recursively and return the matching entry (case-insensitive, hive-expanded).
+    pub async fn query_key_exact(
+        &self,
+        key: &str,
+        view: RegView,
+    ) -> Result<Option<RegKeyValues>, RegistryError> {
+        let wanted = expand_hive(key);
+        Ok(self.query_key(key, view, false).await?.and_then(|keys| {
+            keys.into_iter()
+                .find(|k| expand_hive(&k.key).eq_ignore_ascii_case(&wanted))
+        }))
     }
 
     pub async fn key_exists(&self, key: &str, view: RegView) -> Result<bool, RegistryError> {

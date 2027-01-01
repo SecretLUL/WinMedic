@@ -3,6 +3,7 @@ use crate::modules::opengl_driver::test_support as ogl;
 use crate::safety::reg_backup::RegBackupManager;
 use crate::safety::reg_backup::test_support::text_of;
 use crate::utils::cmd::MockCommandRunner;
+use crate::utils::registry;
 use crate::utils::registry::{InMemoryRegistryStore, RegData};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
@@ -19,11 +20,7 @@ const UNI: [&str; 3] = [
 ];
 
 fn reg_f(s: &InMemoryRegistryStore, d: Option<&Path>) -> SafeRegistry {
-    let mut r = SafeRegistry::new(Arc::new(s.clone())).with_auto_backup(d.is_some());
-    if let Some(p) = d {
-        r = r.with_backup_dir(p.to_path_buf());
-    }
-    r
+    SafeRegistry::for_test(s, d.is_some(), d)
 }
 struct TempFs {
     root: PathBuf,

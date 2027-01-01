@@ -1,8 +1,10 @@
 //! Detects and blocks Explorer crashes caused by third-party shell extensions (Application Error 1000).
 
-use crate::engine::issue::{BY_HAND, Issue, RepairPace, RiskScore, Severity};
+use crate::engine::issue::{
+    BY_HAND, Issue, RepairPace, RiskScore, Severity, hashed_issue_id, sha256_short_hex, slug_ascii,
+};
 use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::{CommandRunner, ps_single_quoted, windows_root};
+use crate::utils::cmd::{CommandRunner, ps_single_quoted};
 use crate::utils::event_xml::{EventRecord, log_query, query_events};
 use crate::utils::registry::{
     self, BackupSpec, RegData, RegKeyValues, RegView, SafeRegistry, SetValueOp,
@@ -11,7 +13,7 @@ pub use crate::utils::registry::{
     SHELL_EXTENSIONS_BLOCKED_KEY as BLOCKED_KEY,
     SHELL_EXTENSIONS_BLOCKED_PREFIX as BLOCKED_BY_WINMEDIC,
 };
-use sha2::{Digest, Sha256};
+use crate::utils::{expand_machine_wide_vars, strip_verbatim_prefix};
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,21 +21,6 @@ pub(crate) const APP_ERROR_PROVIDER: &str = "Application Error";
 const CRASH_DAYS: u64 = 30;
 const MIN_CRASHES: usize = 2;
 pub const ID_PREFIX: &str = "crash_shellext_";
-
-const MACHINE_WIDE_VARIABLES: &[&str] = &[
-    "SystemRoot",
-    "windir",
-    "SystemDrive",
-    "ProgramFiles",
-    "ProgramFiles(x86)",
-    "ProgramW6432",
-    "CommonProgramFiles",
-    "CommonProgramFiles(x86)",
-    "CommonProgramW6432",
-    "ProgramData",
-    "ALLUSERSPROFILE",
-    "PUBLIC",
-];
 
 pub(crate) fn app_crashes_query_for_days(days: u64) -> Vec<String> {
     log_query(
@@ -77,20 +64,11 @@ impl ShellExtCrash {
     }
 
     pub fn issue_id(&self) -> String {
-        let slug: String = self
-            .file_name()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let digest = Sha256::digest(self.module_path.to_lowercase().as_bytes());
-        let short_hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-        format!("{ID_PREFIX}{slug}_{short_hash}")
+        hashed_issue_id(
+            ID_PREFIX,
+            &slug_ascii(self.file_name()),
+            &sha256_short_hex(self.module_path.to_lowercase().as_bytes()),
+        )
     }
 }
 
@@ -267,49 +245,7 @@ pub async fn findings(
 
 /// Expands machine-wide `%VAR%` references; returns `None` for per-user or unknown vars.
 fn expand_variables(path: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = path;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let end = after.find('%')?;
-        let var = &after[..end];
-        if var.eq_ignore_ascii_case("SystemRoot") || var.eq_ignore_ascii_case("windir") {
-            out.push_str(&windows_root().to_string_lossy());
-        } else if MACHINE_WIDE_VARIABLES
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(var))
-        {
-            out.push_str(&std::env::var(var).ok()?);
-        } else {
-            return None;
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    Some(out)
-}
-
-fn strip_verbatim_prefix(raw: &str) -> String {
-    if let Some(prefix) = raw.get(..8)
-        && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
-    {
-        return format!(r"\\{}", &raw[8..]);
-    }
-    if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-    {
-        let b = rest.as_bytes();
-        if b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/')
-        {
-            return rest.to_string();
-        }
-    }
-    raw.to_string()
+    expand_machine_wide_vars(path)
 }
 
 fn normalize_module_path(raw: &str) -> String {

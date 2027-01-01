@@ -1,6 +1,6 @@
 //! Advice-only NVMe/SSD reliability counter and BitLocker diagnostics (CIM JSON).
 
-use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
+use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity, slug_ascii};
 use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::debug_log::DebugTrace;
 use serde::Deserialize;
@@ -531,16 +531,7 @@ fn push_unique(list: &mut Vec<String>, note: &str) {
     }
 }
 fn sanitize_slug(raw: &str, fallback: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let s = slug_ascii(raw);
     let t = s.trim_matches('_');
     if t.is_empty() {
         fallback.to_string()

@@ -279,6 +279,20 @@ impl OfflineModule {
     }
 }
 
+fn winlogon_spec(issue_id: &str) -> Option<(&'static str, &'static str, fn(&str) -> bool)> {
+    match issue_id {
+        OFFLINE_WINLOGON_SHELL_ID => {
+            Some(("Shell", DEFAULT_WINLOGON_SHELL, is_valid_winlogon_shell))
+        }
+        OFFLINE_WINLOGON_USERINIT_ID => Some((
+            "Userinit",
+            DEFAULT_WINLOGON_USERINIT,
+            is_valid_winlogon_userinit,
+        )),
+        _ => None,
+    }
+}
+
 #[async_trait::async_trait]
 impl DiagnosticModule for OfflineModule {
     fn id(&self) -> &'static str {
@@ -357,6 +371,9 @@ impl DiagnosticModule for OfflineModule {
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
         let log_tx = console_lines(issue_id, progress_tx.as_ref());
+        if let Some((val, def, valid)) = winlogon_spec(issue_id) {
+            return self.fix_offline_winlogon(val, def, valid).await;
+        }
         match issue_id {
             "offline_dism_corrupt" => self.fix_dism(log_tx).await,
             "offline_sfc_corrupt" => self.fix_sfc(log_tx).await,
@@ -365,18 +382,6 @@ impl DiagnosticModule for OfflineModule {
             | OFFLINE_BCD_NUMPROC_ID
             | OFFLINE_BCD_TRUNCATE_MEMORY_ID
             | OFFLINE_BCD_REMOVE_MEMORY_ID => self.fix_offline_bcd(issue_id).await,
-            OFFLINE_WINLOGON_SHELL_ID => {
-                self.fix_offline_winlogon("Shell", DEFAULT_WINLOGON_SHELL, is_valid_winlogon_shell)
-                    .await
-            }
-            OFFLINE_WINLOGON_USERINIT_ID => {
-                self.fix_offline_winlogon(
-                    "Userinit",
-                    DEFAULT_WINLOGON_USERINIT,
-                    is_valid_winlogon_userinit,
-                )
-                .await
-            }
             other => Err(format!(
                 "Offline finding '{other}' is advisory only and cannot be repaired automatically."
             )),
@@ -392,37 +397,20 @@ impl DiagnosticModule for OfflineModule {
         if cancel.is_cancelled() || self.cancel.is_cancelled() {
             return None;
         }
-        match issue_id {
-            OFFLINE_WINLOGON_SHELL_ID => self
-                .fix_offline_winlogon_cancellable(
-                    "Shell",
-                    DEFAULT_WINLOGON_SHELL,
-                    is_valid_winlogon_shell,
-                    &cancel,
-                )
+        if let Some((val, def, valid)) = winlogon_spec(issue_id) {
+            return self
+                .fix_offline_winlogon_cancellable(val, def, valid, &cancel)
                 .await
                 .map(|r| {
                     r.map(Repaired::Changed)
                         .map_err(crate::utils::error::OpError::from_message)
-                }),
-            OFFLINE_WINLOGON_USERINIT_ID => self
-                .fix_offline_winlogon_cancellable(
-                    "Userinit",
-                    DEFAULT_WINLOGON_USERINIT,
-                    is_valid_winlogon_userinit,
-                    &cancel,
-                )
-                .await
-                .map(|r| {
-                    r.map(Repaired::Changed)
-                        .map_err(crate::utils::error::OpError::from_message)
-                }),
-            _ => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                _ = self.cancel.cancelled() => None,
-                res = self.repair(issue_id, progress_tx) => Some(res),
-            },
+                });
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = self.cancel.cancelled() => None,
+            res = self.repair(issue_id, progress_tx) => Some(res),
         }
     }
 }

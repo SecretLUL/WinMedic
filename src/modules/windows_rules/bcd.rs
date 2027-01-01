@@ -60,6 +60,20 @@ impl BcdElement {
         }
     }
 
+    /// Look up a monitored BCD element by its canonical ASCII `bcdedit` name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "numproc" => Some(Self::NumProc),
+            "truncatememory" => Some(Self::TruncateMemory),
+            "removememory" => Some(Self::RemoveMemory),
+            "useplatformclock" => Some(Self::UsePlatformClock),
+            "safeboot" => Some(Self::SafeBoot),
+            "testsigning" => Some(Self::TestSigning),
+            "nointegritychecks" => Some(Self::NoIntegrityChecks),
+            _ => None,
+        }
+    }
+
     /// Official Microsoft `BcdElementType` numeric identifier.
     pub const fn element_type(self) -> u32 {
         match self {
@@ -240,15 +254,7 @@ struct RawBcdElement {
 
 /// Parse a decimal or `0x`-prefixed hexadecimal BCD integer.
 pub fn parse_bcd_integer(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        trimmed.parse::<u64>().ok()
-    }
+    crate::utils::parse_u64_hex_or_dec(raw)
 }
 
 fn safeboot_mode_label(code: u64) -> String {

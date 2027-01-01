@@ -1,15 +1,16 @@
 //! Scheduled task diagnostics. Disables orphaned or failing tasks rather than
 //! deleting them, because Task Scheduler metadata cannot be restored from `.reg`.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
-use crate::modules::shell_folders::expand_percent_vars;
+use crate::engine::issue::{
+    Issue, RepairBenefit, RepairPace, RiskScore, Severity, sha256_short_hex, slug_ascii,
+};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::safety::audit::{AuditEntry, AuditLogger};
 use crate::utils::cmd::{
     CmdOutput, CommandRunner, SystemCommandRunner, parse_ps_json, ps_json_script, ps_single_quoted,
 };
+use crate::utils::expand_machine_wide_vars;
 use crate::utils::system_info::{DriveTypeSource, is_gone, on_fixed_drive, real_drive_type};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -59,7 +60,6 @@ const OFFICE_FOLDER: &str = r"\Microsoft\Office\";
 const EXPLORER_TASK: &str = "CreateExplorerShellUnelevatedTask";
 const SERVICE_ALREADY_RUNNING: i64 = 1056; // `sc.exe` exit code when already up.
 const BENIGN_TASK_RESULTS: &[i64] = &[0, 267008, 267009, 267010, 267011, 267012, 267014, 267045]; // `SCHED_S_*` states.
-const MACHINE_WIDE_VARS: &str = "SystemRoot windir SystemDrive ProgramFiles ProgramFiles(x86) ProgramW6432 CommonProgramFiles CommonProgramFiles(x86) CommonProgramW6432 ProgramData ALLUSERSPROFILE PUBLIC";
 const TASK_MESSAGE_START: &str = "Scheduled task '";
 const SWITCHED_OFF_MESSAGE_END: &str =
     "' disabled. Re-enable it at any time with 'Enable-ScheduledTask'.";
@@ -303,25 +303,10 @@ impl ScheduledTasksModule {
         self
     }
 
-    // Leave per-user or unset `%VAR%` intact so elevated scans never resolve another user's profile.
-    fn expand_env_vars(raw: &str) -> String {
-        expand_percent_vars(raw, true, |v| {
-            let shared = MACHINE_WIDE_VARS
-                .split(' ')
-                .any(|n| n.eq_ignore_ascii_case(v));
-            Some(
-                std::env::var(v)
-                    .ok()
-                    .filter(|_| shared)
-                    .unwrap_or_else(|| format!("%{v}%")),
-            )
-        })
-        .unwrap_or_else(|| raw.into())
-    }
     /// Returns the missing absolute fixed-drive target, or `None` when unresolved/ambiguous.
     fn missing_target(execute: &str, drive_type: &dyn Fn(char) -> u32) -> Option<PathBuf> {
         let raw = execute.trim().trim_matches('"').trim();
-        let exp = (!raw.is_empty()).then(|| Self::expand_env_vars(raw))?;
+        let exp = (!raw.is_empty()).then(|| expand_machine_wide_vars(raw))??;
         let cleaned = exp.trim().trim_matches('"');
         let path = PathBuf::from(cleaned);
         // `%` is legal on NTFS, so unexpanded variables must short-circuit before `try_exists`.
@@ -335,20 +320,10 @@ impl ScheduledTasksModule {
         (is_gone(&path) && ext_gone).then_some(path)
     }
     fn issue_id(prefix: &str, full: &str) -> String {
-        let map = |c: char| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        };
-        let mut slug: String = full.chars().map(map).collect();
+        let mut slug = slug_ascii(full);
         slug.truncate(48);
         let s = slug.trim_matches('_');
-        let h: String = Sha256::digest(full.as_bytes())[..4]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let h = sha256_short_hex(full.as_bytes());
         if s.is_empty() {
             format!("{prefix}_{h}")
         } else {
