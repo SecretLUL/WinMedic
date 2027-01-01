@@ -22,7 +22,8 @@ use super::winlogon::{WinlogonTarget, is_default_winlogon_shell, is_valid_winlog
 use crate::engine::issue::Severity;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::registry::{self, InMemoryRegistryStore, RegValue, SafeRegistry};
-use crate::utils::service::StartMode;
+use crate::utils::service::test_support::sc_qc_output;
+use crate::utils::service::{ERROR_SERVICE_DOES_NOT_EXIST, StartMode};
 use crate::utils::test_tmp::TempDir;
 use std::path::Path;
 use std::sync::Arc;
@@ -193,17 +194,43 @@ async fn reg_and_service_rules_online_offline_and_backups() {
         severity: Severity::Critical,
         impact: "DNS",
     };
-    assert!(
+    assert_eq!(
         evaluate_service_rule(&ServiceTarget::Registry(&ot), &sr)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(true)
     );
     fix_service_rule_in_registry(&ot, &sr).await.unwrap();
-    assert!(
-        !evaluate_service_rule(&ServiceTarget::Registry(&ot), &sr)
+    assert_eq!(
+        evaluate_service_rule(&ServiceTarget::Registry(&ot), &sr)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(false)
     );
+    let missing_sr = ServiceRule {
+        name: "NoSuchService",
+        ..sr
+    };
+    assert_eq!(
+        evaluate_service_rule(&ServiceTarget::Registry(&ot), &missing_sr)
+            .await
+            .unwrap(),
+        None
+    );
+    for (out, expected) in [
+        (CmdOutput::ok(sc_qc_output("Dnscache", 4)), Ok(Some(true))),
+        (CmdOutput::ok(sc_qc_output("Dnscache", 3)), Ok(Some(false))),
+        (
+            CmdOutput::failed(ERROR_SERVICE_DOES_NOT_EXIST, "not found"),
+            Ok(None),
+        ),
+        (CmdOutput::failed(5, "denied"), Err(())),
+    ] {
+        let scm = MockCommandRunner::new();
+        scm.add_response("qc Dnscache", out);
+        let got = evaluate_service_rule(&ServiceTarget::OnlineScm(&scm), &sr).await;
+        assert_eq!(got.map_err(|_| ()), expected);
+    }
     let pol_mem = Arc::new(InMemoryRegistryStore::new());
     pol_mem.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableTaskMgr", 1);
     pol_mem.insert_dword(registry::WU_POLICY_KEY, "SetDisableUXWUAccess", 1);

@@ -295,7 +295,7 @@ impl OfflineModule {
                 break;
             }
             match evaluate_service_rule(&st, svc).await {
-                Ok(true) => {
+                Ok(Some(true)) => {
                     let def = format!("{} ({})", svc.restore.start_value(), svc.restore.label());
                     issues.push(super::offline_issue(
                         format!("offline_svc_disabled_{}", svc.name.to_ascii_lowercase()), self.id(),
@@ -309,7 +309,7 @@ impl OfflineModule {
                         ]),
                     ).with_advice_only());
                 }
-                Ok(false) => {}
+                Ok(Some(false) | None) => {}
                 Err(_) => self
                     .not_checked
                     .push("One or more offline services could not be read from SYSTEM hive."),
