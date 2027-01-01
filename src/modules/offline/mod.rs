@@ -279,7 +279,9 @@ impl OfflineModule {
     }
 }
 
-fn winlogon_spec(issue_id: &str) -> Option<(&'static str, &'static str, fn(&str) -> bool)> {
+type WinlogonSpec = (&'static str, &'static str, fn(&str) -> bool);
+
+fn winlogon_spec(issue_id: &str) -> Option<WinlogonSpec> {
     match issue_id {
         OFFLINE_WINLOGON_SHELL_ID => {
             Some(("Shell", DEFAULT_WINLOGON_SHELL, is_valid_winlogon_shell))
