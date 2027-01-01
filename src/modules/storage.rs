@@ -557,17 +557,7 @@ impl DiagnosticModule for StorageModule {
     }
 
     async fn fix(&self, issue_id: &str, tx: Option<Sender<FixProgress>>) -> Result<String, String> {
-        let dbg = DebugTrace::fix(issue_id, tx, self.config.verbose_logging);
-        match issue_id {
-            "storage_dirty_bit" => self.fix_dirty_bit(&dbg).await,
-            "storage_temp_bloat" => self.fix_temp_bloat(&dbg).await,
-            "storage_icon_cache_bloated" => self.fix_icon_cache(&dbg).await,
-            "storage_ssd_trim_disabled" => self.fix_ssd_trim(&dbg).await,
-            crate::modules::storage_vss::ISSUE_ID => {
-                self.fix_vss_shadow_storage(&dbg).await.map(|r| r.message())
-            }
-            _ => Err(format!("Unknown issue ID: {issue_id}")),
-        }
+        self.repair_inner(issue_id, tx).await.map(|r| r.message())
     }
 
     async fn repair(
@@ -575,20 +565,31 @@ impl DiagnosticModule for StorageModule {
         issue_id: &str,
         tx: Option<Sender<FixProgress>>,
     ) -> Result<crate::modules::Repaired, crate::utils::error::OpError> {
-        if issue_id == crate::modules::storage_vss::ISSUE_ID {
-            self.fix_vss_shadow_storage(&DebugTrace::fix(issue_id, tx, self.config.verbose_logging))
-                .await
-                .map_err(crate::utils::error::OpError::from_message)
-        } else {
-            self.fix(issue_id, tx)
-                .await
-                .map(crate::modules::Repaired::Changed)
-                .map_err(crate::utils::error::OpError::from_message)
-        }
+        self.repair_inner(issue_id, tx)
+            .await
+            .map_err(crate::utils::error::OpError::from_message)
     }
 }
 
 impl StorageModule {
+    async fn repair_inner(
+        &self,
+        issue_id: &str,
+        tx: Option<Sender<FixProgress>>,
+    ) -> Result<crate::modules::Repaired, String> {
+        let dbg = DebugTrace::fix(issue_id, tx, self.config.verbose_logging);
+        if issue_id == crate::modules::storage_vss::ISSUE_ID {
+            return self.fix_vss_shadow_storage(&dbg).await;
+        }
+        match issue_id {
+            "storage_dirty_bit" => self.fix_dirty_bit(&dbg).await,
+            "storage_temp_bloat" => self.fix_temp_bloat(&dbg).await,
+            "storage_icon_cache_bloated" => self.fix_icon_cache(&dbg).await,
+            "storage_ssd_trim_disabled" => self.fix_ssd_trim(&dbg).await,
+            _ => Err(format!("Unknown issue ID: {issue_id}")),
+        }
+        .map(crate::modules::Repaired::Changed)
+    }
     async fn fix_dirty_bit(&self, dbg: &DebugTrace) -> Result<String, String> {
         for c in chkdsk_candidates() {
             dbg.path("chkdsk image", &c).await;
