@@ -2,7 +2,7 @@
 
 use super::OfflineModule;
 use super::target::{OfflineTarget, strip_verbatim_prefix};
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::windows_rules::bcd::{
     BcdElement, BcdEvalMode, BcdTrap, evaluate_bcd, parse_bcdedit_enum,
 };
@@ -161,13 +161,18 @@ pub fn offline_bcd_issues(
             if backup { steps.push(format!("Back up offline BCD store ({bcd})")); }
             steps.push(format!("bcdedit.exe /store \"{bcd}\" /deletevalue {{default}} {n}"));
             steps.push(format!("Re-query bcdedit.exe /store \"{bcd}\" /enum {{default}} to verify '{n}' is removed"));
-            let mut issue = Issue::new(id, module_id, title, "Offline Boot", sev, RiskScore::High, desc, format!("Offline BCD store: {bcd}\n{{default}} {ev}"), format!("Back up the offline BCD store and remove '{n}' from {{default}}"), steps)
-                .with_benefit(benefit)
-                .with_repair_phase(RepairPhase::PoliciesAndServices);
-            let kind = crate::utils::usage_data::fix_kind(&issue.id);
-            issue = issue.with_fix_kind(kind);
-            issue.is_selected = false;
-            Some(issue)
+            Some(
+                super::offline_issue(
+                    id,
+                    module_id,
+                    ("Offline Boot", title),
+                    (sev, RiskScore::High),
+                    desc,
+                    format!("Offline BCD store: {bcd}\n{{default}} {ev}"),
+                    (format!("Back up the offline BCD store and remove '{n}' from {{default}}"), steps),
+                )
+                .with_benefit(benefit),
+            )
         })
         .collect()
 }

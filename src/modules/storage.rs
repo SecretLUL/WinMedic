@@ -69,36 +69,6 @@ const DATA_LOSS_ERRORS: &str = "((Provider[@Name='disk'] and (EventID=7 or Event
 const STORAGE_ERROR_DAYS: u64 = 30;
 const STORAGE_ERROR_LIMIT: usize = 20;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn storage_advice(
-    id: impl Into<String>,
-    module_id: &str,
-    title: impl Into<String>,
-    sev: Severity,
-    desc: impl Into<String>,
-    details: impl Into<String>,
-    rec: impl Into<String>,
-    steps: Vec<String>,
-) -> Issue {
-    let issue = Issue::new(
-        id,
-        module_id,
-        title,
-        "Storage & File System",
-        sev,
-        RiskScore::Low,
-        desc,
-        details,
-        rec,
-        steps,
-    )
-    .with_advice_only();
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue
-        .with_repair_phase(crate::engine::issue::RepairPhase::StorageAndCleanup)
-        .with_fix_kind(kind)
-}
-
 fn is_icon_cache_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("iconcache_") && lower.ends_with(".db")
@@ -245,16 +215,18 @@ pub fn storage_errors_finding(
         "Check the cable and connector (SATA) or reseat the SSD (M.2)".into(),
         "Test the disk with its maker's tool (Samsung Magician, WD Dashboard, SeaTools)".into(),
     ];
-    Some(storage_advice(
+    Some(Issue::new(
         "storage_disk_errors",
         mid,
         format!("Windows logged {count} storage error(s) in the last {STORAGE_ERROR_DAYS} days"),
+        "Storage & File System",
         sev,
+        RiskScore::Low,
         "A disk, its cable or its controller reported errors. Reinstalling Windows does not help; back up important files first.",
         details,
         "Back up your files now, then check the disk and its cable",
         steps,
-    ))
+    ).with_advice_only().with_classified_metadata())
 }
 
 fn distinct_folders(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
@@ -899,22 +871,20 @@ pub fn system_drive_space_finding(module_id: &str, space: &SystemDriveSpace) -> 
         format_bytes(SYSTEM_DRIVE_CRITICAL_FREE_BYTES)
     );
     let steps = vec!["Run WinMedic's cleanup repairs (Temporary Files, Windows Update Cache, Recycle Bin, Component Store Cleanup)".into(), "Move large personal files to another drive".into(), "Open Settings -> System -> Storage to find large folders".into()];
-    Some(storage_advice(
+    Some(Issue::new(
         "storage_system_drive_low_space",
         module_id,
         title,
-        if crit {
-            Severity::Critical
-        } else {
-            Severity::Warning
-        },
+        "Storage & File System",
+        if crit { Severity::Critical } else { Severity::Warning },
+        RiskScore::Low,
         format!(
             "Windows needs free space on {d} for updates, servicing, crash dumps, and temporary files."
         ),
         details,
         "Free up space on the system drive using WinMedic's cleanup repairs",
         steps,
-    ))
+    ).with_advice_only().with_classified_metadata())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1293,7 +1263,7 @@ pub fn special_partition_findings_with_layout(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        issues.push(storage_advice("storage_esp_low_space", module_id, format!("EFI System Partition is low on free space ({} free)", format_bytes(min)), if min < ESP_CRITICAL_FREE_BYTES { Severity::Critical } else { Severity::Warning }, "Low ESP free space (<15 MB) can cause boot and feature update failures.", format!("{det}\nThreshold: warning < {}, critical < {}", format_bytes(ESP_WARNING_FREE_BYTES), format_bytes(ESP_CRITICAL_FREE_BYTES)), "Free unused files from the ESP or resize it after backup", vec!["Back up important data first".into(), "Inspect ESP (mountvol S: /S) for OEM leftovers; never delete \\EFI\\Microsoft\\Boot".into(), "Resize with a trusted partition tool if genuinely too small".into()]));
+        issues.push(Issue::new("storage_esp_low_space", module_id, format!("EFI System Partition is low on free space ({} free)", format_bytes(min)), "Storage & File System", if min < ESP_CRITICAL_FREE_BYTES { Severity::Critical } else { Severity::Warning }, RiskScore::Low, "Low ESP free space (<15 MB) can cause boot and feature update failures.", format!("{det}\nThreshold: warning < {}, critical < {}", format_bytes(ESP_WARNING_FREE_BYTES), format_bytes(ESP_CRITICAL_FREE_BYTES)), "Free unused files from the ESP or resize it after backup", vec!["Back up important data first".into(), "Inspect ESP (mountvol S: /S) for OEM leftovers; never delete \\EFI\\Microsoft\\Boot".into(), "Resize with a trusted partition tool if genuinely too small".into()]).with_advice_only().with_classified_metadata());
     }
     let low_wr: Vec<_> = layout
         .special
@@ -1350,7 +1320,7 @@ pub fn special_partition_findings_with_layout(
         } else {
             (format!("{det}\nMinimum required free space: {}", format_bytes(WINRE_MIN_FREE_BYTES)), "Expand the WinRE partition to at least 250 MB free".into(), vec!["Back up important data first".into(), "Follow Microsoft's WinRE resize steps (reagentc /disable, shrink OS partition, recreate recovery partition, reagentc /enable)".into()])
         };
-        issues.push(storage_advice("storage_winre_low_space", module_id, title, Severity::Warning, "Microsoft requires at least 250 MB free in WinRE for security updates (avoids 0x80070643 / 0xc1900104 / 0x800f0922).", details, rec, steps));
+        issues.push(Issue::new("storage_winre_low_space", module_id, title, "Storage & File System", Severity::Warning, RiskScore::Low, "Microsoft requires at least 250 MB free in WinRE for security updates (avoids 0x80070643 / 0xc1900104 / 0x800f0922).", details, rec, steps).with_advice_only().with_classified_metadata());
     }
     issues
 }

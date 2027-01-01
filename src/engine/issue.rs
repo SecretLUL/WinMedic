@@ -171,6 +171,10 @@ impl RepairPhase {
         if let Some(explicit) = issue.repair_phase {
             return explicit;
         }
+        Self::classify_default(issue)
+    }
+
+    fn classify_default(issue: &Issue) -> Self {
         let id = issue.id.to_ascii_lowercase();
         let module = issue.module_id.as_str();
 
@@ -377,10 +381,23 @@ impl Issue {
     }
 
     pub fn with_requires_reboot(mut self, requires_reboot: bool) -> Self {
+        let auto_phase = self.repair_phase == Some(RepairPhase::classify_default(&self));
         self.requires_reboot = requires_reboot;
         if requires_reboot {
             self.is_selected = false;
         }
+        if auto_phase {
+            self.repair_phase = Some(RepairPhase::classify_default(&self));
+        }
+        self
+    }
+
+    /// Populate `repair_phase` and `fix_kind` via [`RepairPhase::classify`] and `usage_data::fix_kind`.
+    pub fn with_classified_metadata(mut self) -> Self {
+        let phase = RepairPhase::classify(&self);
+        let kind = crate::utils::usage_data::fix_kind(&self.id);
+        self.repair_phase = Some(phase);
+        self.fix_kind = Some(kind.to_string());
         self
     }
 
@@ -570,6 +587,27 @@ mod tests {
                 .with_repair_phase(P::NetworkAndTime)
                 .effective_repair_phase(),
             P::NetworkAndTime
+        );
+        // Auto-classified phase updates on `with_requires_reboot(true)` without clobbering overrides.
+        for (id, want) in [
+            ("tweak_svchost_split_threshold", P::RebootAndRemaining),
+            ("tweak_svc_dhcp", P::PoliciesAndServices),
+        ] {
+            assert_eq!(
+                mk(id, "tweaks", RiskScore::High, false)
+                    .with_classified_metadata()
+                    .with_requires_reboot(true)
+                    .repair_phase,
+                Some(want),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            mk("x", "u", RiskScore::Low, false)
+                .with_repair_phase(P::NetworkAndTime)
+                .with_requires_reboot(true)
+                .repair_phase,
+            Some(P::NetworkAndTime)
         );
         assert_eq!(
             mk("clock_offset", "clock_restart", RiskScore::Low, false).effective_fix_kind(),

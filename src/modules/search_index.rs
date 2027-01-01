@@ -1,6 +1,6 @@
 //! Windows Search Index (`Windows.edb`) health diagnostics and opt-in rebuild.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_fix_step, send_progress,
 };
@@ -222,13 +222,12 @@ pub fn search_index_finding(
         steps.push(format!("Create an HKLM-anchored registry backup of {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE}"));
     }
     steps.extend([format!("Set {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} to 0 (REG_DWORD) and read it back"), "Start WSearch again and verify it is running so Windows rebuilds Windows.edb in the background".into()]);
-    let mut issue = Issue::new(SEARCH_INDEX_CORRUPT_ID, mod_id, title, "Windows Search", sev, RiskScore::High, desc, details.join("\n"), "Trigger a clean Windows Search index rebuild (re-indexing runs in the background and may temporarily increase disk/CPU usage)", steps)
-        .with_repair_phase(RepairPhase::PoliciesAndServices)
-        .with_fix_kind("search_index_corrupt")
-        .with_pace(RepairPace::Quick)
-        .with_benefit(RepairBenefit::WindowsParts);
-    issue.is_selected = false;
-    Some(issue)
+    Some(
+        Issue::new(SEARCH_INDEX_CORRUPT_ID, mod_id, title, "Windows Search", sev, RiskScore::High, desc, details.join("\n"), "Trigger a clean Windows Search index rebuild (re-indexing runs in the background and may temporarily increase disk/CPU usage)", steps)
+            .with_classified_metadata()
+            .with_pace(RepairPace::Quick)
+            .with_benefit(RepairBenefit::WindowsParts),
+    )
 }
 
 pub struct SearchIndexModule {

@@ -2,7 +2,7 @@
 
 use super::OfflineModule;
 use super::target::{OfflineTarget, strip_verbatim_prefix};
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
 use crate::modules::system_integrity::{
     ComponentStoreHealth, SfcOutcome, cbs_unrepaired_corruption, last_sfc_run, scannow_finished,
     sfc_message, sfc_outcome,
@@ -163,21 +163,16 @@ pub fn pending_updates_issue(
                 .map(|p| format!("  - {} [{}]", p.identity, p.state)),
         );
     }
-    let mut issue = Issue::new(
+    super::offline_issue(
         OFFLINE_PENDING_UPDATES_ID, module_id,
-        "Offline Windows image has stuck pending updates (boot-loop risk)",
-        "Offline Updates", Severity::Critical, RiskScore::High,
+        ("Offline Updates", "Offline Windows image has stuck pending updates (boot-loop risk)"),
+        (Severity::Critical, RiskScore::High),
         "The offline Windows image has unfinished update transactions in WinSxS (pending.xml / pending packages).",
         details.join("\n"),
-        format!("Revert pending servicing actions offline via {cmd}"),
-        vec![cmd, "Verify WinSxS\\pending.xml is gone and no pending packages remain".into()],
+        (format!("Revert pending servicing actions offline via {cmd}"), vec![cmd, "Verify WinSxS\\pending.xml is gone and no pending packages remain".into()]),
     )
     .with_benefit(RepairBenefit::Updates)
     .with_pace(RepairPace::Minutes)
-    .with_repair_phase(RepairPhase::ComponentStore)
-    .with_fix_kind("other");
-    issue.is_selected = false;
-    issue
 }
 
 pub(super) fn default_offline_sfc_log_dir() -> PathBuf {
@@ -392,9 +387,9 @@ impl OfflineModule {
         match ComponentStoreHealth::from_dism(&out) {
             ComponentStoreHealth::Repairable => {
                 let cmd = format!("dism.exe {}", self.dism_restore_args().join(" "));
-                Some(Issue::new("offline_dism_corrupt", self.id(), "Offline Windows component store is corrupted", "Offline Integrity", Severity::Critical, RiskScore::Low, "DISM reports the offline WinSxS component store is repairable.", out.stdout, format!("Repair via {cmd}"), vec![cmd]).with_benefit(RepairBenefit::SystemFiles).with_pace(RepairPace::Long).with_repair_phase(RepairPhase::ComponentStore).with_fix_kind("other"))
+                Some(super::offline_issue("offline_dism_corrupt", self.id(), ("Offline Integrity", "Offline Windows component store is corrupted"), (Severity::Critical, RiskScore::Low), "DISM reports the offline WinSxS component store is repairable.", out.stdout, (format!("Repair via {cmd}"), vec![cmd])).with_benefit(RepairBenefit::SystemFiles).with_pace(RepairPace::Long))
             }
-            ComponentStoreHealth::NotRepairable => Some(Issue::new("offline_dism_unrepairable", self.id(), "Offline Windows component store cannot be repaired", "Offline Integrity", Severity::Critical, RiskScore::High, "DISM reports damage beyond automatic repair; back up data and reinstall Windows.", out.stdout, "Back up user data and reinstall Windows", vec!["Back up personal files first".into(), "Reinstall Windows from installation media".into()]).with_advice_only().with_repair_phase(RepairPhase::ComponentStore).with_fix_kind("other")),
+            ComponentStoreHealth::NotRepairable => Some(super::offline_issue("offline_dism_unrepairable", self.id(), ("Offline Integrity", "Offline Windows component store cannot be repaired"), (Severity::Critical, RiskScore::High), "DISM reports damage beyond automatic repair; back up data and reinstall Windows.", out.stdout, ("Back up user data and reinstall Windows", vec!["Back up personal files first".into(), "Reinstall Windows from installation media".into()])).with_advice_only()),
             ComponentStoreHealth::Healthy => None,
             ComponentStoreHealth::Unknown(r) => { self.not_checked.push(format!("Offline component store not checked: DISM gave no verdict ({r}).")); None }
         }
@@ -405,22 +400,17 @@ impl OfflineModule {
         let cmd = format!("sfc.exe {}", self.sfc_scannow_args().join(" "));
         let cbs = self.target.cbs_log();
         let mk = |title, desc, ev| {
-            Issue::new(
+            super::offline_issue(
                 "offline_sfc_corrupt",
                 self.id(),
-                title,
-                "Offline Integrity",
-                Severity::Warning,
-                RiskScore::Low,
+                ("Offline Integrity", title),
+                (Severity::Warning, RiskScore::Low),
                 desc,
                 ev,
-                format!("Run offline SFC: {cmd}"),
-                vec![cmd.clone()],
+                (format!("Run offline SFC: {cmd}"), vec![cmd.clone()]),
             )
             .with_benefit(RepairBenefit::SystemFiles)
             .with_pace(RepairPace::Long)
-            .with_repair_phase(RepairPhase::SystemFiles)
-            .with_fix_kind("other")
         };
         let tail = std::fs::File::open(&cbs).and_then(|mut f| {
             let len = f.metadata()?.len();

@@ -1,6 +1,6 @@
 //! Windows Defender Firewall disabled-profile and outbound-lockout diagnostics.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::registry::{self, BackupSpec, RegKeyValues, RegView, SafeRegistry};
@@ -389,19 +389,17 @@ pub async fn read_firewall_snapshot(
 fn names(ps: &[FirewallProfileName]) -> String {
     ps.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ")
 }
-#[allow(clippy::too_many_arguments)]
 fn fw_issue(
     id: &'static str,
     title: String,
     sev: Severity,
-    desc: String,
-    rec: String,
+    desc_rec: (String, String),
     ps: &[FirewallProfileName],
-    snap: &FirewallSnapshot,
-    cfg: &ModuleConfig,
-    flag: &str,
-    benefit: RepairBenefit,
+    snap_cfg: (&FirewallSnapshot, &ModuleConfig),
+    flag_benefit: (&str, RepairBenefit),
 ) -> Issue {
+    let (snap, cfg) = snap_cfg;
+    let (flag, benefit) = flag_benefit;
     let det = snap
         .profiles
         .iter()
@@ -429,11 +427,16 @@ fn fw_issue(
         ),
         "Read profile states back to verify".into(),
     ]);
-    let mut i = super::tweak_issue(id, title, sev, RiskScore::High, desc, det, rec, steps)
-        .with_repair_phase(RepairPhase::PoliciesAndServices)
-        .with_benefit(benefit);
-    i.is_selected = false;
-    i
+    super::tweak_issue(
+        id,
+        title,
+        (sev, RiskScore::High),
+        desc_rec.0,
+        det,
+        desc_rec.1,
+        steps,
+    )
+    .with_benefit(benefit)
 }
 
 pub(crate) async fn scan(
@@ -472,13 +475,13 @@ pub(crate) async fn scan(
                     FIREWALL_PROFILES_DISABLED_ID,
                     title,
                     sev,
-                    format!("Firewall off for {n} with no active third-party firewall."),
-                    format!("Re-enable Windows Defender Firewall for {n}"),
+                    (
+                        format!("Firewall off for {n} with no active third-party firewall."),
+                        format!("Re-enable Windows Defender Firewall for {n}"),
+                    ),
                     &dis,
-                    &snap,
-                    cfg,
-                    "-Enabled True",
-                    RepairBenefit::WindowsParts,
+                    (&snap, cfg),
+                    ("-Enabled True", RepairBenefit::WindowsParts),
                 ));
             }
         }
@@ -490,13 +493,13 @@ pub(crate) async fn scan(
             FIREWALL_BLOCK_OUTBOUND_ID,
             format!("Windows Firewall blocks all outbound traffic ({n})"),
             Severity::Warning,
-            format!("DefaultOutboundAction = Block on {n}."),
-            format!("Restore DefaultOutboundAction to Allow on {n}"),
+            (
+                format!("DefaultOutboundAction = Block on {n}."),
+                format!("Restore DefaultOutboundAction to Allow on {n}"),
+            ),
             &lk,
-            &snap,
-            cfg,
-            "-DefaultOutboundAction Allow",
-            RepairBenefit::Internet,
+            (&snap, cfg),
+            ("-DefaultOutboundAction Allow", RepairBenefit::Internet),
         ));
     }
     out

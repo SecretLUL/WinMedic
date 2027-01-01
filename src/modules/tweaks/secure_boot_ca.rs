@@ -395,7 +395,7 @@ pub fn build_rollover_issue(f: &RolloverFinding) -> Issue {
         "Ensure Secure Boot is enabled in Standard/User mode in UEFI Setup and that the EFI System Partition has >= 15 MB free."
     };
     super::tweak_issue(
-        SECURE_BOOT_CA_ROLLOVER_ID, &f.title, f.severity, RiskScore::Low,
+        SECURE_BOOT_CA_ROLLOVER_ID, &f.title, (f.severity, RiskScore::Low),
         format!("Microsoft's 2011 Secure Boot certificates expire in June 2026. On this UEFI PC, {}.", f.reason),
         f.evidence.join("\n"),
         "Install pending Windows and UEFI/BIOS firmware updates to complete the Secure Boot 2026 CA rollover",

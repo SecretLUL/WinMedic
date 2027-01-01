@@ -173,23 +173,26 @@ pub(super) fn device_issue(
             String::new()
         }
     );
-    let mut i = super::tweak_issue(
-        device_issue_id(&device.instance_id),
-        format!("'{}' is disabled", entry.display),
-        if entry.known_fault || breaks_here {
-            Severity::Warning
-        } else {
-            Severity::Info
-        },
-        RiskScore::Medium,
-        desc,
-        details,
-        format!("Enable '{}' again", entry.display),
-        enable_steps(device, cfg),
+    Some(
+        super::tweak_issue(
+            device_issue_id(&device.instance_id),
+            format!("'{}' is disabled", entry.display),
+            (
+                if entry.known_fault || breaks_here {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
+                RiskScore::Medium,
+            ),
+            desc,
+            details,
+            format!("Enable '{}' again", entry.display),
+            enable_steps(device, cfg),
+        )
+        .with_benefit(RepairBenefit::Devices)
+        .with_selected(entry.known_fault || breaks_here),
     )
-    .with_benefit(RepairBenefit::Devices);
-    i.is_selected = entry.known_fault || breaks_here;
-    Some(i)
 }
 
 fn chain_issue(device: &PnpDevice, chains: &[&Chain], cfg: &ModuleConfig) -> Issue {
@@ -200,19 +203,17 @@ fn chain_issue(device: &PnpDevice, chains: &[&Chain], cfg: &ModuleConfig) -> Iss
         format!("'{}' cannot start", head_name(chains[0])),
     );
     if device.problem == DEVICE_DISABLED {
-        let mut i = super::tweak_issue(
+        return super::tweak_issue(
             id,
             title,
-            Severity::Warning,
-            RiskScore::Medium,
+            (Severity::Warning, RiskScore::Medium),
             format!("{} Enabling the device lets the service start. Leave unticked if disabled on purpose.", sentences.join(" ")),
             format!("Device: {}\nInstance ID: {}\nProblem code: {} (disabled)\n{}", device.name, device.instance_id, device.problem, chain_details(chains)),
             format!("Enable '{name}' again"),
             enable_steps(device, cfg),
         )
-        .with_benefit(RepairBenefit::Devices);
-        i.is_selected = false;
-        return i;
+        .with_benefit(RepairBenefit::Devices)
+        .with_selected(false);
     }
     let (rec, step) = match remedy(device.problem) {
         Remedy::None => (
@@ -230,8 +231,7 @@ fn chain_issue(device: &PnpDevice, chains: &[&Chain], cfg: &ModuleConfig) -> Iss
     super::tweak_issue(
         id,
         title,
-        Severity::Warning,
-        RiskScore::Low,
+        (Severity::Warning, RiskScore::Low),
         sentences.join(" "),
         chain_details(chains),
         rec,
@@ -255,8 +255,7 @@ fn driver_off_findings(drivers_off: &[DriverOff]) -> Vec<Issue> {
             super::tweak_issue(
                 driver_off_issue_id(drv),
                 format!("'{hn}' cannot start"),
-                Severity::Warning,
-                RiskScore::Low,
+                (Severity::Warning, RiskScore::Low),
                 format!("{} WinMedic does not know which start type this driver had.", cs.iter().map(|c| c.sentence()).collect::<Vec<_>>().join(" ")),
                 format!("Driver: {label}\nSTART_TYPE: 4 (switched off)\n{}", cs.iter().map(|c| c.details()).collect::<Vec<_>>().join("\n")),
                 format!("Restore start type of driver '{label}', then start the service again"),
@@ -328,21 +327,19 @@ pub(super) async fn scan(
                 "Read the value back".into(),
                 "Restart Windows".into(),
             ]);
-            let mut i = super::tweak_issue(
-                SPLIT_THRESHOLD_ID,
-                "Windows services share their processes",
-                Severity::Warning,
-                RiskScore::High,
-                format!("{SPLIT_THRESHOLD} is {:.1} GB (above {:.1} GB usable RAM), forcing services into shared processes.", gb(u64::from(kb)), gb(ram_bytes / 1024)),
-                format!("{CONTROL_KEY}\\{SPLIT_THRESHOLD} = {kb} KB\nMemory Windows has: {} KB", ram_bytes / 1024),
-                "Set it back to 3.5 GB, Windows' default, and restart Windows",
-                steps,
-            )
-            .with_requires_reboot(true)
-            .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-            .with_benefit(RepairBenefit::Memory);
-            i.is_selected = false;
-            issues.push(i);
+            issues.push(
+                super::tweak_issue(
+                    SPLIT_THRESHOLD_ID,
+                    "Windows services share their processes",
+                    (Severity::Warning, RiskScore::High),
+                    format!("{SPLIT_THRESHOLD} is {:.1} GB (above {:.1} GB usable RAM), forcing services into shared processes.", gb(u64::from(kb)), gb(ram_bytes / 1024)),
+                    format!("{CONTROL_KEY}\\{SPLIT_THRESHOLD} = {kb} KB\nMemory Windows has: {} KB", ram_bytes / 1024),
+                    "Set it back to 3.5 GB, Windows' default, and restart Windows",
+                    steps,
+                )
+                .with_requires_reboot(true)
+                .with_benefit(RepairBenefit::Memory),
+            );
         }
         Ok(_) => {}
         Err(_) => not_checked.push(SERVICE_GROUPING_NOT_CHECKED),

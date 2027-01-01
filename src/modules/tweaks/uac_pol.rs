@@ -1,6 +1,6 @@
 //! UAC (`EnableLUA`), local Group Policy (`Registry.pol`), and orphaned third-party AV checks.
 
-use crate::engine::issue::{BY_HAND, Issue, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::registry_startup::{
     CandidateParseConfig, all_candidates_missing, parse_command_candidates,
 };
@@ -475,9 +475,7 @@ pub(crate) async fn scan(
                             PolCorruption::Empty => "is empty (0 bytes)",
                             PolCorruption::InvalidHeader { .. } => "has a corrupt header",
                         };
-                        let mut i = super::tweak_issue(id, format!("Local {label} Group Policy file (Registry.pol) {kind}"), Severity::Warning, RiskScore::High, format!("{pd} {kind}, breaking Group Policy processing."), format!("Path: {pd}\n{c:?}"), format!("Quarantine corrupt {label} Registry.pol, remove it, and run gpupdate /force"), vec![format!("Quarantine {pd} into {}", paths.backup_dir.display()), format!("Remove {pd}"), "Run gpupdate.exe /force".into(), format!("Verify {pd} is absent or valid")]).with_repair_phase(RepairPhase::PoliciesAndServices);
-                        i.is_selected = false;
-                        issues.push(i);
+                        issues.push(super::tweak_issue(id, format!("Local {label} Group Policy file (Registry.pol) {kind}"), (Severity::Warning, RiskScore::High), format!("{pd} {kind}, breaking Group Policy processing."), format!("Path: {pd}\n{c:?}"), format!("Quarantine corrupt {label} Registry.pol, remove it, and run gpupdate /force"), vec![format!("Quarantine {pd} into {}", paths.backup_dir.display()), format!("Remove {pd}"), "Run gpupdate.exe /force".into(), format!("Verify {pd} is absent or valid")]));
                     }
                 }
                 Err(_) => gap = true,
@@ -534,7 +532,7 @@ pub(crate) async fn scan(
                                 ));
                             }
                         }
-                        issues.push(super::tweak_issue(ORPHANED_AV_ID, format!("{} orphaned third-party antivirus registration(s)", orph.len()), if warn { Severity::Warning } else { Severity::Info }, RiskScore::Low, "Windows Security Center lists third-party AV products whose fixed-drive executables are missing.", det.join("\n\n"), "Manually finish uninstalling or remove stale SecurityCenter2 entries", steps).with_advice_only());
+                        issues.push(super::tweak_issue(ORPHANED_AV_ID, format!("{} orphaned third-party antivirus registration(s)", orph.len()), (if warn { Severity::Warning } else { Severity::Info }, RiskScore::Low), "Windows Security Center lists third-party AV products whose fixed-drive executables are missing.", det.join("\n\n"), "Manually finish uninstalling or remove stale SecurityCenter2 entries", steps).with_advice_only());
                     }
                 }
                 Err(_) => nc.push(ORPHANED_AV_NOT_CHECKED),

@@ -1,6 +1,6 @@
 //! CAPI2 Event 4107 (stale/corrupt AuthRoot CTL cache) check and opt-in repair.
 
-use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
 use crate::utils::event_xml::{EventRecord, log_query, logged_at, query_events};
@@ -143,7 +143,7 @@ fn build_issue(s: &Capi2Summary, auto_restart: bool) -> Issue {
             ],
         )
     };
-    let mut i = Issue::new(
+    let i = Issue::new(
         ISSUE_ID,
         "network",
         format!(
@@ -158,15 +158,13 @@ fn build_issue(s: &Capi2Summary, auto_restart: bool) -> Issue {
         fix,
         steps,
     )
-    .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_fix_kind("net_capi2_ctl_corrupt")
+    .with_classified_metadata()
     .with_benefit(RepairBenefit::Internet);
     if auto_restart {
-        i.is_selected = false;
+        i
     } else {
-        i = i.with_advice_only();
+        i.with_advice_only()
     }
-    i
 }
 
 pub(crate) async fn fix_capi2_cache(

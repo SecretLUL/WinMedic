@@ -583,7 +583,7 @@ fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue 
         describe_broken(b),
         b.manifest_path
     );
-    let mut issue = Issue::new(
+    Issue::new(
         b.orphan_issue_id(),
         mod_id,
         format!("Dead Vulkan ICD registry entry ({label}): {file}"),
@@ -595,12 +595,9 @@ fn orphan_icd_finding(mod_id: &str, b: &BrokenVulkanIcd, backup: bool) -> Issue 
         rec,
         steps,
     )
-    .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_fix_kind("dev_vulkan_orphan")
+    .with_classified_metadata()
     .with_benefit(RepairBenefit::Leftovers)
-    .with_pace(RepairPace::Quick);
-    issue.is_selected = false;
-    issue
+    .with_pace(RepairPace::Quick)
 }
 
 pub async fn findings(

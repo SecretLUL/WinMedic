@@ -94,32 +94,28 @@ const CATEGORY: &str = "Tweaks & Policies";
 const TLS_NOT_CHECKED: &str =
     "TLS 1.2 client settings were not checked: SCHANNEL registry keys could not be read.";
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tweak_issue(
     id: impl Into<String>,
     title: impl Into<String>,
-    severity: Severity,
-    risk: RiskScore,
+    level: (Severity, RiskScore),
     description: impl Into<String>,
     details: impl Into<String>,
     recommendation: impl Into<String>,
     steps: Vec<String>,
 ) -> Issue {
-    let issue = Issue::new(
+    Issue::new(
         id,
         MODULE_ID,
         title,
         CATEGORY,
-        severity,
-        risk,
+        level.0,
+        level.1,
         description,
         details,
         recommendation,
         steps,
-    );
-    let phase = crate::engine::issue::RepairPhase::classify(&issue);
-    let kind = crate::utils::usage_data::fix_kind(&issue.id);
-    issue.with_repair_phase(phase).with_fix_kind(kind)
+    )
+    .with_classified_metadata()
 }
 
 pub(super) fn backup_note(enabled: bool, msg: &str) -> &str {

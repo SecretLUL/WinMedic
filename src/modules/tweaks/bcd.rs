@@ -484,8 +484,10 @@ pub(super) fn scan_state(
             let mut i = super::tweak_issue(
                 h.id,
                 h.title,
-                if h.id == BCD_TEST_SIGNING_ID { Severity::Info } else { Severity::Warning },
-                RiskScore::High,
+                (
+                    if h.id == BCD_TEST_SIGNING_ID { Severity::Info } else { Severity::Warning },
+                    RiskScore::High,
+                ),
                 h.description,
                 h.details,
                 h.recommendation,
@@ -500,7 +502,6 @@ pub(super) fn scan_state(
             } {
                 i = i.with_benefit(b);
             }
-            i.is_selected = false;
             i
         })
         .collect()

@@ -250,17 +250,17 @@ pub async fn finding(
     }));
     steps.push("Read the entries back and check that the files are there".to_string());
     steps.push(format!("{BY_HAND}Restart Windows"));
-    let mut issue = make_issue(
-        "Point the OpenGL entries back at the card's own driver files, then restart Windows"
-            .to_string(),
-        steps,
-    )
-    .with_requires_reboot(true)
-    .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
-    .with_benefit(RepairBenefit::OpenGl)
-    .with_pace(RepairPace::Quick);
-    issue.is_selected = false;
-    Ok(Some(issue))
+    Ok(Some(
+        make_issue(
+            "Point the OpenGL entries back at the card's own driver files, then restart Windows"
+                .to_string(),
+            steps,
+        )
+        .with_requires_reboot(true)
+        .with_repair_phase(crate::engine::issue::RepairPhase::RebootAndRemaining)
+        .with_benefit(RepairBenefit::OpenGl)
+        .with_pace(RepairPace::Quick),
+    ))
 }
 
 pub async fn repair(

@@ -565,7 +565,7 @@ pub fn hvci_blockers_issue(drivers: &[HvciBlockerDriver]) -> Issue {
         )
     };
     super::tweak_issue(
-        HVCI_BLOCKERS_ID, title, Severity::Warning, RiskScore::Low,
+        HVCI_BLOCKERS_ID, title, (Severity::Warning, RiskScore::Low),
         format!("Code Integrity logged {n} incompatible kernel driver(s) ({}) blocking Memory Integrity (HVCI).", list.join(", ")),
         drivers.iter().map(format_driver_detail).collect::<Vec<_>>().join("\n"),
         "Update or cleanly uninstall the incompatible driver package(s)",

@@ -72,6 +72,30 @@ pub struct SystemIntegrityModule {
     not_checked: crate::modules::Unchecked,
 }
 
+fn integrity_issue(
+    id: impl Into<String>,
+    title: impl Into<String>,
+    level: (Severity, RiskScore),
+    description: impl Into<String>,
+    details: impl Into<String>,
+    recommended_fix: impl Into<String>,
+    steps: Vec<String>,
+) -> Issue {
+    Issue::new(
+        id,
+        "system_integrity",
+        title,
+        "System Integrity",
+        level.0,
+        level.1,
+        description,
+        details,
+        recommended_fix,
+        steps,
+    )
+    .with_classified_metadata()
+}
+
 impl Default for SystemIntegrityModule {
     fn default() -> Self {
         Self::new()
@@ -113,35 +137,6 @@ impl SystemIntegrityModule {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn issue(
-        &self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        severity: Severity,
-        risk: RiskScore,
-        description: impl Into<String>,
-        details: impl Into<String>,
-        recommended_fix: impl Into<String>,
-        steps: Vec<String>,
-    ) -> Issue {
-        let issue = Issue::new(
-            id,
-            self.id(),
-            title,
-            "System Integrity",
-            severity,
-            risk,
-            description,
-            details,
-            recommended_fix,
-            steps,
-        );
-        let phase = crate::engine::issue::RepairPhase::classify(&issue);
-        let kind = crate::utils::usage_data::fix_kind(&issue.id);
-        issue.with_repair_phase(phase).with_fix_kind(kind)
-    }
-
     async fn skip_not_checked(
         &self,
         tx: &Option<Sender<ModuleProgress>>,
@@ -170,11 +165,10 @@ impl SystemIntegrityModule {
     }
 
     fn broken_packages_issue(&self, broken: &[AppxPackage]) -> Issue {
-        self.issue(
+        integrity_issue(
             APPX_BROKEN,
             format!("{} app package(s) are damaged", broken.len()),
-            Severity::Warning,
-            RiskScore::Low,
+            (Severity::Warning, RiskScore::Low),
             "Windows reports app packages that are not intact. When one of them is Start, Settings or the Store, it does not open. WinMedic has no repair for this: Windows repairs or resets an app in Settings.",
             broken.iter().map(|p| format!("{} ({}): {}", p.name(), p.status, p.install_location)).collect::<Vec<_>>().join("\n"),
             "Repair or reset the app in Settings, or reinstall it from the Microsoft Store",
@@ -201,11 +195,10 @@ impl SystemIntegrityModule {
         } else {
             format!("Connect drives {} again", drives.join(", "))
         };
-        self.issue(
+        integrity_issue(
             APPX_OFFLINE,
             format!("{} app(s) are on a drive that is not connected", offline.len()),
-            Severity::Info,
-            RiskScore::Low,
+            (Severity::Info, RiskScore::Low),
             "Windows reports app packages whose files or data are on a drive that is not there, such as an unplugged external disk. They work again once that drive is connected.",
             offline.iter().map(|p| format!("{} ({}): {}", p.name(), p.status, p.install_location)).collect::<Vec<_>>().join("\n"),
             recommendation,
@@ -302,11 +295,10 @@ impl SystemIntegrityModule {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .map(|c| if c == '-' { '_' } else { c })
             .collect();
-        self.issue(
+        integrity_issue(
             format!("sys_feature_rolled_back_{id}"),
             format!("Installing {what} was rolled back"),
-            Severity::Warning,
-            RiskScore::Low,
+            (Severity::Warning, RiskScore::Low),
             format!(
                 "On {} Windows rolled back installing {what}: its {} failed with {}. {cause}",
                 rollback.at, rollback.installer, rollback.hresult
@@ -547,11 +539,10 @@ impl SystemIntegrityModule {
                     None
                 }
                 ComponentStoreHealth::Repairable => Some(
-                    self.issue(
+                    integrity_issue(
                         "sys_dism_corrupt",
                         "Windows component store is corrupted",
-                        Severity::Critical,
-                        RiskScore::Low,
+                        (Severity::Critical, RiskScore::Low),
                         "The Windows component store (WinSxS) holds corrupted or inconsistent packages. This causes update and system failures.",
                         output.stdout,
                         "Repair automatically via DISM /Online /Cleanup-Image /RestoreHealth",
@@ -564,11 +555,10 @@ impl SystemIntegrityModule {
                     .with_pace(RepairPace::Long),
                 ),
                 ComponentStoreHealth::NotRepairable => Some(
-                    self.issue(
+                    integrity_issue(
                         "sys_dism_unrepairable",
                         "Windows component store cannot be repaired",
-                        Severity::Critical,
-                        RiskScore::High,
+                        (Severity::Critical, RiskScore::High),
                         "DISM reports that the component store is damaged beyond what it can repair. Updates and feature changes will keep failing. A repair install of Windows replaces the system files while keeping installed apps and personal files.",
                         output.stdout,
                         "Run a Windows repair install that keeps apps and files",
@@ -622,11 +612,10 @@ impl SystemIntegrityModule {
                     steps.push(format!("net start {}", VSS_SERVICE_RULE.name));
                 }
                 Some(
-                    self.issue(
+                    integrity_issue(
                         "sys_vss_disabled",
                         format!("{} is disabled", VSS_SERVICE_RULE.display),
-                        VSS_SERVICE_RULE.severity,
-                        RiskScore::Low,
+                        (VSS_SERVICE_RULE.severity, RiskScore::Low),
                         format!("The VSS service is disabled, so {}", VSS_SERVICE_RULE.impact),
                         format!("sc qc {}: START_TYPE 4 (DISABLED)", VSS_SERVICE_RULE.name),
                         "Reset the VSS service start type to 'Manual/Demand' and enable the service",
@@ -694,11 +683,10 @@ impl SystemIntegrityModule {
                     None
                 } else {
                     Some(
-                        self.issue(
+                        integrity_issue(
                             "sys_sfc_corrupt",
                             "System files show integrity violations (CBS)",
-                            Severity::Warning,
-                            RiskScore::Low,
+                            (Severity::Warning, RiskScore::Low),
                             "The Windows CBS logs report integrity errors on protected system files.",
                             format!("Found in CBS.log:\n{}", evidence.join("\n")),
                             "Run SFC /scannow to restore system files from the local component store",
@@ -745,11 +733,10 @@ impl SystemIntegrityModule {
     async fn scan_winre(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Option<Issue> {
         match self.winre_state() {
             Some(false) => Some(
-                self.issue(
+                integrity_issue(
                     "sys_winre_disabled",
                     "The Windows Recovery Environment is switched off",
-                    Severity::Warning,
-                    RiskScore::Medium,
+                    (Severity::Warning, RiskScore::Medium),
                     "When Windows no longer starts, the recovery environment is what offers Startup Repair, Safe Mode, System Restore and resetting the PC. With it switched off, a PC that fails to boot leaves only a reinstall from a USB stick.",
                     format!("{}: InstallState 0", self.reagent_xml.display()),
                     "Switch the recovery environment back on (reagentc /enable)",
@@ -780,11 +767,10 @@ impl SystemIntegrityModule {
         match self.runner.query_powershell(WMI_PROBE_SCRIPT, Duration::from_secs(30)).await {
             Ok(out) => match wmi_failures(&out.stdout) {
                 Some(failures) if !failures.is_empty() => Some(
-                    self.issue(
+                    integrity_issue(
                         "sys_wmi_broken",
                         "WMI does not answer",
-                        Severity::Critical,
-                        RiskScore::Medium,
+                        (Severity::Critical, RiskScore::Medium),
                         "Windows Management Instrumentation fails basic queries. System information, device and driver tools, many installers and several of WinMedic's own checks depend on it. If the Tweaks & Policies check reports the WMI service disabled, repair that first.",
                         failures.join("\n"),
                         "Salvage the WMI repository (winmgmt /salvagerepository)",

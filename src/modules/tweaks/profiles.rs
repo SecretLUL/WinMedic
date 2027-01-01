@@ -50,8 +50,7 @@ pub(super) async fn scan(safe: &SafeRegistry, not_checked: &Unchecked) -> Vec<Is
         super::tweak_issue(
             TEMP_PROFILE_ID,
             "Windows signed in with a temporary user profile",
-            Severity::Critical,
-            RiskScore::Low,
+            (Severity::Critical, RiskScore::Low),
             format!("Temporary profile or '.bak' entry found in ProfileList. {files_note} WinMedic never modifies profile keys automatically."),
             details.join("\n"),
             "Restart Windows first, verify your files in C:\\Users, and back them up before any ProfileList changes",

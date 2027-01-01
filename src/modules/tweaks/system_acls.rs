@@ -1,6 +1,6 @@
 //! Critical Windows system folder ownership and ACL checks & non-recursive repair (never passes `/T`).
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::acl::{
@@ -378,13 +378,11 @@ fn build_issue(t: &SystemDirTarget, f: &SystemAclFinding) -> Issue {
         steps.extend(cmds.into_iter().map(|c| c.summary));
     }
     steps.push(format!("Re-read {p} permissions to verify"));
-    let mut i = super::tweak_issue(
-        t.issue_id, format!("{} permissions allow non-admin modification", t.label), Severity::Warning, RiskScore::High,
+    super::tweak_issue(
+        t.issue_id, format!("{} permissions allow non-admin modification", t.label), (Severity::Warning, RiskScore::High),
         format!("{p} allows non-admin modification, risking privilege escalation and broken Windows updates."),
         det.join("\n"), format!("Back up ACL and restore standard permissions on {p} (non-recursive)"), steps,
-    ).with_repair_phase(RepairPhase::PoliciesAndServices).with_benefit(RepairBenefit::WindowsParts);
-    i.is_selected = false;
-    i
+    ).with_benefit(RepairBenefit::WindowsParts)
 }
 
 pub(crate) fn handles_issue(id: &str) -> bool {

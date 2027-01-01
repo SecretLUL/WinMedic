@@ -36,7 +36,7 @@ pub use winlogon::{
     offline_winlogon_shell_issue, offline_winlogon_userinit_issue,
 };
 
-use crate::engine::issue::Issue;
+use crate::engine::issue::{Issue, RiskScore, Severity};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleProgress, Repaired, Unchecked, console_lines,
     send_progress,
@@ -48,6 +48,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
+
+pub(super) fn offline_issue(
+    id: impl Into<String>,
+    module_id: &str,
+    cat_title: (&str, impl Into<String>),
+    level: (Severity, RiskScore),
+    desc: impl Into<String>,
+    details: impl Into<String>,
+    fix: (impl Into<String>, Vec<String>),
+) -> Issue {
+    Issue::new(
+        id,
+        module_id,
+        cat_title.1,
+        cat_title.0,
+        level.0,
+        level.1,
+        desc,
+        details,
+        fix.0,
+        fix.1,
+    )
+    .with_classified_metadata()
+}
 
 pub struct OfflineModule {
     pub(super) target: OfflineTarget,

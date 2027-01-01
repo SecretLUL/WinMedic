@@ -116,12 +116,10 @@ pub(super) async fn scan(
                         super::tweak_issue(
                             ifeo_issue_id(tool),
                             format!("Orphaned IFEO debugger blocks '{tool}'"),
-                            if tool.eq_ignore_ascii_case("explorer.exe") {
-                                Severity::Critical
-                            } else {
-                                Severity::Warning
-                            },
-                            RiskScore::Medium,
+                            (
+                                if tool.eq_ignore_ascii_case("explorer.exe") { Severity::Critical } else { Severity::Warning },
+                                RiskScore::Medium,
+                            ),
                             format!(
                                 "Image File Execution Options redirects '{tool}' to '{}', which no longer exists.",
                                 missing.display()
@@ -155,24 +153,26 @@ pub(super) async fn scan(
                 "Read Winlogon\\Shell back and confirm it is explorer.exe".into(),
                 "Sign out or restart Windows".into(),
             ]);
-            let mut i = super::tweak_issue(
-                WINLOGON_SHELL_ID,
-                "Windows desktop shell (Winlogon\\Shell) is modified",
-                if missing { Severity::Critical } else { Severity::Warning },
-                RiskScore::High,
-                format!(
-                    "Winlogon\\Shell is set to '{}' instead of 'explorer.exe'{}.",
-                    v.data.trim(),
-                    if missing { ", and that target is missing or empty" } else { "; leave unticked if intentional" }
-                ),
-                format!("{WINLOGON_KEY}\\Shell = {}", v.data),
-                "Restore Winlogon\\Shell to explorer.exe after backing up the current value and restart Windows",
-                steps,
-            )
-            .with_requires_reboot(true)
-            .with_benefit(RepairBenefit::WindowsParts);
-            i.is_selected = false;
-            issues.push(i);
+            issues.push(
+                super::tweak_issue(
+                    WINLOGON_SHELL_ID,
+                    "Windows desktop shell (Winlogon\\Shell) is modified",
+                    (
+                        if missing { Severity::Critical } else { Severity::Warning },
+                        RiskScore::High,
+                    ),
+                    format!(
+                        "Winlogon\\Shell is set to '{}' instead of 'explorer.exe'{}.",
+                        v.data.trim(),
+                        if missing { ", and that target is missing or empty" } else { "; leave unticked if intentional" }
+                    ),
+                    format!("{WINLOGON_KEY}\\Shell = {}", v.data),
+                    "Restore Winlogon\\Shell to explorer.exe after backing up the current value and restart Windows",
+                    steps,
+                )
+                .with_requires_reboot(true)
+                .with_benefit(RepairBenefit::WindowsParts),
+            );
         }
         Ok(_) => {}
         Err(_) => err = true,

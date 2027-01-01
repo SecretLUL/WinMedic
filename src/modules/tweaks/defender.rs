@@ -84,8 +84,7 @@ pub(super) async fn scan_exclusions(
         super::tweak_issue(
             DEFENDER_BROAD_EXCLUSIONS_ID,
             "Microsoft Defender has overly broad exclusions",
-            Severity::Warning,
-            RiskScore::Low,
+            (Severity::Warning, RiskScore::Low),
             "Microsoft Defender skips scanning entire drives, core Windows folders, or high-risk executable/script extensions.",
             details.join("\n"),
             "Review and remove overly broad exclusions in Windows Security -> Exclusions",

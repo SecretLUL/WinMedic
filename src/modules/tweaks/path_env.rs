@@ -1,6 +1,6 @@
 //! System `PATH` environment variable integrity check and repair.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::utils::registry::{BackupSpec, RegData, RegValue, RegView, SafeRegistry};
 use std::path::Path;
@@ -181,11 +181,11 @@ pub(crate) async fn scan(
         "Read System PATH back and verify type REG_EXPAND_SZ and all core Windows entries".into(),
     );
     vec![super::tweak_issue(
-        SYSTEM_PATH_ISSUE_ID, title, Severity::Warning, RiskScore::Medium,
+        SYSTEM_PATH_ISSUE_ID, title, (Severity::Warning, RiskScore::Medium),
         "Machine PATH is REG_SZ or missing core Windows folders, breaking %SystemRoot% expansion and CLI tools.",
         details.join("\n"),
         "Back up System PATH, restore REG_EXPAND_SZ, and append any missing core Windows directories", steps,
-    ).with_repair_phase(RepairPhase::PoliciesAndServices).with_benefit(RepairBenefit::WindowsParts)]
+    ).with_benefit(RepairBenefit::WindowsParts)]
 }
 
 pub(crate) async fn fix(

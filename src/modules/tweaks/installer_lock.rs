@@ -1,6 +1,6 @@
 //! Stuck Windows Installer (`msiexec`) `InProgress` lock check & cleanup.
 
-use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::utils::cmd::{CommandRunner, parse_ps_json, ps_vec_or_one};
 use crate::utils::registry::{BackupSpec, RegView, SafeRegistry};
@@ -116,10 +116,10 @@ pub(crate) async fn scan(
                 "Read the Installer\\InProgress key back and confirm it is gone".into(),
             ]);
             vec![super::tweak_issue(
-                INSTALLER_LOCK_ID, "Windows Installer is stuck in an in-progress state (Error 1618)", Severity::Warning, RiskScore::Medium,
+                INSTALLER_LOCK_ID, "Windows Installer is stuck in an in-progress state (Error 1618)", (Severity::Warning, RiskScore::Medium),
                 "The Windows Installer InProgress lock key is present while no msiexec.exe process is running, blocking new MSI installs with Error 1618.",
                 details, "Back up and remove the stale Windows Installer InProgress lock key", steps,
-            ).with_repair_phase(RepairPhase::PoliciesAndServices).with_benefit(RepairBenefit::WindowsParts)]
+            ).with_benefit(RepairBenefit::WindowsParts)]
         }
         Ok(_) => vec![],
         Err(_) => {
