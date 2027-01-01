@@ -323,26 +323,26 @@ pub enum ServiceTarget<'a> {
     Registry(&'a RuleTarget<'a>),
 }
 
-/// Returns `Ok(true)` when the service is disabled (`START_TYPE == 4`).
+/// Returns `Ok(Some(true))` if disabled (`START_TYPE == 4`), `Ok(Some(false))` if enabled, or `Ok(None)` if absent.
 pub async fn evaluate_service_rule(
     target: &ServiceTarget<'_>,
     rule: &ServiceRule,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     match target {
-        ServiceTarget::OnlineScm(runner) => {
-            Ok(service::start_type(*runner, rule.name).await? == Some(SERVICE_DISABLED))
-        }
+        ServiceTarget::OnlineScm(runner) => Ok(service::start_type(*runner, rule.name)
+            .await?
+            .map(|st| st == SERVICE_DISABLED)),
         ServiceTarget::Registry(reg) => {
             let Some((k, _)) =
                 reg.key_paths(RegRoot::HklmSystemCcs, &format!(r"Services\{}", rule.name))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             Ok(reg
                 .read_value(&k, "Start", RegView::Default)
                 .await?
                 .and_then(|v| v.number())
-                == Some(u64::from(SERVICE_DISABLED)))
+                .map(|n| n == u64::from(SERVICE_DISABLED)))
         }
     }
 }

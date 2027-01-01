@@ -215,6 +215,21 @@ async fn cache_clean_dependents_and_reset_rollback() {
         [SERVICE_NOT_CHECKED, FAILED_UPDATES_NOT_CHECKED]
     );
 
+    let missing_svc = MockCommandRunner::new();
+    missing_svc.add_response(
+        "qc wuauserv",
+        CmdOutput::failed(
+            crate::utils::service::ERROR_SERVICE_DOES_NOT_EXIST,
+            "not found",
+        ),
+    );
+    missing_svc.add_response("qc bits", CmdOutput::ok(sc_qc_output("bits", 2)));
+    missing_svc.add_response("qc cryptsvc", CmdOutput::ok(sc_qc_output("cryptsvc", 2)));
+    missing_svc.add_response("wevtutil.exe", CmdOutput::ok(""));
+    let mm = iso(ModuleConfig::default(), Arc::new(missing_svc));
+    assert!(mm.scan(None).await.unwrap().is_empty());
+    assert_eq!(mm.not_checked(), [SERVICE_NOT_CHECKED]);
+
     let rc = cache("reset");
     let dirs = cdirs(&rc);
     let prior = rc.join("SoftwareDistribution.winmedic-20260101-000000");

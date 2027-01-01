@@ -245,19 +245,19 @@ pub(super) async fn scan(
     let target = ServiceTarget::OnlineScm(runner);
     for svc in CORE_SERVICES {
         match evaluate_service_rule(&target, &svc.as_rule()).await {
-            Ok(true) => {
+            Ok(Some(true)) => {
                 disabled += 1;
                 issues.push(service_issue(svc, cfg));
             }
-            Ok(false) => {}
+            Ok(Some(false) | None) => {}
             Err(_) => unread += 1,
         }
     }
     let mut cond_off = Vec::new();
     for cond in CONDITIONAL_SERVICES {
         match evaluate_service_rule(&target, &cond.service.as_rule()).await {
-            Ok(true) => cond_off.push(cond),
-            Ok(false) => {}
+            Ok(Some(true)) => cond_off.push(cond),
+            Ok(Some(false) | None) => {}
             Err(_) => unread += 1,
         }
     }

@@ -550,7 +550,7 @@ impl DiagnosticModule for WindowsUpdatesModule {
         let svc_target = ServiceTarget::OnlineScm(&*self.runner);
         for rule in &WU_SERVICE_RULES {
             match evaluate_service_rule(&svc_target, rule).await {
-                Ok(true) => {
+                Ok(Some(true)) => {
                     let mut steps = vec![format!(
                         "sc config {} start= {}",
                         rule.name,
@@ -582,7 +582,7 @@ impl DiagnosticModule for WindowsUpdatesModule {
                         .with_benefit(RepairBenefit::Updates),
                     );
                 }
-                Ok(false) => {
+                Ok(Some(false)) => {
                     prog(
                         35,
                         &format!("Service '{}' enabled", rule.name),
@@ -593,7 +593,7 @@ impl DiagnosticModule for WindowsUpdatesModule {
                     )
                     .await
                 }
-                Err(_) => {
+                Ok(None) | Err(_) => {
                     self.not_checked.push(SERVICE_NOT_CHECKED);
                     prog(
                         35,

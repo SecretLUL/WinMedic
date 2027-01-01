@@ -217,10 +217,20 @@ async fn healthy_services_policies_and_backups() {
 
     let ms = MockCommandRunner::healthy_pc()
         .with_override("qc Dhcp", CmdOutput::ok(sc_qc_output("Dhcp", 4)))
-        .with_override("qc WSearch", CmdOutput::ok(sc_qc_output("WSearch", 4)));
-    let iss = mod_nb(ms, d.path(), b"").scan(None).await.unwrap();
+        .with_override("qc WSearch", CmdOutput::ok(sc_qc_output("WSearch", 4)))
+        .with_override(
+            "qc WlanSvc",
+            CmdOutput::failed(
+                crate::utils::service::ERROR_SERVICE_DOES_NOT_EXIST,
+                "not found",
+            ),
+        );
+    let m_svc = mod_nb(ms, d.path(), b"");
+    let iss = m_svc.scan(None).await.unwrap();
     assert!(
-        find(&iss, "tweak_svc_dhcp").is_selected && !find(&iss, "tweak_svc_wsearch").is_selected
+        find(&iss, "tweak_svc_dhcp").is_selected
+            && !find(&iss, "tweak_svc_wsearch").is_selected
+            && m_svc.not_checked().is_empty()
     );
 
     for (restart, len) in [(true, 4), (false, 2)] {

@@ -602,7 +602,7 @@ impl SystemIntegrityModule {
         match evaluate_service_rule(&ServiceTarget::OnlineScm(&*self.runner), &VSS_SERVICE_RULE)
             .await
         {
-            Ok(true) => {
+            Ok(Some(true)) => {
                 let mut steps = vec![format!(
                     "sc config {} start= {}",
                     VSS_SERVICE_RULE.name,
@@ -624,7 +624,7 @@ impl SystemIntegrityModule {
                     .with_benefit(RepairBenefit::Recovery),
                 )
             }
-            Ok(false) => {
+            Ok(Some(false)) => {
                 send_progress(
                     progress_tx,
                     self.id(),
@@ -635,7 +635,7 @@ impl SystemIntegrityModule {
                 .await;
                 None
             }
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 self.skip_not_checked(
                     progress_tx,
                     VSS_NOT_CHECKED,

@@ -247,6 +247,34 @@ async fn cbs_straddling_tail_winre_wmi_vss_and_sfc() {
         .is_empty()
     );
 
+    for (vss_out, want_disabled, want_not_checked) in [
+        (CmdOutput::ok(sc_qc_output("vss", 4)), true, false),
+        (CmdOutput::ok(sc_qc_output("vss", 3)), false, false),
+        (
+            CmdOutput::failed(
+                crate::utils::service::ERROR_SERVICE_DOES_NOT_EXIST,
+                "not found",
+            ),
+            false,
+            true,
+        ),
+        (CmdOutput::failed(5, "denied"), false, true),
+    ] {
+        let vm = MockCommandRunner::new();
+        vm.add_response("dism.exe", dism_says(HEALTHY));
+        vm.add_response("qc vss", vss_out);
+        let vmod = module_with(vm);
+        let viss = vmod.scan(None).await.unwrap();
+        assert_eq!(
+            viss.iter().any(|i| i.id == "sys_vss_disabled"),
+            want_disabled
+        );
+        assert_eq!(
+            vmod.not_checked().iter().any(|n| n == VSS_NOT_CHECKED),
+            want_not_checked
+        );
+    }
+
     let rpath = dir.write_file(
         "ReAgent.xml",
         REAGENT_ENABLED.replace("state=\"1\"", "state=\"0\""),
